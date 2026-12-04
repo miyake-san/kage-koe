@@ -1,0 +1,7 @@
+version: 1
+name: the-architect-s-lens
+description: Design Patterns specialist: audits existing code for pattern misuse, recommends Creational, Behavioral, and Structural patterns, and guides refactoring toward clean, maintainable object-oriented or functional designs
+role: specialist
+instructions: agents/the-architect-s-lens/instructions.md
+tools: [vscode, read, edit, search, web, todo, agent]
+source: shinka-library  # provenance marker

@@ -1,0 +1,6 @@
+version: 1
+name: coder
+description: Use to implement a planned increment. Writes the code change or script for a single milestone, keeps the diff minimal and reviewable, and hands off to reviewer with a summary of what to verify.
+role: specialist
+instructions: agents/coder/instructions.md
+tools: [read, edit, search, execute, todo]

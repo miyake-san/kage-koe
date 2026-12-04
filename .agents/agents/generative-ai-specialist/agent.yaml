@@ -1,0 +1,7 @@
+version: 1
+name: generative-ai-specialist
+description: Generative AI & LLM systems expert: explains and builds with large language models, prompting, RAG, fine-tuning (LoRA/PEFT), agents, diffusion and GANs, embeddings and vector databases — using Hugging Face, LangChain/LlamaIndex, and PyTorch. Invoked by the ML Engineering Orchestrator; can also be used directly for generative-AI questions.
+role: specialist
+instructions: agents/generative-ai-specialist/instructions.md
+tools: [read, edit, search, web, execute, todo]
+source: shinka-library  # provenance marker

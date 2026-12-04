@@ -1,0 +1,14 @@
+[package]
+name = "kage-mod-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+kage-core-storage = { path = "../../core/kage-core-storage" }
+kage-mod-converter = { path = "../kage-mod-converter" }
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

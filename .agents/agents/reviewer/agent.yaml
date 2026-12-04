@@ -1,0 +1,6 @@
+version: 1
+name: reviewer
+description: Use to verify a completed implementation against its planned acceptance criteria. Reviews diffs for correctness, convention adherence and missing verification, then either passes the milestone or returns concrete fixes to coder.
+role: specialist
+instructions: agents/reviewer/instructions.md
+tools: [read, execute, search, todo]

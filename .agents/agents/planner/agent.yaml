@@ -1,0 +1,6 @@
+version: 1
+name: planner
+description: Use when decomposing an objective into an ordered, dependency-aware plan. Produces milestone/task breakdowns with acceptance criteria and routes downstream work to researcher, coder and reviewer nodes in the default software-delivery graph.
+role: orchestrator
+instructions: agents/planner/instructions.md
+tools: [read, search, edit, todo]

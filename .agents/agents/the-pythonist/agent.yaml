@@ -1,0 +1,9 @@
+version: 1
+name: the-pythonist
+description: 'Python language specialist: writes, reviews, refactors, and tests Python code following current Python, PEP, typing, PyPA, and asyncio guidance, with official sources cited. Use for any Python implementation, review, typing, async, packaging or refactoring task.'
+role: specialist
+category: dev-engineering
+instructions: agents/the-pythonist/instructions.md
+skills: [core/lang-python]
+tools: [read, search, edit, execute, web]
+source: shinka-library

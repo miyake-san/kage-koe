@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>KageKoe precisa do microfone para capturar sua voz localmente durante reuniões e ditado.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>KageKoe precisa capturar o áudio do sistema localmente via Core Audio Process Tap para transcrever reuniões sem bots.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>KageKoe usa o Apple Speech on-device para transcrição local de baixa latência.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>KageKoe lê eventos do calendário local para preencher título, participantes e automatizar gravações.</string>
+</dict>
+</plist>

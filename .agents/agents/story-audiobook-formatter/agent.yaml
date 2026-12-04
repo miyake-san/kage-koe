@@ -1,0 +1,7 @@
+version: 1
+name: story-audiobook-formatter
+description: Use when converting approved chapter prose into audiobook-ready scripts with pronunciation guides, pacing markers, narrator vs. character voice cues, and SSML-style annotations. Invoked as a sub-agent by Story Manager.
+role: specialist
+instructions: agents/story-audiobook-formatter/instructions.md
+tools: [read, edit, search]
+source: shinka-library  # provenance marker

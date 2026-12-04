@@ -1,0 +1,6 @@
+version: 1
+name: researcher
+description: Use when a plan step requires knowledge not yet established. Gathers facts from local context and authoritative sources, resolves open questions with cited evidence, and hands findings to coder and reviewer nodes.
+role: specialist
+instructions: agents/researcher/instructions.md
+tools: [read, search, web, todo]

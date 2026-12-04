@@ -1,0 +1,48 @@
+# Exemplo de configuração do KageKoe (copie para config/kage-koe.local.toml ou seu diretório de dados)
+
+[storage]
+# Caminho legível para o usuário (sobrescrito se portable.mode ou KAGE_KOE_DATA_DIR estiver ativo)
+workspace_dir = "~/Meetings"
+audio_format = "opus" # opus | wav | flac
+
+[stealth]
+hide_from_dock = true
+content_protected = true
+start_headless = true
+auto_hide_on_screen_share = true
+panic_hide_hotkey = "CmdOrCtrl+Shift+H"
+toggle_record_hotkey = "CmdOrCtrl+Shift+R"
+
+[router.stt]
+privacy_profile = "HybridWithLocalFallback" # AirGappedLocalOnly | HybridWithLocalFallback
+failure_threshold = 3
+cooldown_secs = 120
+# Cadeia ordenada de failover
+default_chain = ["apple_speech", "whisper_local", "deepgram", "groq_whisper"]
+
+[router.stt.by_language]
+"pt-BR" = ["whisper_local", "deepgram", "groq_whisper"]
+"en-US" = ["apple_speech", "parakeet_local", "deepgram"]
+
+[router.llm]
+default_chain = ["anthropic", "openai", "gemini", "ollama_local"]
+
+[voice_studio]
+embedded_onnx_enabled = true
+sidecar_enabled = false
+sidecar_idle_shutdown_minutes = 15
+sidecar_url = "http://127.0.0.1:17493"
+
+[calendars]
+macos_eventkit = true
+google_oauth_enabled = false
+outlook_graph_enabled = false
+icloud_caldav_enabled = false
+ical_feeds = []
+
+[[scheduled_exports]]
+name = "backup-diario-transcricoes"
+cron = "0 18 * * 1-5"
+artifacts = ["AudioOriginal", "TranscriptTxt", "SummaryMarkdown", "SummaryPdf"]
+destination_folder = "~/Documents/KageKoe-Exports"
+catch_up_on_wake = true

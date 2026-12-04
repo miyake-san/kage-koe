@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    # === ANEL INTERNO: CORE REUTILIZÁVEL ===
+    "crates/core/kage-core-bus",
+    "crates/core/kage-core-audio",
+    "crates/core/kage-core-vad",
+    "crates/core/kage-core-router",
+    "crates/core/kage-core-stt",
+    "crates/core/kage-core-diarization",
+    "crates/core/kage-core-storage",
+    "crates/core/kage-core-cli",
+
+    # === ANEL EXTERNO: MÓDULOS DESACOPLADOS ===
+    "crates/modules/kage-mod-summarizer",
+    "crates/modules/kage-mod-converter",
+    "crates/modules/kage-mod-scheduler",
+    "crates/modules/kage-mod-calendar",
+    "crates/modules/kage-mod-voice-studio",
+    "crates/modules/kage-mod-dictation",
+    "crates/modules/kage-mod-mcp",
+]
+exclude = [
+    # Descomente ou compile separadamente quando inicializar o frontend/Tauri v2
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["miyake-san"]
+license = "MIT"
+repository = "https://github.com/miyake-san/kage-koe"
+
+[workspace.dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }

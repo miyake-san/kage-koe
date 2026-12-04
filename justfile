@@ -1,0 +1,34 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Lista tarefas disponíveis
+default:
+    @just --list
+
+# Testa exclusivamente o Anel Interno (Core) para validar baixo acoplamento
+test-core:
+    cargo test -p kage-core-bus -p kage-core-audio -p kage-core-vad -p kage-core-router -p kage-core-stt -p kage-core-diarization -p kage-core-storage -p kage-core-cli
+
+# Verifica compilação de todo o workspace Rust
+check:
+    cargo check --workspace
+
+# Executa todos os testes do workspace
+test:
+    cargo test --workspace
+
+# Valida sintaxe da ponte Swift do macOS
+check-swift:
+    swiftc -parse native/macos-bridge/Sources/KageMacBridge/*.swift
+
+# Formatação e lint Rust
+lint:
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Setup único do certificado local self-signed no macOS (TCC permanente, $0)
+setup-macos-codesign:
+    ./scripts/setup-macos-codesign.sh
+
+# Instalação idempotente do app no macOS (com permissão de admin em /Applications)
+install-macos:
+    ./scripts/install-macos.sh

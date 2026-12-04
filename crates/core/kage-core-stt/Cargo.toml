@@ -1,0 +1,12 @@
+[package]
+name = "kage-core-stt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+kage-core-bus = { path = "../kage-core-bus" }
+kage-core-router = { path = "../kage-core-router" }
+serde.workspace = true
+thiserror.workspace = true

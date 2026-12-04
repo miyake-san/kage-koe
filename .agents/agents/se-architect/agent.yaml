@@ -1,0 +1,7 @@
+version: 1
+name: se-architect
+description: System architecture review specialist with Well-Architected frameworks, design validation, and scalability analysis for AI and distributed systems
+role: specialist
+instructions: agents/se-architect/instructions.md
+tools: [search/codebase, edit/editFiles, azure-mcp/search, microsoft/azure-mcp-server/search, web/fetch]
+source: shinka-library  # provenance marker

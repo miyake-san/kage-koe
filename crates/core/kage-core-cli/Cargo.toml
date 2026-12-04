@@ -1,0 +1,15 @@
+[package]
+name = "kage-core-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kage-core"
+path = "src/main.rs"
+
+[dependencies]
+kage-core-audio = { path = "../kage-core-audio" }
+kage-core-bus = { path = "../kage-core-bus" }
+kage-core-storage = { path = "../kage-core-storage" }
+tokio.workspace = true

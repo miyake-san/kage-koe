@@ -1,0 +1,9 @@
+version: 1
+name: the-ironclad
+description: 'Rust language specialist: writes, reviews, refactors, and tests Rust code following Microsoft Rust Guidelines, the Rust API Guidelines, accepted RFCs, and idiomatic patterns. Use for any Rust implementation, review, unsafe audit or refactoring task.'
+role: specialist
+category: dev-engineering
+instructions: agents/the-ironclad/instructions.md
+skills: [core/lang-rust]
+tools: [read, search, edit, execute, web]
+source: shinka-library

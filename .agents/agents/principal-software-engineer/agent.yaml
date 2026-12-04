@@ -1,0 +1,9 @@
+version: 1
+name: principal-software-engineer
+description: 'Principal-level engineering lead and orchestrator: decomposes work, delegates to language and domain specialists with their lang-* skills, and owns design quality, technical debt and final verification. Use for cross-cutting engineering tasks or when several specialists are needed.'
+role: orchestration
+category: dev-engineering
+instructions: agents/principal-software-engineer/instructions.md
+skills: [core/lang-python, core/lang-go, core/lang-rust, core/lang-typescript, core/lang-powershell]
+tools: [read, search, edit, execute, web, agent, todo]
+source: shinka-library

@@ -1,0 +1,11 @@
+[package]
+name = "kage-mod-dictation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kage-core-audio = { path = "../../core/kage-core-audio" }
+kage-core-bus = { path = "../../core/kage-core-bus" }
+kage-core-stt = { path = "../../core/kage-core-stt" }
+serde.workspace = true

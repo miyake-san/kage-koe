@@ -1,0 +1,12 @@
+[package]
+name = "kage-mod-voice-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+kage-core-stt = { path = "../../core/kage-core-stt" }
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
