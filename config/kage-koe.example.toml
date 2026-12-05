@@ -33,8 +33,19 @@ sidecar_enabled = false
 sidecar_idle_shutdown_minutes = 15
 sidecar_url = "http://127.0.0.1:17493"
 
+[security.encryption]
+# ADR-0005: sessões em claro por padrão; `age` só para sessões confidenciais (tags abaixo). confidential_only | always
+mode = "confidential_only"
+confidential_tags = ["confidencial", "rh", "juridico", "1:1"]
+
 [calendars]
+# ADR-0008: idioma do STT = override por calendário (na UI) com este fallback global; sem inferência automática.
+default_language_hint = "pt-BR"
 macos_eventkit = true
+# OAuth BYO Client ID: informe IDs dos SEUS apps (Google Cloud / Entra ID). Nunca comite segredos;
+# tokens de refresh vão para o SecretVault (Keychain), não para este arquivo.
+google_oauth_client_id = ""
+outlook_oauth_client_id = ""
 google_oauth_enabled = false
 outlook_graph_enabled = false
 icloud_caldav_enabled = false

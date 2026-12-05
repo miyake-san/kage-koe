@@ -1,12 +1,19 @@
-# RFC Prompts — Fase 2 (Deep-Dive Modular)
+# RFCs — Fase 2 (Deep-Dive Modular & Master Blueprint)
 
-Estes prompts estão calibrados com todas as premissas travadas no [Relatório Mestre de Arquitetura](../architecture/00-master-architecture-report.md) e nos [ADRs](../adrs/).
+Estas especificações técnicas expandem o [Relatório Mestre de Arquitetura](../architecture/00-master-architecture-report.md) e os [ADRs](../adrs/) em contratos detalhados prontos para revisão e implementação incremental.
 
-## Ordem Recomendada de Execução
-1. [`01-audio-stealth.prompt.md`](01-audio-stealth.prompt.md) — Core: Captura de Áudio (Process Tap / WASAPI / PipeWire) + Stealth Máximo (Dock + Tela)
-2. [`02-stt-diarization-router.prompt.md`](02-stt-diarization-router.prompt.md) — Core: Apple Speech + Whisper/Parakeet + Diarização/Voiceprints + Model Router com Failover
-3. [`03-voice-studio-voicebox.prompt.md`](03-voice-studio-voicebox.prompt.md) — Módulo: Voice Studio (Voicebox: Clonagem, Voice Design, TTS 3 camadas, Histórias) + Ditado Global
-4. [`04-storage-templates-converter-scheduler.prompt.md`](04-storage-templates-converter-scheduler.prompt.md) — Core Storage + Módulos: Templates MiniJinja, Conversor MD→PDF(Typst)/DOCX e Agendador
-5. [`05-calendar-integrations.prompt.md`](05-calendar-integrations.prompt.md) — Módulo: EventKit, Google, Outlook, iCloud CalDAV e iCal (`.ics`)
-6. [`06-build-packaging-security.prompt.md`](06-build-packaging-security.prompt.md) — Build, Certificado Self-Signed TCC, Setup Admin/Portátil e Segurança Local
-7. [`07-master-consolidator.prompt.md`](07-master-consolidator.prompt.md) — **Consolidador Final:** unifica os 6 relatórios em um Master Blueprint & Backlog Executável
+## Especificações Geradas & Prompts de Origem
+
+| # | RFC (Especificação) | Status | Anel Arquitetural | Prompt de Origem | Escopo Principal |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 01 | [`01-audio-stealth.md`](01-audio-stealth.md) | `Draft` | **Core** + Shell Stealth | [`01-audio-stealth.prompt.md`](01-audio-stealth.prompt.md) | Captura dual-track (Process Tap / WASAPI / PipeWire), pipeline lock-free + VAD e Stealth em camadas |
+| 02 | [`02-stt-diarization-router.md`](02-stt-diarization-router.md) | `Draft` | **Core** | [`02-stt-diarization-router.prompt.md`](02-stt-diarization-router.prompt.md) | Apple Speech (`SpeechAnalyzer`/`SFSpeechRecognizer`), workers Whisper/Parakeet, diarização/voiceprints e Model Router |
+| 03 | [`03-voice-studio-voicebox.md`](03-voice-studio-voicebox.md) | `Draft` | **Módulo** | [`03-voice-studio-voicebox.prompt.md`](03-voice-studio-voicebox.prompt.md) | Voice Studio em 3 camadas (ONNX, sidecar `uv` Voicebox, API/LAN), timeline M4B/MP3, Ditado Global e MCP |
+| 04 | [`04-storage-templates-converter-scheduler.md`](04-storage-templates-converter-scheduler.md) | `Draft` | **Core Storage** + **Módulos** | [`04-storage-templates-converter-scheduler.prompt.md`](04-storage-templates-converter-scheduler.prompt.md) | Filesystem-First + SQLite FTS5/vec, templates MiniJinja, conversor AST→Typst/DOCX e agendador com catch-up |
+| 05 | [`05-calendar-integrations.md`](05-calendar-integrations.md) | `Draft` | **Módulo** | [`05-calendar-integrations.prompt.md`](05-calendar-integrations.prompt.md) | EventKit, Google/Outlook OAuth PKCE, iCloud CalDAV, `.ics`, cofre `keyring` e automação via `kage-core-bus` |
+| 06 | [`06-build-packaging-security.md`](06-build-packaging-security.md) | `Draft` | **Cross-Cutting** | [`06-build-packaging-security.prompt.md`](06-build-packaging-security.prompt.md) | Codesign *self-signed* TCC permanente, setup admin/portátil, SQLCipher/`age` e pipeline `just` + CI |
+| 07 | [`07-master-blueprint.md`](07-master-blueprint.md) | `Draft` | **Blueprint Consolidado** | [`07-master-consolidator.prompt.md`](07-master-consolidator.prompt.md) | Auditoria hexagonal, resolução de conflitos, schema SQLite unificado, riscos, ADRs propostos e Roadmap (Marcos 0–4) |
+
+## Governança
+- ✅ **2026-12-05:** as 4 decisões abertas da [RFC 07 §6.1](07-master-blueprint.md#61-decisões-do-mantenedor-aceitas-em-2026-12-05) foram aceitas e formalizadas nos ADRs [`0004`](../adrs/0004-cli-split-and-swiftpm-partitioning.md)–[`0008`](../adrs/0008-hybrid-calendar-integration.md). O **Marco 0** começou (fatia 1: `kage-core-bus` + `kage-core-storage`); os desvios de implementação estão na RFC 07 §6.1.1.
+- **Pendente para `Draft → Accepted` da RFC 07:** diagramas editáveis em `docs/architecture/diagrams/` e o particionamento de `native/macos-bridge/Package.swift` (Marco 0, fatia 2).
