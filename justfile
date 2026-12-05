@@ -8,6 +8,11 @@ default:
 test-core:
     cargo test -p kage-core-bus -p kage-core-audio -p kage-core-vad -p kage-core-router -p kage-core-stt -p kage-core-diarization -p kage-core-storage -p kage-core-cli
 
+# Prova a fronteira hexagonal: Core sem Anel Externo, rusqlite só no storage, kage-core sem AppKit/EventKit
+verify-boundaries:
+    cargo build -q -p kage-core-cli
+    ./scripts/verify-boundaries.sh
+
 # Verifica compilação de todo o workspace Rust
 check:
     cargo check --workspace

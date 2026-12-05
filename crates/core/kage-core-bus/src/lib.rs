@@ -3,13 +3,19 @@
 //! Todos os módulos externos (`mod-summarizer`, `mod-converter`, `mod-scheduler`,
 //! `mod-calendar`, `mod-voice-studio`, `mod-dictation`, `mod-mcp`, `app-ui`)
 //! comunicam-se com o Core através destes eventos e comandos imutáveis.
+//!
+//! Contrato consolidado na RFC 07 §2.3: os 5 variantes originais de [`CoreEvent`]
+//! mantêm assinatura idêntica; as extensões são estritamente aditivas.
 
 use std::path::PathBuf;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use thiserror::Error;
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// Identificador único de uma sessão de captura/transcrição.
 pub type SessionId = Uuid;
@@ -23,12 +29,33 @@ pub enum CaptureMode {
     MicOnly,
 }
 
+impl CaptureMode {
+    /// Representação textual estável usada no SQLite e em `metadata.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MeetingDualTrack => "MeetingDualTrack",
+            Self::MicOnly => "MicOnly",
+        }
+    }
+}
+
 /// Origem física do áudio para diarização trivial ("Você" vs "Remoto").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioChannelSource {
     LocalMic,
     SystemAudio,
     Mixed,
+}
+
+impl AudioChannelSource {
+    /// Representação textual estável usada no SQLite.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalMic => "LocalMic",
+            Self::SystemAudio => "SystemAudio",
+            Self::Mixed => "Mixed",
+        }
+    }
 }
 
 /// Metadados contextuais (ex.: injetados pelo `mod-calendar` ou informados manualmente).
@@ -39,6 +66,23 @@ pub struct SessionMetadata {
     pub attendees: Vec<String>,
     pub tags: Vec<String>,
     pub language_hint: Option<String>,
+}
+
+/// Dicas estruturadas de palestrantes esperados (derivadas de convite/UI sem vazar tipos de calendário).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeakerHint {
+    pub display_name: String,
+    pub email: Option<String>,
+    pub is_self: bool,
+}
+
+/// Motivo explícito de encerramento de sessão.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    UserRequested,
+    SustainedSilenceAutoStop,
+    AppShutdown,
 }
 
 /// Segmento de transcrição emitido pelo Core.
@@ -53,6 +97,39 @@ pub struct TranscriptSegment {
     pub is_final: bool,
     pub provider: String,
     pub confidence: Option<f32>,
+}
+
+/// Comandos imutáveis aceitos pelo orquestrador do Core (UI, Hotkeys, CLI ou `kage-mod-calendar`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum CoreCommand {
+    StartSession {
+        command_id: Uuid,
+        session_id: Option<SessionId>,
+        mode: CaptureMode,
+        persist_to_disk: bool,
+        target_process_pids: Vec<u32>,
+        metadata: SessionMetadata,
+        hotwords: Vec<String>,
+        speaker_hints: Vec<SpeakerHint>,
+        auto_stop_eligible: bool,
+        encrypt_session: Option<bool>,
+    },
+    StopSession {
+        session_id: SessionId,
+        reason: StopReason,
+    },
+    EnrichActiveSession {
+        session_id: SessionId,
+        metadata: SessionMetadata,
+        hotwords: Vec<String>,
+        speaker_hints: Vec<SpeakerHint>,
+    },
+    AddBookmark {
+        session_id: SessionId,
+        timestamp_ms: u64,
+        label: Option<String>,
+    },
 }
 
 /// Eventos imutáveis publicados pelo Core para consumidores desacoplados.
@@ -87,9 +164,55 @@ pub enum CoreEvent {
         to_provider: String,
         reason: String,
     },
+    // === Extensões consolidadas (RFCs 01, 02, 04, 05) ===
+    AudioDeviceSwitched {
+        session_id: SessionId,
+        channel: AudioChannelSource,
+        device_name: String,
+        new_sample_rate_hz: u32,
+    },
+    AudioActivityHeartbeat {
+        session_id: SessionId,
+        elapsed_ms: u64,
+        mic_speech_active: bool,
+        system_speech_active: bool,
+        sustained_system_silence_ms: u64,
+        system_rms_db: f32,
+    },
+    BookmarkAdded {
+        session_id: SessionId,
+        timestamp_ms: u64,
+        label: Option<String>,
+    },
+    NotesUpdated {
+        session_id: SessionId,
+        notes_path: PathBuf,
+        content_sha256: String,
+        updated_at: DateTime<Utc>,
+    },
+    StorageIndexed {
+        session_id: SessionId,
+        session_dir: PathBuf,
+        segment_count: usize,
+    },
+    ModuleArtifactReady {
+        session_id: SessionId,
+        module: String,
+        artifact_kind: String,
+        path: PathBuf,
+        content_sha256: String,
+    },
+    ModelAssetUpdated {
+        model_id: String,
+        engine: String,
+        ready: bool,
+    },
 }
 
 /// Barramento Pub/Sub em memória baseado em `tokio::sync::broadcast`.
+///
+/// Entregas são *best-effort* (`RecvError::Lagged` descarta eventos para consumidores lentos).
+/// Disparos que não podem ser perdidos usam a fila outbox `pipeline_jobs` em `kage-core-storage`.
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<CoreEvent>,
@@ -101,6 +224,7 @@ impl EventBus {
         Self { tx }
     }
 
+    /// Publica o evento e retorna quantos assinantes o receberam (0 se não houver nenhum).
     pub fn publish(&self, event: CoreEvent) -> usize {
         self.tx.send(event).unwrap_or(0)
     }
@@ -108,6 +232,100 @@ impl EventBus {
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.tx.subscribe()
     }
+}
+
+/// Canal tipado MPSC de entrada para envio de comandos ao orquestrador do Core.
+#[derive(Clone)]
+pub struct CommandBus {
+    tx: mpsc::Sender<CoreCommand>,
+}
+
+impl CommandBus {
+    pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<CoreCommand>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (Self { tx }, rx)
+    }
+
+    /// Envia o comando; se o orquestrador já encerrou, devolve o comando dentro do erro.
+    pub async fn send(&self, cmd: CoreCommand) -> Result<(), CommandBusClosed> {
+        self.tx
+            .send(cmd)
+            .await
+            .map_err(|e| CommandBusClosed(Box::new(e.0)))
+    }
+}
+
+/// O orquestrador do Core não está mais recebendo comandos; contém o comando não entregue.
+#[derive(Debug, Error)]
+#[error("barramento de comandos encerrado; comando não entregue")]
+pub struct CommandBusClosed(pub Box<CoreCommand>);
+
+// === Porta unificada de segredos (reconcilia SecretStore RFC 05 + SecretVault RFC 06) ===
+
+/// Chave lógica de um segredo; o backend concreto decide onde e como ele é guardado.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SecretKey {
+    SttApiKey(String),
+    LlmApiKey(String),
+    TtsApiKey(String),
+    CalendarOAuthRefresh(String),
+    ExportDestinationCred(String),
+    SqlCipherMasterKeyHex,
+    AgeIdentitySecret,
+}
+
+impl SecretKey {
+    /// Nome de conta estável usado no Keychain / Credential Manager / Secret Service.
+    pub fn account_name(&self) -> String {
+        match self {
+            Self::SttApiKey(p) => format!("stt.{p}.api_key"),
+            Self::LlmApiKey(p) => format!("llm.{p}.api_key"),
+            Self::TtsApiKey(p) => format!("tts.{p}.api_key"),
+            Self::CalendarOAuthRefresh(p) => format!("calendar.{p}.token"),
+            Self::ExportDestinationCred(d) => format!("export.{d}.cred"),
+            Self::SqlCipherMasterKeyHex => "crypto.sqlcipher.master_key".to_string(),
+            Self::AgeIdentitySecret => "crypto.age.identity".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error("segredo ausente no cofre: {0}")]
+    NotFound(String),
+    #[error("cofre portátil bloqueado; passphrase necessária")]
+    Locked,
+    #[error("falha no backend do cofre: {0}")]
+    Backend(String),
+}
+
+/// Segredo em memória que é zerado no `Drop` e nunca aparece em `Debug`/logs.
+#[derive(Clone)]
+pub struct RedactedSecret(Zeroizing<String>);
+
+impl RedactedSecret {
+    pub fn new(raw: String) -> Self {
+        Self(Zeroizing::new(raw))
+    }
+
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedactedSecret([REDACTED])")
+    }
+}
+
+/// Porta de cofre de segredos. Implementações concretas (`OsKeyringVault`, `PortableAgeVault`)
+/// chegam no Marco 2; o Core depende apenas deste contrato.
+#[async_trait]
+pub trait SecretVault: Send + Sync {
+    async fn get(&self, key: &SecretKey) -> Result<RedactedSecret, VaultError>;
+    async fn set(&self, key: &SecretKey, value: &RedactedSecret) -> Result<(), VaultError>;
+    async fn delete(&self, key: &SecretKey) -> Result<(), VaultError>;
 }
 
 #[cfg(test)]
@@ -129,11 +347,102 @@ mod tests {
 
         let event = rx.recv().await.expect("event should be received");
         match event {
-            CoreEvent::SessionStarted { session_id, mode, .. } => {
+            CoreEvent::SessionStarted {
+                session_id, mode, ..
+            } => {
                 assert_eq!(session_id, id);
                 assert_eq!(mode, CaptureMode::MeetingDualTrack);
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn publish_without_subscribers_returns_zero() {
+        let bus = EventBus::new(4);
+        let delivered = bus.publish(CoreEvent::ModelAssetUpdated {
+            model_id: "silero-vad".into(),
+            engine: "onnx".into(),
+            ready: true,
+        });
+        assert_eq!(delivered, 0);
+    }
+
+    #[tokio::test]
+    async fn command_bus_delivers_commands_in_order() {
+        let (bus, mut rx) = CommandBus::channel(8);
+        let id = Uuid::new_v4();
+        bus.send(CoreCommand::AddBookmark {
+            session_id: id,
+            timestamp_ms: 1_000,
+            label: None,
+        })
+        .await
+        .unwrap();
+        bus.send(CoreCommand::StopSession {
+            session_id: id,
+            reason: StopReason::UserRequested,
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreCommand::AddBookmark {
+                timestamp_ms: 1_000,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreCommand::StopSession {
+                reason: StopReason::UserRequested,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn event_and_command_wire_format_is_tagged_snake_case() {
+        let id = Uuid::nil();
+        let event = serde_json::to_value(CoreEvent::BookmarkAdded {
+            session_id: id,
+            timestamp_ms: 42,
+            label: Some("decisão".into()),
+        })
+        .unwrap();
+        assert_eq!(event["type"], "bookmark_added");
+
+        let cmd = serde_json::to_value(CoreCommand::StopSession {
+            session_id: id,
+            reason: StopReason::SustainedSilenceAutoStop,
+        })
+        .unwrap();
+        assert_eq!(cmd["command"], "stop_session");
+        assert_eq!(cmd["reason"], "sustained_silence_auto_stop");
+    }
+
+    #[test]
+    fn secret_key_account_names_are_stable() {
+        assert_eq!(
+            SecretKey::SttApiKey("deepgram".into()).account_name(),
+            "stt.deepgram.api_key"
+        );
+        assert_eq!(
+            SecretKey::CalendarOAuthRefresh("google".into()).account_name(),
+            "calendar.google.token"
+        );
+        assert_eq!(
+            SecretKey::SqlCipherMasterKeyHex.account_name(),
+            "crypto.sqlcipher.master_key"
+        );
+    }
+
+    #[test]
+    fn redacted_secret_never_leaks_in_debug() {
+        let secret = RedactedSecret::new("super-secret-value".into());
+        let rendered = format!("{secret:?}");
+        assert!(!rendered.contains("super-secret-value"));
+        assert_eq!(secret.expose(), "super-secret-value");
     }
 }

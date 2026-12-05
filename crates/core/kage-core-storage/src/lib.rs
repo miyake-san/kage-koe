@@ -1,19 +1,40 @@
-//! Armazenamento local Filesystem-First + resolução determinística (Instalado vs. Portátil).
+//! Armazenamento local Filesystem-First + índice SQLite FTS5 (Anel Interno).
 //!
 //! Estrutura transparente de pastas (pronta para Finder, Obsidian e agendamentos):
 //! `<workspace>/recordings/YYYY/MM/YYYY-MM-DD_HH-MM_<slug>/`
-//!   - `metadata.json`
-//!   - `audio.opus` (ou `.wav`)
-//!   - `transcript.txt`
-//!   - `transcript.json`
-//!   - `notes.md`
-//!   - `summary.md`
-//!   - `exports/`
+//!   - `metadata.json` (contrato canônico, `schema_version = 1`)
+//!   - `audio.opus` (ou `.wav`; `.part` durante a gravação, recuperável após crash)
+//!   - `transcript.txt` / `transcript.json`
+//!   - `notes.md` (nunca sobrescrito sem ação explícita)
+//!   - `summary.md`, `exports/`
+//!
+//! Este crate é o **único** do workspace que fala SQLite diretamente (RFC 07 §1.2.1). Todas as
+//! escritas passam pelo ator escritor de [`Database`]; módulos externos recebem o handle injetado.
 
-use std::path::{Path, PathBuf};
+mod atomic;
+mod db;
+pub mod migrations;
+mod paths;
+pub mod recovery;
+mod session_store;
 
-use chrono::{DateTime, Utc};
+use std::path::PathBuf;
+
+use kage_core_bus::SessionId;
 use thiserror::Error;
+
+pub use atomic::{atomic_write_bytes, sha256_file, sha256_hex};
+pub use db::Database;
+pub use migrations::Migration;
+pub use paths::{
+    effective_exe_dir, is_system_dir, sanitize_slug, AppRuntimeDirs, OsBaseDirs, RuntimeMode,
+    WorkspacePaths, BUNDLE_ID,
+};
+pub use session_store::{
+    AudioFileInfo, FinalizedSession, IndexStats, RecoveryReport, SearchHit, SessionMetadataFile,
+    SessionStatus, SessionStore, SessionSummary, SqliteSessionStore, TranscriptFile,
+    METADATA_SCHEMA_VERSION,
+};
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -21,95 +42,20 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("erro de serialização JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("erro no índice SQLite: {0}")]
+    Database(String),
+    #[error("sessão não encontrada: {0}")]
+    SessionNotFound(SessionId),
+    #[error("conflito de versão otimista no arquivo: {0}")]
+    Conflict(String),
+    #[error("caminho inválido: {0}")]
+    InvalidPath(PathBuf),
+    #[error("falha ao recuperar áudio parcial: {0}")]
+    Recovery(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeMode {
-    Portable,
-    Installed,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorkspacePaths {
-    pub mode: RuntimeMode,
-    pub root_dir: PathBuf,
-    pub system_dir: PathBuf,
-    pub recordings_dir: PathBuf,
-    pub stories_dir: PathBuf,
-    pub templates_dir: PathBuf,
-    pub models_dir: PathBuf,
-    pub sqlite_path: PathBuf,
-}
-
-impl WorkspacePaths {
-    /// Resolve caminhos com prioridade determinística:
-    /// 1. Variável `KAGE_KOE_DATA_DIR` (se fornecida)
-    /// 2. Modo portátil se existir `portable.mode` ao lado do executável
-    /// 3. Diretório padrão do usuário (`default_user_dir`)
-    pub fn resolve(exe_dir: &Path, default_user_dir: &Path, env_override: Option<PathBuf>) -> Self {
-        let (mode, root_dir) = if let Some(override_dir) = env_override {
-            (RuntimeMode::Portable, override_dir)
-        } else if exe_dir.join("portable.mode").exists() {
-            (RuntimeMode::Portable, exe_dir.join("data"))
-        } else {
-            (RuntimeMode::Installed, default_user_dir.to_path_buf())
-        };
-
-        let system_dir = root_dir.join("_system");
-        Self {
-            mode,
-            recordings_dir: root_dir.join("recordings"),
-            stories_dir: root_dir.join("stories"),
-            templates_dir: system_dir.join("templates"),
-            models_dir: system_dir.join("models"),
-            sqlite_path: system_dir.join("index.sqlite"),
-            system_dir,
-            root_dir,
-        }
-    }
-
-    /// Calcula o diretório legível para uma nova sessão de gravação.
-    pub fn session_dir(&self, started_at: DateTime<Utc>, slug: &str) -> PathBuf {
-        let clean_slug = sanitize_slug(slug);
-        let year = started_at.format("%Y").to_string();
-        let month = started_at.format("%m").to_string();
-        let folder = format!("{}_{}", started_at.format("%Y-%m-%d_%H-%M"), clean_slug);
-        self.recordings_dir.join(year).join(month).join(folder)
-    }
-}
-
-pub fn sanitize_slug(input: &str) -> String {
-    let slug: String = input
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        "session".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_env_override_as_portable() {
-        let paths = WorkspacePaths::resolve(
-            Path::new("/Applications/KageKoe.app/Contents/MacOS"),
-            Path::new("/Users/me/Meetings"),
-            Some(PathBuf::from("/tmp/kage-custom")),
-        );
-        assert_eq!(paths.mode, RuntimeMode::Portable);
-        assert_eq!(paths.sqlite_path, PathBuf::from("/tmp/kage-custom/_system/index.sqlite"));
-    }
-
-    #[test]
-    fn sanitizes_session_slug() {
-        assert_eq!(sanitize_slug("Revisão Arquitetura #1!"), "revis-o-arquitetura--1");
-        assert_eq!(sanitize_slug("   "), "session");
+impl From<rusqlite::Error> for StorageError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Database(err.to_string())
     }
 }

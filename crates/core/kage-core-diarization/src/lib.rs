@@ -24,6 +24,10 @@ pub struct VoiceprintProfile {
 
 #[async_trait]
 pub trait VoiceprintStore: Send + Sync {
-    async fn match_speaker(&self, embedding: &[f32], threshold: f32) -> Result<Option<VoiceprintProfile>, DiarizationError>;
+    async fn match_speaker(
+        &self,
+        embedding: &[f32],
+        threshold: f32,
+    ) -> Result<Option<VoiceprintProfile>, DiarizationError>;
     async fn upsert_profile(&self, profile: VoiceprintProfile) -> Result<(), DiarizationError>;
 }

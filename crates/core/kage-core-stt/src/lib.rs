@@ -33,5 +33,8 @@ pub trait SttProvider: Send + Sync {
     fn id(&self) -> &'static str;
     fn locality(&self) -> SttLocality;
     fn supports_language(&self, locale: &str) -> bool;
-    async fn transcribe(&self, request: &SttRequest) -> Result<Vec<TranscriptSegment>, ProviderFailure>;
+    async fn transcribe(
+        &self,
+        request: &SttRequest,
+    ) -> Result<Vec<TranscriptSegment>, ProviderFailure>;
 }

@@ -8,8 +8,10 @@ license.workspace = true
 name = "kage-core"
 path = "src/main.rs"
 
+# `kage-core-audio`/`kage-core-stt` entram junto com `record`/`transcribe` (Marco 0, fatias 3–4).
 [dependencies]
-kage-core-audio = { path = "../kage-core-audio" }
-kage-core-bus = { path = "../kage-core-bus" }
+clap.workspace = true
 kage-core-storage = { path = "../kage-core-storage" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

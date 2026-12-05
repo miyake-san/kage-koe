@@ -41,3 +41,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+sha2 = "0.10"
+# SQLite único do workspace: somente `kage-core-storage` pode depender diretamente (RFC 07 §1.2.1).
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
