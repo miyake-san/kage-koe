@@ -21,9 +21,9 @@ check:
 test:
     cargo test --workspace
 
-# Valida sintaxe da ponte Swift do macOS
+# Compila a ponte Swift do macOS (KageMacFFI + 4 produtos estáticos, ADR-0004)
 check-swift:
-    swiftc -parse native/macos-bridge/Sources/KageMacBridge/*.swift
+    swift build --package-path native/macos-bridge
 
 # Formatação e lint Rust
 lint:

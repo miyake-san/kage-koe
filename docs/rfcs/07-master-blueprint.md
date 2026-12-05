@@ -1,6 +1,6 @@
 # RFC 07 — Master Architecture Blueprint & Roadmap Executável
 
-- **Status:** Draft *(decisões da §6.1 aceitas em 2026-12-05; ADRs 0004–0008 registrados; pendentes: diagramas em `docs/architecture/diagrams/` e split do `Package.swift`)*
+- **Status:** Draft *(decisões da §6.1 aceitas em 2026-12-05; ADRs 0004–0008 registrados; split do `Package.swift` concluído; pendente: diagramas em `docs/architecture/diagrams/`)*
 - **Data:** 2026-12-04
 - **Crates / Componentes:** Workspace Completo (`crates/core/*`, `crates/modules/*`, `apps/desktop`, `native/macos-bridge`)
 - **ADRs Relacionados:** [ADR-0001](../adrs/0001-rust-tauri-hexagonal-core.md), [ADR-0002](../adrs/0002-macos-core-audio-tap-and-stealth.md), [ADR-0003](../adrs/0003-self-signed-local-codesign-tcc.md) *(mais `ADR-0004` a `ADR-0008` propostos nesta consolidação)*
@@ -1344,6 +1344,7 @@ Cada marco abaixo entrega valor funcional testável de ponta a ponta preservando
 | §3.3 `sessions_fts` | A tabela FTS5 **não** declara a coluna `session_id`; o id da sessão é obtido por `JOIN sessions ON sessions.rowid = sessions_fts.rowid`. | Em FTS5 com conteúdo externo (`content='sessions'`), cada coluna é lida pelo **mesmo nome** na tabela de conteúdo. `sessions` usa `id`, então `session_id` quebraria `snippet()` e leituras de coluna. O trigger de update também passa a disparar só quando colunas pesquisáveis mudam. |
 | §2.3 `CommandBus::send` | Retorna `Result<(), CommandBusClosed>` (com o `CoreCommand` não entregue em `Box`) em vez de `SendError<CoreCommand>`. | `CoreCommand` é grande (lint `clippy::result_large_err`); o comando continua recuperável pelo chamador. |
 | RFC 04 `SessionStore::finalize_session` | Retorna `FinalizedSession` (paths de áudio/transcripts + contagem de segmentos) em vez de `()`. `search_hybrid` fica para o Marco 3, junto com `sqlite-vec`. | O orquestrador precisa desses paths para publicar `CoreEvent::SessionCompleted` sem reler o disco. |
+| §1.2.4 `KageMacFFI` | É um alvo **C** (`kage_ffi.h` + `kage_ffi.c`, somente libc) em vez de Swift sobre `Foundation`. Os protótipos das funções ficam em `native/macos-bridge/include/kage_mac_audio.h`; a ponte é linkada pelo `build.rs` de `kage-core-audio` só com a feature `macos-process-tap`. | Os tipos do ABI (`KageTapStartConfig`, callbacks, enums de status) ficam visíveis ao Swift e ao Rust a partir de uma única fonte, sem nenhum framework Apple. A feature desligada por padrão mantém `cargo test -p 'kage-core-*'` compilável em qualquer SO. |
 | RFC 04 `recover_on_startup` | Arquivos `.part` modificados há menos de 30 s são tratados como gravação ativa de outro processo e não são tocados (`RecoveryReport.skipped_active_parts`). | Evita que `kage-core doctor` rodado durante uma gravação da GUI trunque o áudio em uso. |
 
 ### 6.2 Rollback, Teardown e Critérios de Aceitação desta RFC

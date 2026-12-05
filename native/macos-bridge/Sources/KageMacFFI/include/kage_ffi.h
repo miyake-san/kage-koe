@@ -1,0 +1,74 @@
+// kage_ffi.h — Tipos C-ABI compartilhados entre a ponte Swift (`KageMacAudio`) e Rust
+// (`kage-core-audio`). Somente libc: ZERO AppKit / EventKit (ADR-0004).
+// Contrato: docs/rfcs/01-audio-stealth.md §3.5.4.A.
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// Versão do ABI. Incrementar a cada mudança incompatível de struct/callback.
+#define KAGE_FFI_ABI_VERSION 1u
+
+typedef enum KageAudioStatus {
+    KAGE_AUDIO_OK = 0,
+    KAGE_AUDIO_ERR_UNSUPPORTED_OS = -1,
+    KAGE_AUDIO_ERR_INVALID_ARG = -2,
+    KAGE_AUDIO_ERR_TAP_CREATE_FAILED = -3,
+    KAGE_AUDIO_ERR_AGGREGATE_FAILED = -4,
+    KAGE_AUDIO_ERR_IOPROC_FAILED = -5,
+    KAGE_AUDIO_ERR_TCC_DENIED = -6,
+    KAGE_AUDIO_ERR_INTERNAL = -99
+} KageAudioStatus;
+
+typedef enum KageMacChannel {
+    KAGE_CHANNEL_LOCAL_MIC = 0,
+    KAGE_CHANNEL_SYSTEM_AUDIO = 1
+} KageMacChannel;
+
+typedef enum KageMacAudioEventKind {
+    KAGE_EVENT_DEVICE_SWITCHED = 1,
+    KAGE_EVENT_DEVICE_DISCONNECTED = 2,
+    KAGE_EVENT_TARGET_PID_EXITED = 3,
+    KAGE_EVENT_SAMPLE_RATE_CHANGED = 4
+} KageMacAudioEventKind;
+
+typedef struct KageTapStartConfig {
+    bool capture_system_audio;
+    bool capture_microphone;
+    /// Modo global: exclui o próprio processo do tap (evita eco de TTS/sons do KageKoe).
+    bool exclude_self_pid;
+    /// Se não-vazio: tap de mixdown apenas destes PIDs (Zoom, Chrome, callservicesd...).
+    const uint32_t* target_pids;
+    size_t target_pids_len;
+    /// Reservado: 0 = taxa nativa do dispositivo. A reamostragem para 16 kHz ocorre no Rust (rubato).
+    uint32_t preferred_sample_rate_hz;
+} KageTapStartConfig;
+
+/// Executado no thread RT do Core Audio (sistema) ou no thread de áudio do AVAudioEngine (mic):
+/// PROIBIDO bloquear, alocar, fazer I/O ou adquirir locks. `interleaved_f32` só é válido durante
+/// a chamada (`num_frames * num_channels` amostras).
+typedef void (*KageAudioPcmCallback)(void* user_data,
+                                     uint32_t channel,
+                                     uint32_t sample_rate_hz,
+                                     uint16_t num_channels,
+                                     uint32_t num_frames,
+                                     const float* interleaved_f32,
+                                     uint64_t host_time_ns);
+
+/// Executado na fila serial de controle (fora do thread RT). `detail_utf8` pode ser NULL e só é
+/// válido durante a chamada.
+typedef void (*KageAudioEventCallback)(void* user_data,
+                                       uint32_t event_kind,
+                                       uint32_t channel,
+                                       uint32_t value_u32,
+                                       const char* detail_utf8);
+
+uint32_t kage_ffi_abi_version(void);
+
+#ifdef __cplusplus
+}
+#endif

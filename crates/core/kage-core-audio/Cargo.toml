@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+build = "build.rs"
+
+[features]
+default = []
+# Compila e linka a ponte Swift `KageMacAudio` (Core Audio Process Tap). Exige macOS + Xcode CLT.
+macos-process-tap = []
+
 [dependencies]
 async-trait.workspace = true
 kage-core-bus = { path = "../kage-core-bus" }

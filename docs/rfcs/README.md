@@ -16,4 +16,5 @@ Estas especificações técnicas expandem o [Relatório Mestre de Arquitetura](.
 
 ## Governança
 - ✅ **2026-12-05:** as 4 decisões abertas da [RFC 07 §6.1](07-master-blueprint.md#61-decisões-do-mantenedor-aceitas-em-2026-12-05) foram aceitas e formalizadas nos ADRs [`0004`](../adrs/0004-cli-split-and-swiftpm-partitioning.md)–[`0008`](../adrs/0008-hybrid-calendar-integration.md). O **Marco 0** começou (fatia 1: `kage-core-bus` + `kage-core-storage`); os desvios de implementação estão na RFC 07 §6.1.1.
-- **Pendente para `Draft → Accepted` da RFC 07:** diagramas editáveis em `docs/architecture/diagrams/` e o particionamento de `native/macos-bridge/Package.swift` (Marco 0, fatia 2).
+- ✅ **Marco 0, fatia 2:** `native/macos-bridge/Package.swift` particionado (`KageMacFFI` + `KageMacAudio`/`KageMacSpeech`/`KageMacStealth`/`KageMacCalendar`), com o Process Tap implementado em `KageMacAudio`.
+- **Pendente para `Draft → Accepted` da RFC 07:** diagramas editáveis em `docs/architecture/diagrams/`.

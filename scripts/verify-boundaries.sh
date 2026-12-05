@@ -40,6 +40,15 @@ for manifest in crates/core/*/Cargo.toml crates/modules/*/Cargo.toml; do
 done
 echo "  ✓ verificado"
 
+echo "==> Ponte Swift: alvos do Core (FFI/Audio/Speech) não importam AppKit/EventKit/Cocoa"
+core_swift_dirs=(native/macos-bridge/Sources/KageMacFFI native/macos-bridge/Sources/KageMacAudio native/macos-bridge/Sources/KageMacSpeech)
+if grep -rnE '^\s*(@_exported\s+)?import\s+(AppKit|EventKit|Cocoa|SwiftUI)\b|#\s*(import|include)\s*<(AppKit|EventKit|Cocoa)/' "${core_swift_dirs[@]}"; then
+    echo "  ✗ alvo Swift do Core importa framework de UI/calendário"
+    failures=$((failures + 1))
+else
+    echo "  ✓ verificado"
+fi
+
 if [[ "$(uname -s)" == "Darwin" && -x target/debug/kage-core ]]; then
     echo "==> kage-core: frameworks de UI/calendário não podem estar linkados"
     if otool -L target/debug/kage-core | grep -E 'AppKit|EventKit'; then

@@ -1,4 +1,9 @@
 // swift-tools-version: 5.9
+//
+// Ponte nativa macOS particionada por fronteira hexagonal (ADR-0004, RFC 07 §1.2.4):
+// - Core (`kage-core-audio`, `kage-core-stt`) linka SOMENTE `KageMacAudio` / `KageMacSpeech`.
+// - `KageMacStealth` (AppKit) é exclusivo de `apps/desktop`; `KageMacCalendar` (EventKit) de
+//   `kage-mod-calendar`. `just verify-boundaries` falha se AppKit/EventKit vazarem para o Core.
 import PackageDescription
 
 let package = Package(
@@ -7,16 +12,37 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .library(
-            name: "KageMacBridge",
-            type: .static,
-            targets: ["KageMacBridge"]
-        )
+        .library(name: "KageMacAudio", type: .static, targets: ["KageMacAudio"]),
+        .library(name: "KageMacSpeech", type: .static, targets: ["KageMacSpeech"]),
+        .library(name: "KageMacStealth", type: .static, targets: ["KageMacStealth"]),
+        .library(name: "KageMacCalendar", type: .static, targets: ["KageMacCalendar"]),
     ],
     targets: [
+        // Tipos C-ABI compartilhados (somente libc). Sem frameworks Apple.
+        .target(name: "KageMacFFI", path: "Sources/KageMacFFI"),
         .target(
-            name: "KageMacBridge",
-            path: "Sources/KageMacBridge"
-        )
+            name: "KageMacAudio",
+            dependencies: ["KageMacFFI"],
+            linkerSettings: [
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("AVFoundation"),
+            ]
+        ),
+        .target(
+            name: "KageMacSpeech",
+            dependencies: ["KageMacFFI"],
+            linkerSettings: [.linkedFramework("Speech")]
+        ),
+        .target(
+            name: "KageMacStealth",
+            dependencies: ["KageMacFFI"],
+            linkerSettings: [.linkedFramework("AppKit")]
+        ),
+        .target(
+            name: "KageMacCalendar",
+            dependencies: ["KageMacFFI"],
+            linkerSettings: [.linkedFramework("EventKit")]
+        ),
     ]
 )

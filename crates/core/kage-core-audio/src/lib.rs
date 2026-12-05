@@ -5,6 +5,9 @@
 //! - Windows 10/11: WASAPI Loopback + Application Process Loopback por PID
 //! - Linux: PipeWire nativo com fallback PulseAudio `.monitor`
 
+#[cfg(all(target_os = "macos", feature = "macos-process-tap"))]
+pub mod macos_ffi;
+
 use async_trait::async_trait;
 use kage_core_bus::{AudioChannelSource, CaptureMode};
 use serde::{Deserialize, Serialize};

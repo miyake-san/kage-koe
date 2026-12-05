@@ -17,4 +17,4 @@ O stub inicial de `kage-core-cli` anunciava `run-scheduled-exports`, que pertenc
 ## Consequências
 - **Positivas:** jobs agendados e MCP rodam sem WebView; o Core continua compilável e testável isoladamente; violações de fronteira viram falha de build/CI.
 - **Trade-offs:** dois binários para assinar e empacotar (ambos precisam de `__TEXT,__info_plist` e assinatura inside-out — [ADR-0003](0003-self-signed-local-codesign-tcc.md)); mais targets SwiftPM para manter.
-- **Status de implementação:** placeholder removido de `kage-core` em 2026-12-05; split do `Package.swift` e `apps/cli` pendentes (Marco 0 fatia 2 / Marco 2).
+- **Status de implementação (2026-12-05):** placeholder removido de `kage-core`; `Package.swift` particionado, com `KageMacFFI` como alvo C (RFC 07 §6.1.1); `just verify-boundaries` também verifica os imports dos alvos Swift do Core. `apps/cli` fica para o Marco 2.
