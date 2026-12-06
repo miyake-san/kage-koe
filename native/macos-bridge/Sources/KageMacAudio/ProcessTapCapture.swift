@@ -1,10 +1,19 @@
 // Captura de áudio do sistema no macOS 14.2+ via Core Audio Process Tap
-// (`AudioHardwareCreateProcessTap` / `CATapDescription`) + microfone independente (`AVAudioEngine`).
+// (`AudioHardwareCreateProcessTap` / `CATapDescription`) + microfone independente via HAL.
 // Evita o indicador de gravação de tela do ScreenCaptureKit e captura daemons sem janela
 // (`callservicesd`). Contrato: docs/rfcs/01-audio-stealth.md §3.1 e §3.5.4.A (ADR-0002).
 //
-// Regras de tempo real: o IOProc do sistema é uma função `@convention(c)` que lê apenas memória
-// crua (`RTContext`), sem ARC, sem locks e sem alocação.
+// Lições do teste em hardware (2026-12-06, fone Sony WH-1000XM5):
+// - O microfone NÃO usa AVAudioEngine: só acessar `engine.inputNode` abre o mic PADRÃO do sistema
+//   (o mic Bluetooth HFP do fone), o que reconfigura a saída do fone antes de qualquer troca de
+//   dispositivo; e cada engine novo dispara `AVAudioEngineConfigurationChange` (loop de reinícios).
+//   Usamos um IOProc C direto no dispositivo escolhido, o mesmo caminho do tap.
+// - O Aggregate Device do tap é ancorado nos alto-falantes embutidos (relógio estável), não na
+//   saída padrão: trocar AirPods ↔ alto-falante ou o fone entrar em HFP não exige reconstrução
+//   (sem "quebra" no áudio) nem muda a taxa do stream.
+//
+// Regras de tempo real: o IOProc é uma função `@convention(c)` que lê apenas memória crua
+// (`RTContext`), sem ARC, sem locks e sem alocação.
 
 import AudioToolbox
 import AVFoundation
@@ -18,6 +27,8 @@ import KageMacFFI
 struct RTContext {
     var pcmCallback: KageAudioPcmCallback?
     var userData: UnsafeMutableRawPointer?
+    /// `KageMacChannel` deste stream.
+    var channel: UInt32
     var sampleRateHz: UInt32
     /// Buffer pré-alocado para intercalar áudio não-intercalado sem alocar no thread RT.
     var scratch: UnsafeMutablePointer<Float>
@@ -32,8 +43,29 @@ private func status(_ s: KageAudioStatus) -> Int32 { Int32(s.rawValue) }
 private func channel(_ c: KageMacChannel) -> UInt32 { UInt32(c.rawValue) }
 private func eventKind(_ e: KageMacAudioEventKind) -> UInt32 { UInt32(e.rawValue) }
 
-/// IOProc do Aggregate Device do tap. Executa no thread *time-constraint* do Core Audio.
-private let systemAudioIOProc: AudioDeviceIOProc = { _, _, inInputData, inInputTime, _, _, clientData in
+private func makeRTContext(channel: KageMacChannel, pcmCallback: KageAudioPcmCallback?,
+                           userData: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<RTContext>
+{
+    let scratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchCapacitySamples)
+    scratch.initialize(repeating: 0, count: scratchCapacitySamples)
+    let counter = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+    counter.initialize(to: 0)
+    let ctx = UnsafeMutablePointer<RTContext>.allocate(capacity: 1)
+    ctx.initialize(to: RTContext(pcmCallback: pcmCallback, userData: userData, channel: UInt32(channel.rawValue),
+                                 sampleRateHz: 48_000, scratch: scratch, scratchCapacity: scratchCapacitySamples,
+                                 frameCounter: counter))
+    return ctx
+}
+
+private func freeRTContext(_ ctx: UnsafeMutablePointer<RTContext>) {
+    ctx.pointee.scratch.deallocate()
+    ctx.pointee.frameCounter.deallocate()
+    ctx.deinitialize(count: 1)
+    ctx.deallocate()
+}
+
+/// IOProc compartilhado (tap do sistema e microfone). Executa no thread *time-constraint* do Core Audio.
+private let audioIOProc: AudioDeviceIOProc = { _, _, inInputData, inInputTime, _, _, clientData in
     guard let clientData else { return noErr }
     let ctx = clientData.assumingMemoryBound(to: RTContext.self)
     guard let callback = ctx.pointee.pcmCallback else { return noErr }
@@ -47,7 +79,7 @@ private let systemAudioIOProc: AudioDeviceIOProc = { _, _, inInputData, inInputT
         let channels = max(buffers[0].mNumberChannels, 1)
         let frames = buffers[0].mDataByteSize / (UInt32(MemoryLayout<Float>.size) * channels)
         kage_ffi_counter_add(ctx.pointee.frameCounter, UInt64(frames))
-        callback(ctx.pointee.userData, channel(KAGE_CHANNEL_SYSTEM_AUDIO), ctx.pointee.sampleRateHz,
+        callback(ctx.pointee.userData, ctx.pointee.channel, ctx.pointee.sampleRateHz,
                  UInt16(channels), frames, first.assumingMemoryBound(to: Float.self), hostNs)
         return noErr
     }
@@ -64,7 +96,7 @@ private let systemAudioIOProc: AudioDeviceIOProc = { _, _, inInputData, inInputT
         }
     }
     kage_ffi_counter_add(ctx.pointee.frameCounter, UInt64(frames))
-    callback(ctx.pointee.userData, channel(KAGE_CHANNEL_SYSTEM_AUDIO), ctx.pointee.sampleRateHz,
+    callback(ctx.pointee.userData, ctx.pointee.channel, ctx.pointee.sampleRateHz,
              UInt16(channelCount), UInt32(frames), UnsafePointer(out), hostNs)
     return noErr
 }
@@ -112,14 +144,6 @@ private func stringProperty(_ object: AudioObjectID, _ selector: AudioObjectProp
     return value.takeRetainedValue() as String
 }
 
-private func tapFormat(_ tapID: AudioObjectID) -> AudioStreamBasicDescription? {
-    var addr = address(kAudioTapPropertyFormat)
-    var asbd = AudioStreamBasicDescription()
-    var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-    let err = AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &asbd)
-    return err == noErr ? asbd : nil
-}
-
 // MARK: - Sessão de captura
 
 @available(macOS 14.2, *)
@@ -130,23 +154,26 @@ final class TapSession {
     private let targetPIDs: [pid_t]
     private let micSelection: KageMicSelection
     private let micDeviceUID: String?
-    private let pcmCallback: KageAudioPcmCallback?
     private let eventCallback: KageAudioEventCallback?
     private let userData: UnsafeMutableRawPointer?
 
     /// Fila serial de controle: todas as mutações de estado acontecem aqui.
     private let control = DispatchQueue(label: "dev.miyake.kagekoe.audio.ctrl")
 
+    // Sistema (Process Tap + Aggregate Device privado)
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var tapUUID = UUID()
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
-    private var ioProcID: AudioDeviceIOProcID?
-    private let rtContext: UnsafeMutablePointer<RTContext>
+    /// `true` quando o aggregate está ancorado nos alto-falantes embutidos (troca de saída não o afeta).
+    private var anchoredOnBuiltIn = false
+    private var systemProcID: AudioDeviceIOProcID?
+    private let systemCtx: UnsafeMutablePointer<RTContext>
 
-    private var micEngine: AVAudioEngine?
-    private let micScratch: UnsafeMutablePointer<Float>
-    private let micFrameCounter: UnsafeMutablePointer<UInt64>
-    private var micConfigObserver: NSObjectProtocol?
+    // Microfone (IOProc direto no dispositivo escolhido)
+    private var micDeviceID = AudioObjectID(kAudioObjectUnknown)
+    private var micProcID: AudioDeviceIOProcID?
+    private let micCtx: UnsafeMutablePointer<RTContext>
+
     private var outputListener: AudioObjectPropertyListenerBlock?
     private var pidSources: [DispatchSourceProcess] = []
     private var running = false
@@ -175,31 +202,15 @@ final class TapSession {
         }
         micSelection = KageMicSelection(rawValue: config.mic_selection)
         micDeviceUID = config.mic_device_uid.map { String(cString: $0) }
-        self.pcmCallback = pcmCallback
         self.eventCallback = eventCallback
         self.userData = userData
-
-        let scratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchCapacitySamples)
-        scratch.initialize(repeating: 0, count: scratchCapacitySamples)
-        let systemCounter = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
-        systemCounter.initialize(to: 0)
-        rtContext = UnsafeMutablePointer<RTContext>.allocate(capacity: 1)
-        rtContext.initialize(to: RTContext(pcmCallback: pcmCallback, userData: userData, sampleRateHz: 48_000,
-                                           scratch: scratch, scratchCapacity: scratchCapacitySamples,
-                                           frameCounter: systemCounter))
-        micScratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchCapacitySamples)
-        micScratch.initialize(repeating: 0, count: scratchCapacitySamples)
-        micFrameCounter = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
-        micFrameCounter.initialize(to: 0)
+        systemCtx = makeRTContext(channel: KAGE_CHANNEL_SYSTEM_AUDIO, pcmCallback: pcmCallback, userData: userData)
+        micCtx = makeRTContext(channel: KAGE_CHANNEL_LOCAL_MIC, pcmCallback: pcmCallback, userData: userData)
     }
 
     deinit {
-        rtContext.pointee.scratch.deallocate()
-        rtContext.pointee.frameCounter.deallocate()
-        rtContext.deinitialize(count: 1)
-        rtContext.deallocate()
-        micScratch.deallocate()
-        micFrameCounter.deallocate()
+        freeRTContext(systemCtx)
+        freeRTContext(micCtx)
     }
 
     // MARK: Ciclo de vida público (chamado do Rust, serializado na fila de controle)
@@ -218,9 +229,8 @@ final class TapSession {
     func start() -> Int32 {
         control.sync {
             guard !running else { return status(KAGE_AUDIO_OK) }
-            if captureMic, AVCaptureDevice.authorizationStatus(for: .audio) == .denied
-                || AVCaptureDevice.authorizationStatus(for: .audio) == .restricted
-            {
+            let micAuth = AVCaptureDevice.authorizationStatus(for: .audio)
+            if captureMic, micAuth == .denied || micAuth == .restricted {
                 return status(KAGE_AUDIO_ERR_TCC_DENIED)
             }
             if captureSystem {
@@ -287,20 +297,27 @@ final class TapSession {
     }
 
     private func createAggregate() -> Int32 {
-        guard let output = defaultOutputDevice(),
-              let outputUID = stringProperty(output, kAudioDevicePropertyDeviceUID)
-        else { return status(KAGE_AUDIO_ERR_AGGREGATE_FAILED) }
+        // Relógio: alto-falantes embutidos (estáveis); sem eles (ex.: Mac mini), a saída padrão.
+        let clockUID: String
+        if let builtIn = builtInOutputDevice() {
+            clockUID = builtIn.uid
+            anchoredOnBuiltIn = true
+        } else if let output = defaultOutputDevice(), let uid = stringProperty(output, kAudioDevicePropertyDeviceUID) {
+            clockUID = uid
+            anchoredOnBuiltIn = false
+        } else {
+            return status(KAGE_AUDIO_ERR_AGGREGATE_FAILED)
+        }
 
         let aggUUID = UUID().uuidString
-        // O output padrão ancora o clock: um aggregate só com sub-tap pode parar de receber callbacks.
         let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: "KageKoeAgg-\(aggUUID)",
             kAudioAggregateDeviceUIDKey: "dev.miyake.kagekoe.agg.\(aggUUID)",
-            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+            kAudioAggregateDeviceMainSubDeviceKey: clockUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,
             kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: clockUID]],
             kAudioAggregateDeviceTapListKey: [[
                 kAudioSubTapUIDKey: tapUUID.uuidString,
                 kAudioSubTapDriftCompensationKey: true,
@@ -311,33 +328,23 @@ final class TapSession {
               newAggregate != kAudioObjectUnknown
         else { return status(KAGE_AUDIO_ERR_AGGREGATE_FAILED) }
         aggregateID = newAggregate
-
-        if let format = tapFormat(tapID), format.mSampleRate > 0 {
-            rtContext.pointee.sampleRateHz = UInt32(format.mSampleRate.rounded())
-        }
+        // A taxa real do stream é a do aggregate (o tap é compensado para ela), não a do tap.
+        let rate = deviceNominalRateHz(newAggregate)
+        if rate > 0 { systemCtx.pointee.sampleRateHz = rate }
         return status(KAGE_AUDIO_OK)
     }
 
     private func startSystemIO() -> Int32 {
         guard aggregateID != kAudioObjectUnknown else { return status(KAGE_AUDIO_ERR_AGGREGATE_FAILED) }
-        var procID: AudioDeviceIOProcID?
-        guard AudioDeviceCreateIOProcID(aggregateID, systemAudioIOProc, rtContext, &procID) == noErr,
-              let procID
-        else { return status(KAGE_AUDIO_ERR_IOPROC_FAILED) }
-        guard AudioDeviceStart(aggregateID, procID) == noErr else {
-            AudioDeviceDestroyIOProcID(aggregateID, procID)
+        guard let procID = startIOProc(on: aggregateID, ctx: systemCtx) else {
             return status(KAGE_AUDIO_ERR_IOPROC_FAILED)
         }
-        ioProcID = procID
+        systemProcID = procID
         return status(KAGE_AUDIO_OK)
     }
 
     private func stopSystemIO() {
-        guard let procID = ioProcID else { return }
-        AudioDeviceStop(aggregateID, procID)
-        // Bloqueia até o último callback em voo terminar: depois disso o RTContext pode mudar.
-        AudioDeviceDestroyIOProcID(aggregateID, procID)
-        ioProcID = nil
+        stopIOProc(&systemProcID, on: aggregateID)
     }
 
     private func destroyAggregate() {
@@ -352,6 +359,24 @@ final class TapSession {
         tapID = AudioObjectID(kAudioObjectUnknown)
     }
 
+    private func startIOProc(on device: AudioObjectID, ctx: UnsafeMutablePointer<RTContext>) -> AudioDeviceIOProcID? {
+        var procID: AudioDeviceIOProcID?
+        guard AudioDeviceCreateIOProcID(device, audioIOProc, ctx, &procID) == noErr, let procID else { return nil }
+        guard AudioDeviceStart(device, procID) == noErr else {
+            AudioDeviceDestroyIOProcID(device, procID)
+            return nil
+        }
+        return procID
+    }
+
+    private func stopIOProc(_ procID: inout AudioDeviceIOProcID?, on device: AudioObjectID) {
+        guard let id = procID else { return }
+        AudioDeviceStop(device, id)
+        // Bloqueia até o último callback em voo terminar: depois disso o RTContext pode mudar.
+        AudioDeviceDestroyIOProcID(device, id)
+        procID = nil
+    }
+
     private func stopAllLocked() {
         watchdog?.cancel()
         watchdog = nil
@@ -363,37 +388,78 @@ final class TapSession {
         running = false
     }
 
-    // MARK: Watchdog de vida: reconstrói streams que pararam de entregar frames
+    // MARK: Microfone via HAL (preserva A2DP; ver RFC 01 §3.1.2)
+
+    private func startMic() -> Int32 {
+        guard let device = resolveMicDevice(selection: micSelection, uid: micDeviceUID) else {
+            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
+                 "microfone não encontrado (seleção \(micSelection.rawValue), uid \(micDeviceUID ?? "-"))")
+            return status(KAGE_AUDIO_ERR_INVALID_ARG)
+        }
+        guard inputStreamIsFloat32(device.id) else {
+            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
+                 "\(device.name): formato de entrada não é Float32 (ainda não suportado)")
+            return status(KAGE_AUDIO_ERR_INVALID_ARG)
+        }
+        let rate = deviceNominalRateHz(device.id)
+        micCtx.pointee.sampleRateHz = rate > 0 ? rate : 48_000
+        guard let procID = startIOProc(on: device.id, ctx: micCtx) else {
+            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0, "falha ao iniciar \(device.name)")
+            return status(KAGE_AUDIO_ERR_IOPROC_FAILED)
+        }
+        micDeviceID = device.id
+        micProcID = procID
+        // Informa qual microfone está sendo gravado (diagnóstico e UI).
+        emit(KAGE_EVENT_DEVICE_SWITCHED, KAGE_CHANNEL_LOCAL_MIC, micCtx.pointee.sampleRateHz, device.name)
+        return status(KAGE_AUDIO_OK)
+    }
+
+    private func stopMic() {
+        stopIOProc(&micProcID, on: micDeviceID)
+        micDeviceID = AudioObjectID(kAudioObjectUnknown)
+    }
+
+    // MARK: Watchdog de vida: reconstrói streams parados ou com taxa alterada
 
     private func startWatchdog() {
-        lastSystemFrames = kage_ffi_counter_load(rtContext.pointee.frameCounter)
-        lastMicFrames = kage_ffi_counter_load(micFrameCounter)
+        lastSystemFrames = kage_ffi_counter_load(systemCtx.pointee.frameCounter)
+        lastMicFrames = kage_ffi_counter_load(micCtx.pointee.frameCounter)
         systemStallMs = 0
         micStallMs = 0
         let timer = DispatchSource.makeTimerSource(queue: control)
         timer.schedule(deadline: .now() + .milliseconds(watchdogIntervalMs),
                        repeating: .milliseconds(watchdogIntervalMs))
-        timer.setEventHandler { [weak self] in self?.checkStreamLiveness() }
+        timer.setEventHandler { [weak self] in self?.checkStreams() }
         timer.resume()
         watchdog = timer
     }
 
-    private func checkStreamLiveness() {
+    private func checkStreams() {
         guard running else { return }
         let step = UInt32(watchdogIntervalMs)
         if captureSystem {
-            let frames = kage_ffi_counter_load(rtContext.pointee.frameCounter)
+            let frames = kage_ffi_counter_load(systemCtx.pointee.frameCounter)
             systemStallMs = frames == lastSystemFrames ? systemStallMs + step : 0
             lastSystemFrames = frames
-            if systemStallMs >= stallThresholdMs, Date().timeIntervalSince(lastSystemRestart) >= minRestartIntervalSec {
+            let rate = deviceNominalRateHz(aggregateID)
+            if rate > 0, rate != systemCtx.pointee.sampleRateHz {
+                restartSystem(stalledMs: 0, reason: "taxa do áudio do sistema mudou para \(rate) Hz")
+            } else if systemStallMs >= stallThresholdMs,
+                      Date().timeIntervalSince(lastSystemRestart) >= minRestartIntervalSec
+            {
                 restartSystem(stalledMs: systemStallMs, reason: "áudio do sistema sem frames")
             }
         }
         if captureMic {
-            let frames = kage_ffi_counter_load(micFrameCounter)
+            let frames = kage_ffi_counter_load(micCtx.pointee.frameCounter)
             micStallMs = frames == lastMicFrames ? micStallMs + step : 0
             lastMicFrames = frames
-            if micStallMs >= stallThresholdMs, Date().timeIntervalSince(lastMicRestart) >= minRestartIntervalSec {
+            let rate = micDeviceID == kAudioObjectUnknown ? 0 : deviceNominalRateHz(micDeviceID)
+            if rate > 0, rate != micCtx.pointee.sampleRateHz {
+                restartMic(stalledMs: 0, reason: "taxa do microfone mudou para \(rate) Hz")
+            } else if micStallMs >= stallThresholdMs,
+                      Date().timeIntervalSince(lastMicRestart) >= minRestartIntervalSec
+            {
                 restartMic(stalledMs: micStallMs, reason: "microfone sem frames")
             }
         }
@@ -412,7 +478,7 @@ final class TapSession {
         }
     }
 
-    /// Fila de controle. Recria o AVAudioEngine do microfone (o formato pode ter mudado).
+    /// Fila de controle. Reabre o microfone (resolvendo a seleção de novo: o dispositivo pode ter sumido).
     private func restartMic(stalledMs: UInt32, reason: String) {
         lastMicRestart = Date()
         micStallMs = 0
@@ -424,24 +490,12 @@ final class TapSession {
         }
     }
 
-    private func stopMic() {
-        if let observer = micConfigObserver {
-            NotificationCenter.default.removeObserver(observer)
-            micConfigObserver = nil
-        }
-        if let engine = micEngine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            micEngine = nil
-        }
-    }
-
     // MARK: Troca de dispositivo de saída (AirPods ↔ alto-falantes) — fora do thread RT
 
     private func installOutputListener() {
         guard outputListener == nil else { return }
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.rebuildAggregateForNewOutput()
+            self?.handleDefaultOutputChanged()
         }
         var addr = address(kAudioHardwarePropertyDefaultOutputDevice)
         if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, control, block) == noErr {
@@ -457,16 +511,21 @@ final class TapSession {
     }
 
     /// Executa na fila de controle (o listener foi registrado nela).
-    private func rebuildAggregateForNewOutput() {
+    private func handleDefaultOutputChanged() {
         guard running, captureSystem else { return }
+        let name = defaultOutputDevice().flatMap { stringProperty($0, kAudioObjectPropertyName) } ?? "desconhecido"
+        if anchoredOnBuiltIn {
+            // O relógio do aggregate não mudou: nada a reconstruir, o tap continua sem interrupção.
+            emit(KAGE_EVENT_DEVICE_SWITCHED, KAGE_CHANNEL_SYSTEM_AUDIO, systemCtx.pointee.sampleRateHz, name)
+            return
+        }
         stopSystemIO()
         destroyAggregate()
         guard createAggregate() == status(KAGE_AUDIO_OK), startSystemIO() == status(KAGE_AUDIO_OK) else {
             emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_SYSTEM_AUDIO, 0, "falha ao reconstruir aggregate")
             return
         }
-        let name = defaultOutputDevice().flatMap { stringProperty($0, kAudioObjectPropertyName) } ?? "desconhecido"
-        emit(KAGE_EVENT_DEVICE_SWITCHED, KAGE_CHANNEL_SYSTEM_AUDIO, rtContext.pointee.sampleRateHz, name)
+        emit(KAGE_EVENT_DEVICE_SWITCHED, KAGE_CHANNEL_SYSTEM_AUDIO, systemCtx.pointee.sampleRateHz, name)
     }
 
     private func watchTargetPIDs() {
@@ -478,91 +537,6 @@ final class TapSession {
             source.resume()
             pidSources.append(source)
         }
-    }
-
-    // MARK: Microfone independente (preserva A2DP; ver RFC 01 §3.1.2)
-
-    private func startMic() -> Int32 {
-        guard let device = resolveMicDevice(selection: micSelection, uid: micDeviceUID) else {
-            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
-                 "microfone não encontrado (seleção \(micSelection.rawValue), uid \(micDeviceUID ?? "-"))")
-            return status(KAGE_AUDIO_ERR_INVALID_ARG)
-        }
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        // Fixa o dispositivo ANTES de ler o formato/preparar o engine: sem isso o AVAudioEngine
-        // segue o padrão do sistema (ex.: o mic HFP do fone Bluetooth).
-        if let unit = input.audioUnit {
-            var deviceID = device.id
-            let err = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                           &deviceID, UInt32(MemoryLayout<AudioObjectID>.size))
-            if err != noErr {
-                emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, UInt32(bitPattern: err),
-                     "não foi possível selecionar \(device.name)")
-                return status(KAGE_AUDIO_ERR_IOPROC_FAILED)
-            }
-        }
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            return status(KAGE_AUDIO_ERR_INVALID_ARG)
-        }
-        let channels = Int(format.channelCount)
-        let sampleRate = UInt32(format.sampleRate.rounded())
-        let interleaved = format.isInterleaved
-        let callback = pcmCallback
-        let userData = userData
-        let scratch = micScratch
-        let counter = micFrameCounter
-        let maxFrames = scratchCapacitySamples / channels
-
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, time in
-            guard let callback, let data = buffer.floatChannelData else { return }
-            let hostNs = AudioConvertHostTimeToNanos(time.hostTime)
-            let total = Int(buffer.frameLength)
-            kage_ffi_counter_add(counter, UInt64(total))
-            if interleaved || channels == 1 {
-                callback(userData, channel(KAGE_CHANNEL_LOCAL_MIC), sampleRate, UInt16(channels),
-                         UInt32(total), UnsafePointer(data[0]), hostNs)
-                return
-            }
-            var offset = 0
-            while offset < total {
-                let frames = min(maxFrames, total - offset)
-                for c in 0..<channels {
-                    let src = data[c] + offset
-                    for f in 0..<frames {
-                        scratch[f * channels + c] = src[f]
-                    }
-                }
-                callback(userData, channel(KAGE_CHANNEL_LOCAL_MIC), sampleRate, UInt16(channels),
-                         UInt32(frames), UnsafePointer(scratch), hostNs)
-                offset += frames
-            }
-        }
-        do {
-            engine.prepare()
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
-                 "AVAudioEngine.start falhou: \(error.localizedDescription)")
-            return status(KAGE_AUDIO_ERR_IOPROC_FAILED)
-        }
-        micEngine = engine
-        // Informa qual microfone está sendo gravado (diagnóstico e UI).
-        emit(KAGE_EVENT_DEVICE_SWITCHED, KAGE_CHANNEL_LOCAL_MIC, sampleRate, device.name)
-        // O AVAudioEngine para sozinho quando o hardware muda de configuração (ex.: o Aggregate
-        // Device do tap sendo criado/iniciado, troca de mic). Sem isso, o mic fica mudo em silêncio.
-        micConfigObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.control.async {
-                guard self.running, self.micEngine === engine else { return }
-                self.restartMic(stalledMs: 0, reason: "configuração do AVAudioEngine mudou")
-            }
-        }
-        return status(KAGE_AUDIO_OK)
     }
 
     // MARK: Eventos

@@ -46,7 +46,11 @@ private func readUInt32(_ object: AudioObjectID, _ selector: AudioObjectProperty
 }
 
 private func inputChannelCount(_ device: AudioObjectID) -> UInt32 {
-    var addr = propertyAddress(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput)
+    channelCount(device, kAudioObjectPropertyScopeInput)
+}
+
+private func channelCount(_ device: AudioObjectID, _ scope: AudioObjectPropertyScope) -> UInt32 {
+    var addr = propertyAddress(kAudioDevicePropertyStreamConfiguration, scope)
     var size: UInt32 = 0
     guard AudioObjectGetPropertyDataSize(device, &addr, 0, nil, &size) == noErr, size > 0 else { return 0 }
     let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
@@ -73,6 +77,37 @@ private func transportKind(_ device: AudioObjectID) -> KageTransportKind {
     case .none: return KAGE_TRANSPORT_UNKNOWN
     default: return KAGE_TRANSPORT_OTHER
     }
+}
+
+/// Taxa nominal atual de um dispositivo (0 se indisponível).
+func deviceNominalRateHz(_ device: AudioObjectID) -> UInt32 {
+    nominalRate(device)
+}
+
+/// `true` se o formato virtual de entrada (o que o IOProc recebe) é Float32 PCM.
+func inputStreamIsFloat32(_ device: AudioObjectID) -> Bool {
+    var addr = propertyAddress(kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeInput)
+    var asbd = AudioStreamBasicDescription()
+    var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &asbd) == noErr else { return false }
+    return asbd.mFormatID == kAudioFormatLinearPCM && asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        && asbd.mBitsPerChannel == 32
+}
+
+/// Saída embutida (alto-falantes do Mac): relógio estável para o Aggregate Device do tap. Ao
+/// contrário da saída padrão, nunca troca de perfil (Bluetooth HFP) nem some (fone desconectado).
+func builtInOutputDevice() -> (id: AudioObjectID, uid: String)? {
+    var addr = propertyAddress(kAudioHardwarePropertyDevices)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(systemObject, &addr, 0, nil, &size) == noErr else { return nil }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(systemObject, &addr, 0, nil, &size, &ids) == noErr else { return nil }
+    for id in ids where transportKind(id) == KAGE_TRANSPORT_BUILT_IN
+        && channelCount(id, kAudioObjectPropertyScopeOutput) > 0
+    {
+        if let uid = readString(id, kAudioDevicePropertyDeviceUID) { return (id, uid) }
+    }
+    return nil
 }
 
 func defaultInputDeviceID() -> AudioObjectID? {
