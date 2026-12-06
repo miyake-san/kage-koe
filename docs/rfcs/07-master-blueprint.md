@@ -1337,6 +1337,14 @@ Cada marco abaixo entrega valor funcional testável de ponta a ponta preservando
 | **OAuth Client IDs (`Q2` da RFC 05)** | *BYO Client ID* (Google/Entra) via `config.toml` / UI; nenhum ID embutido no build. | **BYO Client ID via UI/config:** evita embutir segredos no repositório mantendo EventKit como caminho instantâneo no macOS. ✅ *Aceito (2026-12-05) — [ADR-0008](../adrs/0008-hybrid-calendar-integration.md).* |
 | **Inferência Automática de `language_hint` (`Q1` da RFC 05)** | Override manual por calendário + fallback global; sem inferência automática. | **Override por calendário + fallback global:** evita classificações erradas em empresas multinacionais. ✅ *Aceito (2026-12-05) — [ADR-0008](../adrs/0008-hybrid-calendar-integration.md).* |
 
+### 6.1.2 Decisões Adicionais do Mantenedor (2026-12-06)
+
+| Eixo | Decisão | Consequência no Roadmap |
+| :--- | :--- | :--- |
+| **Formato final do áudio** | **FLAC** sem perdas (estéreo `L = mic`, `R = sistema`, 48 kHz/16-bit, cerca de 300–380 MB/h). A gravação continua em `audio.wav.part` (à prova de crash, zero CPU no caminho RT) e é convertida para `audio.flac` ao finalizar a sessão, com verificação antes de apagar o WAV. | Substitui o Opus como padrão (RFC 07 §1.2.1, "Codecs Áudio"); o Opus continua opcional para exportação/podcast. Encoder 100% Rust. `recover_on_startup` repara o `.wav.part` e a conversão roda em seguida. |
+| **Transcrição em tempo real** | Streaming **por canal** (mic/sistema) a partir do `AnalysisSink` (16 kHz mono) para **Apple Speech** (on-device, primeiro) e para os provedores de nuvem **Deepgram / AssemblyAI**, **OpenAI Realtime** e **Gemini Live** (BYOK via `SecretVault`), com failover pelo Model Router. O disco continua gravando primeiro (anti-perda). | Apple Speech fecha o Marco 0 (fatia 4). Os adaptadores de nuvem em streaming entram logo depois (abertura do Marco 2, junto do `ResilientRouter`), respeitando `PrivacyProfile::AirGappedLocalOnly`. |
+| **Workflows personalizados** | Motor genérico de workflows: **gatilhos** (cron, fim de sessão, tag, evento de calendário, manual) e **passos encadeados** (resumir, converter, exportar, prompt LLM, webhook), declarados em TOML e duráveis via `pipeline_jobs`. Especificação na **RFC 08**. | Generaliza o `kage-mod-scheduler` (RFC 04 §3.4) no Marco 2. As exportações agendadas viram um caso particular de workflow. |
+
 ### 6.1.1 Desvios Registrados Durante a Implementação (Marco 0, fatia 1)
 
 | Ponto da RFC | Desvio Aplicado | Motivo |

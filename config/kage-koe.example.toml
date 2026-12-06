@@ -3,7 +3,8 @@
 [storage]
 # Caminho legível para o usuário (sobrescrito se portable.mode ou KAGE_KOE_DATA_DIR estiver ativo)
 workspace_dir = "~/Meetings"
-audio_format = "opus" # opus | wav | flac
+# RFC 07 §6.1.2: grava em audio.wav.part (à prova de crash) e converte ao finalizar.
+audio_format = "flac" # flac (sem perdas, padrão) | wav | opus
 
 [stealth]
 hide_from_dock = true
