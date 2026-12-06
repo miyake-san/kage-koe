@@ -4,7 +4,7 @@
 `kage-koe` é um aplicativo desktop **local-first, zero-bot e stealth** para captura de áudio, transcrição híbrida, resumos com templates, conversão universal de documentos (`Markdown → PDF/DOCX/+`), exportação agendada, integração de calendários e estúdio de voz (inspirado em Biscotti, Humla, Voicebox, Anarlog e Meetily).
 
 - **Escopo:** uso pessoal nas máquinas do autor (prioridade **macOS**, multiplataforma Windows/Linux).
-- **Instalação:** admin permitido para estabilidade de permissões (certificado *self-signed* persistente no Keychain do macOS), mantendo suporte opcional a modo portátil (`portable.mode` / `APP_DATA_DIR`).
+- **Instalação:** admin permitido para estabilidade de permissões (certificado *self-signed* persistente no Keychain do macOS), mantendo suporte opcional a modo portátil (`portable.mode` / `KAGE_KOE_DATA_DIR`).
 
 ## 2. Regra Arquitetural Inviolável — Fronteira do Core (Hexagonal / Baixo Acoplamento)
 

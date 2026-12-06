@@ -229,3 +229,27 @@ A RFC 07 é a fonte canônica do projeto, mas suas seções normativas (§2 e §
 3. **G2P Pure-Rust do Kokoro-82M (`EmbeddedOnnx`, Tier A):** qual estratégia adotar para fonemização sem introduzir dependência GPLv3 (`espeak-ng`) — dicionário léxico embarcado (ex.: CMUdict/OpenPhonemizer permissivo + regras PT-BR/EN) ou restringir Tier A ao runtime `sherpa-onnx` com modelo que dispense `espeak-ng`?
 4. **Identidade TCC das CLIs no macOS:** manter `CFBundleIdentifier` distintos (`.core` / `.cli`) com múltiplas aprovações TCC ou embutir `kage` / `kage-core` com política unificada dentro de `KageKoe.app/Contents/MacOS/` (ou via `Dev` helper) para reduzir atrito de permissões?
 5. **Governança das RFCs 01–06:** após aplicar a errata na RFC 07, prefere manter as RFCs 01–06 congeladas com banner apontando para `RFC 07 + ADRs` como fonte canônica, ou atualizar individualmente os textos de 01–06?
+   - *Interino (2026-12-06):* banner de precedência aplicado no topo das RFCs 01–06. É reversível e não impede atualizar os textos depois.
+
+---
+
+## 6. Status de Resolução (atualizado em 2026-12-06)
+
+| Achado | Status | Onde |
+| :--- | :--- | :--- |
+| §2.1 #1–#7 (RFC 07: `sessions_fts`, `CommandBusClosed`, `language_hint`, `ON DELETE`, `transcript_vec`, SQLCipher, `audio.flac`) | ✅ Errata aplicada pelo mantenedor | `dd95e5a` |
+| §2.1 #9 — `APP_DATA_DIR` → `KAGE_KOE_DATA_DIR` | ✅ `AGENTS.md` e relatório mestre | commit de docs de 2026-12-06 |
+| RFC 07 §1.1 — dependências observadas de `kage-core-audio`/`-cli`/`-storage` | ✅ Sincronizadas com os `Cargo.toml` reais | idem |
+| RFC 01 P0 #1 — `rtrb` sem formato em banda | ✅ No código (`PcmPacket`); RFC 01 sinalizada por banner | `2c0ac9d` |
+| RFC 01 P0 #3 — armadilha Bluetooth HFP | ✅ No código (mic HAL + `MicDeviceSelection` + relógio embutido), validado em hardware | `b33a27e`, `bb793cc`, `55d2f1f` |
+| RFC 01 P0 #3 (parte) — tap assume `Float32` sem checar o ASBD | ⬜ Pendente: exige teste em hardware | — |
+| RFC 02 P0 #1 — `CircuitBreaker` preso em `HalfOpen` + `Retry-After` + cooldown de `402` | ✅ Sonda única RAII, cooldowns por tipo, `from_http_status` | `b4ce32f` |
+| RFC 02 P0 #1 (parte) — `ResilientRouter::execute` + roteamento de streaming | ⬜ Pendente (Marco 0 fatia 4 / Marco 2) | — |
+| RFC 04 P1 — `reindex_orphan` sem `notes.md`/`summary.md` | ✅ Reindexados e pesquisáveis | `4afe27c` |
+| RFC 04/07 — formato padrão `audio.flac` (§6.1.2) | ✅ Conversão WAV → FLAC verificada em `finalize`/recuperação; fallback `audio_format = "flac"` | `4afe27c` |
+| RFC 06 P0 #1 — modo portátil `.app` nunca ativa + `is_writable_dir` | ✅ `effective_exe_dir` sobe para a pasta do bundle; App Translocation; probe real de escrita | `4afe27c` |
+| RFC 06 P0 #2 — triple `arm64-apple-darwin` | ✅ Snippet do `justfile` na RFC 06 corrigido para `aarch64-apple-darwin` | commit de docs de 2026-12-06 |
+| §4 item 1 — banner nas RFCs 01–06 | ✅ Aplicado (ver decisão 5) | idem |
+| RFC 06 P0 #3/#4 — `setup-macos-codesign.sh` e `install-macos.sh` | ⬜ Pendente: mexe em keychain e `/Applications`, precisa ser executado e validado pelo mantenedor | — |
+| §2.2 — diagramas `.excalidraw` | ⬜ Pendente (único bloqueio para a RFC 07 virar `Accepted`) | — |
+| §5 — decisões 1–4 | ⬜ Aguardando o mantenedor | — |

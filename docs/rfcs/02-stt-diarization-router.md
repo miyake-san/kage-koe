@@ -1,5 +1,8 @@
 # RFC 02 — Transcrição Híbrida (Apple Speech + Open Source + APIs), Diarização e Model Router
 
+> [!IMPORTANT]
+> **Precedência (2026-12-06):** em qualquer divergência, prevalecem a [RFC 07 — Master Blueprint](07-master-blueprint.md) (decisões §1.2, §6.1, §6.1.2 e desvios §6.1.1) e os ADRs [0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md)–[0008](../adrs/0008-hybrid-calendar-integration.md). Os achados desta RFC e a errata pendente estão em [`validation-and-improvements.md`](validation-and-improvements.md). O `CircuitBreaker` implementado em `kage-core-router` já corrige o P0 de `HalfOpen` (sonda única RAII, `Retry-After`, cooldowns de credencial/cota).
+
 - **Status:** Draft
 - **Data:** 2026-12-04
 - **Crates / Componentes:** `kage-core-stt`, `kage-core-diarization`, `kage-core-router`, `kage-core-vad`, `kage-core-bus`, `kage-core-storage`, `native/macos-bridge` (`KageMacSpeech`), `kage-worker-stt` (e consumidores externos `kage-mod-summarizer`, `kage-mod-voice-studio`, `kage-mod-dictation`)

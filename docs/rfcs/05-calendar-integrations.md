@@ -1,5 +1,8 @@
 # RFC 05 — Integração de Calendários (EventKit, Google, Outlook, iCloud, iCal) e Automação
 
+> [!IMPORTANT]
+> **Precedência (2026-12-06):** em qualquer divergência, prevalecem a [RFC 07 — Master Blueprint](07-master-blueprint.md) (decisões §1.2, §6.1, §6.1.2 e desvios §6.1.1) e os ADRs [0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md)–[0008](../adrs/0008-hybrid-calendar-integration.md). Os achados desta RFC e a errata pendente estão em [`validation-and-improvements.md`](validation-and-improvements.md). Pelo ADR-0005 e ADR-0008: sem `rusqlite`/`SecretStore` próprios (usar `Database` e `SecretVault` do Core), BYO Client ID e `language_hint` por calendário, sem inferência automática.
+
 - **Status:** Draft
 - **Data:** 2026-12-04
 - **Crates / Componentes:** `kage-mod-calendar`, `native/macos-bridge` (`KageMacCalendar`), `kage-core-bus` (contrato de eventos e comandos), `kage-core-stt` / `kage-core-diarization` (consumo indireto via Core), `apps/desktop`

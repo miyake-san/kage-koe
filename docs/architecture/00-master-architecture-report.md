@@ -398,7 +398,7 @@ Como o aplicativo será usado **exclusivamente nas suas próprias máquinas** e 
 ### 8.2 Modo Instalado (Padrão) + Modo Portátil Automático (Zero-Install)
 
 Na inicialização do Core Rust, a resolução de diretórios segue prioridade determinística:
-1. Variável de ambiente `APP_DATA_DIR` (se definida).
+1. Variável de ambiente `KAGE_KOE_DATA_DIR` (se definida e não-vazia; nome canônico fixado na RFC 07 §1.2.3, substituindo o antigo `APP_DATA_DIR`).
 2. Arquivo marcador `portable.mode` (ou pasta `./data/` gravável) ao lado do executável → **Modo 100% Portátil** (útil para testar builds ou levar em SSD externo entre suas máquinas sem instalar).
 3. Padrão instalado → diretórios nativos estáveis (`~/Library/Application Support/<app>` no macOS, `%LOCALAPPDATA%\<app>` no Windows, `~/.local/share/<app>` no Linux), com a pasta de gravações/transcrições apontando para um caminho simples escolhido por você (ex.: `~/Meetings/`).
 
@@ -541,7 +541,7 @@ Contexto arquitetural fixado:
 Crie uma Especificação Técnica (RFC) ultra-densa para build, instalação, portabilidade e segurança cobrindo:
 1. Automação completa de assinatura local no **macOS** com certificado *Self-Signed* persistente no Keychain (script `openssl` + `security import` + trust de Code Signing + `codesign --force --deep --options runtime`) garantindo **zero perda de permissões TCC** (Microfone, Process Tap, EventKit, Accessibility) entre recompilações, sem conta paga Apple Developer.
 2. Script de instalação idempotente com admin (`/Applications/MeuApp.app`, remoção de quarantine, registro opcional de `LaunchAgent` e link simbólico da CLI em `/usr/local/bin`) + configuração completa de `tauri.conf.json`, `Info.plist` (`LSUIElement=true`) e `entitlements.plist`.
-3. Design do Modo Portátil opcional (detecção via `APP_DATA_DIR` / `portable.mode` / `./data`) + empacotamento equivalente para Windows (NSIS + `.zip` portátil) e Linux (`AppImage` + tarball).
+3. Design do Modo Portátil opcional (detecção via `KAGE_KOE_DATA_DIR` / `portable.mode` / `./data`) + empacotamento equivalente para Windows (NSIS + `.zip` portátil) e Linux (`AppImage` + tarball).
 4. Segurança local de dados sensíveis: criptografia opcional em repouso (SQLCipher / `age` para gravações e transcrições confidenciais) e cofre seguro de API keys.
 5. Pipeline de build reprodutível (`justfile` / Makefile local + GitHub Actions opcional) compilando Rust + ponte Swift + frontend em um único comando.
 ```

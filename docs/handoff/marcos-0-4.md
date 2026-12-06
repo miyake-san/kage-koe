@@ -25,7 +25,7 @@ Leitura mínima, nesta ordem:
 2. [RFC 07](../rfcs/07-master-blueprint.md) §1.2 (decisões canônicas), §3 (schema SQL), §5 (roadmap) e §6.1/§6.1.1 (decisões aceitas e desvios).
 3. Os ADRs [0001](../adrs/0001-rust-tauri-hexagonal-core.md)–[0008](../adrs/0008-hybrid-calendar-integration.md).
 4. A RFC específica do marco que você vai atacar (indicada em cada seção abaixo).
-5. [`docs/rfcs/validation-and-improvements.md`](../rfcs/validation-and-improvements.md) (auditoria das RFCs 01–07 de 2026-12-06, **ainda não commitada**): lista bugs P0 nas RFCs e drift entre elas e o código. Antes da fatia 4, leia em especial os itens da RFC 02 (`CircuitBreaker` em `HalfOpen`, contrato `AppleSpeechEngine`/`SttRequest`).
+5. [`docs/rfcs/validation-and-improvements.md`](../rfcs/validation-and-improvements.md) (auditoria das RFCs 01–07 de 2026-12-06): bugs P0 nas RFCs e drift entre elas e o código. A **§6** é um checklist vivo do que já foi resolvido. Antes da fatia 4, leia em especial a RFC 02: contrato `AppleSpeechEngine` (`.notDetermined` tratado como negado), `SttRequest.base_offset_ms` e `supports_language(None)`. As RFCs 01–06 têm um banner de precedência: em caso de conflito, valem a RFC 07 e os ADRs 0004–0008.
 
 ---
 
@@ -33,7 +33,7 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **Fatias 1–2 concluídas; 3 com áudio validado em hardware** | Captura dual-track **validada com fone Bluetooth** (§4.0/§4.1); faltam VAD + FLAC (fatia 3) e STT ao vivo + CLI (fatia 4, prioridade atual) |
+| **0** — Core headless | 🟡 **Fatias 1–2 concluídas; 3 quase (áudio + FLAC prontos)** | Captura dual-track **validada com fone Bluetooth** (§4.0/§4.1) e WAV → FLAC verificado; falta o VAD (fatia 3) e STT ao vivo + CLI (fatia 4, prioridade atual) |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
 | **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
@@ -54,6 +54,11 @@ Leitura mínima, nesta ordem:
 | `b33a27e` | Seleção explícita do microfone (`MicDeviceSelection`, ABI v3) e listagem de dispositivos sem TCC |
 | `bb793cc` | Mic via IOProc HAL (sem `AVAudioEngine`) e aggregate ancorado nos alto-falantes embutidos |
 | `55d2f1f` | Modo `auto` também evita microfones virtuais (Perssua, BlackHole, Loopback) |
+| `18b3d83` | Handoff: histórico da validação em hardware |
+| `dd95e5a` | Errata da RFC 07 e auditoria das RFCs 01–07 (`validation-and-improvements.md`), feitas pelo mantenedor |
+| `4afe27c` | WAV → FLAC verificado na finalização/recuperação; `notes.md`/`summary.md` reindexados; `effective_exe_dir` ciente de `.app`; probe real de escrita |
+| `b4ce32f` | `CircuitBreaker` com sonda única RAII, `Retry-After` e cooldowns de credencial/cota |
+| *(docs)* | `KAGE_KOE_DATA_DIR` no `AGENTS.md`, banner de precedência nas RFCs 01–06, triple `aarch64` na RFC 06, status de resolução na auditoria |
 
 ### Histórico da validação em hardware (MacBook Pro, macOS 26.6, Sony WH-1000XM5)
 
@@ -81,6 +86,8 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | Backend de captura macOS | `kage-core-audio/src/macos.rs` | `MacProcessTapBackend: AudioCaptureBackend`, com eventos `BackendEvent` (troca de saída, mic em uso, stream reiniciado) |
 | Pipeline de ingestão | `kage-core-audio/src/{ring,ingest,dsp,recorder,watchdog}.rs` | `pcm_ring`, `AudioIngestWorker` (disco primeiro + `AnalysisSink` 16 kHz por canal), `WavPartRecorder`, `TccSilenceWatchdog` |
 | Testes sem hardware | `kage-core-audio/src/mock.rs` | `MockAudioBackend` (seno/silêncio) para CI e testes end-to-end |
+| WAV → FLAC | `kage-core-storage/src/audio_codec.rs` | `convert_wav_to_flac` (streaming, memória constante), `verify_flac_matches_wav` (amostra a amostra), `read_wav_format`/`read_flac_format`. Chamado por `finalize_session`; `FinalAudioFormat::{Flac,Wav}` |
+| Circuit breaker | `kage-core-router/src/lib.rs` | `CircuitBreaker::try_acquire() -> Permit` (sonda única RAII), `ProviderFailure::from_http_status`, `parse_retry_after`. **Base do failover do STT ao vivo** |
 
 ---
 
@@ -113,6 +120,7 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | **`.part` em uso** | `recover_on_startup` ignora `.part` modificado há menos de 30 s (gravação ativa de outro processo). O gravador da fatia 3 precisa fazer flush pelo menos a cada 1 s para isso continuar válido. | RFC 07 §6.1.1 |
 | **Clippy `result_large_err`** | Erros que carregam `CoreCommand` precisam de `Box`; veja `CommandBusClosed`. | RFC 07 §6.1.1 |
 | **Push pelo agente** | O sandbox do agente bloqueia o GitHub (SSH e HTTPS); o push precisa rodar fora do sandbox, com aprovação do usuário. | — |
+| **Comandos encadeados (agentes)** | A política da organização proíbe encadear comandos Bash (`a && b`, `a; b`); o classificador bloqueia. Rode um comando por chamada (pipes `a \| b` são permitidos). Scripts inline (`python3 - <<EOF`) que editam vários arquivos também foram bloqueados: use a ferramenta de edição. | política da org |
 | **`sync_all` no macOS** | A std já usa `F_FULLFSYNC`; não reimplemente com `fcntl`. | `atomic.rs` |
 
 ---
@@ -146,7 +154,7 @@ Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOPro
 | Probe do pipeline real | ✅ validado (2026-12-06) | `examples/record_probe.rs` | `cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- <seg> [auto\|default\|<UID>]`; ouça o WAV (esquerda = mic, direita = sistema). **Validado em hardware** com o fone Sony WH-1000XM5 conectado, depois de 3 rodadas de correção (`7085c41`, `b33a27e`, `bb793cc`): mic HAL direto, sem HFP, relógio nos alto-falantes embutidos. Os UIDs aparecem na lista do início. |
 | Política do mic `auto` | ✅ | `KageMacAudio/InputDevices.swift` | Usa o padrão do sistema, exceto Bluetooth (HFP) ou **virtual** (ex.: *Perssua*, que é só um "meio de campo" de captação do app Perssua; BlackHole, Loopback): nesses casos usa o mic embutido. Virtuais continuam disponíveis via UID. |
 | Auto-recuperação dos streams | ✅ | `KageMacAudio` + `src/ingest.rs` | Watchdog a cada 500 ms: um stream mais de 1,5 s sem frames é reconstruído, com evento `StreamRestarted` (ABI v2). Saltos de mais de 100 ms no relógio do host viram silêncio (`IngestReport.gap_filled_ms`). |
-| **Conversão para FLAC** | ⬜ | `src/encode.rs` (novo) + `kage-core-storage` | **Decisão (RFC 07 §6.1.2):** ao finalizar, converte `audio.wav` → `audio.flac` (encoder Rust puro, ex.: `flacenc`), verifica (decodifica e compara o número de frames) e só então apaga o WAV. `detect_audio` no storage deve preferir `audio.flac`. Também roda em `recover_on_startup` depois do reparo do `.wav.part`. |
+| Conversão para FLAC | ✅ (`4afe27c`) | `kage-core-storage/src/audio_codec.rs` + `session_store.rs` (`ensure_flac`) | Ao finalizar (e na recuperação, depois do reparo do `.wav.part`): `audio.wav` → `audio.flac` em streaming (`flacenc`), verificado amostra a amostra com `claxon`, e só então o WAV é apagado. É seguro contra crash em qualquer ponto (os dois arquivos presentes, FLAC que não confere). Falha na conversão não é fatal: mantém o WAV e preenche `FinalizedSession.audio_conversion_error`. Ficou no storage, e não no audio: ver RFC 07 §6.1.1. **Ainda não testado com uma gravação real longa**: o `record_probe` grava fora do `SessionStore`. |
 | **Silero VAD** | ⬜ | `crates/core/kage-core-vad` | `ort = "2.0.0-rc.9"` (`load-dynamic`), `ndarray = "0.16"`, `SileroVadConfig::meeting_default()` / `dictation_default()` (valores na RFC 07 §1.2.3) e `SpeechSegmenter`. Implemente como `AnalysisSink` (ou alimentado por um). O modelo fica em `_system/models/silero-vad/` com SHA-256; nos testes, use um backend de VAD falso por energia para não depender do modelo. **Hardened Runtime:** a dylib do onnxruntime vai assinada em `Contents/Frameworks/` (RFC 07 §1.2.1). |
 
 **Desvios registrados (RFC 07 §6.1.1):** trait de backend síncrona com `CaptureSinks`, formato em banda nos pacotes e WAV 16-bit estéreo antes do Opus.
@@ -217,7 +225,7 @@ cargo test --locked -p kage-core-stt -p kage-worker-stt
 
 | Fatia | Entregas | Notas |
 |---|---|---|
-| 1. Router e filas | `ResilientRouter`, `CircuitBreaker` (sonda única em HalfOpen), `PrivacyProfile::AirGappedLocalOnly` estrutural, trait `DurableJobQueue` em `kage-core-router` (**sem rusqlite**), `SqliteRouterJobQueue` (`router_jobs`) + `PipelineJobQueue` (`pipeline_jobs`) em `kage-core-storage` (nova migração `core_storage` v2, DDL na RFC 07 §3.3 tabelas 9–10), `SecretVault` (`OsKeyringVault` com `keyring = "3"`, `PortableAgeVault` com `age = "0.11"`), clientes BYOK | Ao criar `pipeline_jobs`: `finalize_session` insere o job **na mesma transação** antes de publicar `SessionCompleted` (outbox), e `recover_on_startup` passa a preencher `stale_jobs_requeued`. |
+| 1. Router e filas | `ResilientRouter`, `CircuitBreaker` (**✅ já implementado em `b4ce32f`**: sonda única RAII, `Retry-After`, cooldowns de credencial/cota), `PrivacyProfile::AirGappedLocalOnly` estrutural, trait `DurableJobQueue` em `kage-core-router` (**sem rusqlite**), `SqliteRouterJobQueue` (`router_jobs`) + `PipelineJobQueue` (`pipeline_jobs`) em `kage-core-storage` (nova migração `core_storage` v2, DDL na RFC 07 §3.3 tabelas 9–10), `SecretVault` (`OsKeyringVault` com `keyring = "3"`, `PortableAgeVault` com `age = "0.11"`), clientes BYOK | Ao criar `pipeline_jobs`: `finalize_session` insere o job **na mesma transação** antes de publicar `SessionCompleted` (outbox), e `recover_on_startup` passa a preencher `stale_jobs_requeued`. |
 | 2. Summarizer | Fusão `notes.md` > transcript > metadata, Map-Reduce, `minijinja` + frontmatter (`serde_yml`), escrita atômica de `summary.md`, tabela `summaries` | Templates em `templates/summaries/` (já existem 2); `SessionStore::update_summary` precisa ser criado no storage. |
 | 3. Conversor | `comrak` → `DocumentIr` → `KageTypstWorld` (sandbox, sem rede, fontes embarcadas) + `docx-rs` + HTML/TXT/SRT/VTT | **Pode começar já**: é Rust puro e não depende dos Marcos 0–1. Inclua o teste de injeção `#read("/etc/passwd")` (RFC 07 risco #7). Tema inicial: `templates/pdf/executive-clean.typ`. |
 | 1b. STT em nuvem por streaming | Adaptadores da trait de streaming do Marco 0: **Deepgram / AssemblyAI** (WebSocket), **OpenAI Realtime** (`gpt-4o-transcribe`) e **Gemini Live**, via `tokio-tungstenite` (rustls), chaves BYOK no `SecretVault`, failover pelo `ResilientRouter` | Decisão de 2026-12-06 (RFC 07 §6.1.2). Bloqueado estruturalmente em `AirGappedLocalOnly`. Cada canal é um stream separado, para manter "Você" vs "Remoto". |
@@ -279,7 +287,8 @@ launchctl print "gui/$(id -u)/dev.miyake.kagekoe.exporter"
 ## 9. Backlog transversal
 
 - [ ] **RFC 07 → `Accepted`:** só falta `docs/architecture/diagrams/` (diagramas editáveis do DAG, do ER e do fluxo de captura).
-- [ ] **Errata das RFCs:** aplicar os achados de [`validation-and-improvements.md`](../rfcs/validation-and-improvements.md), começando pelas seções normativas da RFC 07 (§2.3, §3.3) e pela RFC 01 (ABI v3, mic HAL, relógio embutido), que ficaram atrás do código.
+- [x] ~~Errata da RFC 07~~ (mantenedor, `dd95e5a`) e itens automáticos da auditoria (`4afe27c`, `b4ce32f` + docs). O que resta está na **§6 de [`validation-and-improvements.md`](../rfcs/validation-and-improvements.md)**: checagem de `Float32` no tap (precisa de hardware), `ResilientRouter::execute` + streaming, scripts de codesign/instalação (precisam ser executados pelo mantenedor) e diagramas.
+- [ ] **Decisões em aberto da auditoria (§5):** 1) janela `hud` (`tauri-nspanel` × `NSPanel` nativo, Marco 1); 2) diarização em processo × worker (Marco 3); 3) G2P do Kokoro sem GPLv3 (Marco 4); **4) identidade TCC das CLIs (bloqueia o `__info_plist` da fatia 4)**; 5) banner nas RFCs 01–06 × reescrita (banner aplicado como interino).
 - [ ] **PR para `main`:** a branch está publicada e a captura foi validada em hardware; o PR pode ser aberto agora ou ao final do Marco 0.
 - [x] ~~Remover `tracing`/`authors`/`repository` do workspace~~ (feito em `d308d34`). Ainda restam dependências não usadas nos stubs `kage-mod-*` (avisos do cargo).
 - [ ] `brew install just` na máquina (os scripts também funcionam direto).

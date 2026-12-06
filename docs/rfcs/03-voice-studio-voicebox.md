@@ -1,5 +1,8 @@
 # RFC 03 — Voice Studio (`kage-mod-voice-studio`), Ditado Global (`kage-mod-dictation`) e Gateway MCP/OpenAI (`kage-mod-mcp`)
 
+> [!IMPORTANT]
+> **Precedência (2026-12-06):** em qualquer divergência, prevalecem a [RFC 07 — Master Blueprint](07-master-blueprint.md) (decisões §1.2, §6.1, §6.1.2 e desvios §6.1.1) e os ADRs [0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md)–[0008](../adrs/0008-hybrid-calendar-integration.md). Os achados desta RFC e a errata pendente estão em [`validation-and-improvements.md`](validation-and-improvements.md). Atenção: os números de ADR propostos aqui (ex.: `ADR-0004`) já pertencem a outras decisões.
+
 - **Status:** Draft
 - **Data:** 2026-12-04
 - **Crates / Componentes:** `kage-mod-voice-studio`, `kage-mod-dictation`, `kage-mod-mcp` (consumindo `kage-core-audio`, `kage-core-vad`, `kage-core-stt`, `kage-core-router`, `kage-core-storage`, `kage-core-bus`; integrando via portas desacopladas com `kage-mod-summarizer` e `apps/desktop`)

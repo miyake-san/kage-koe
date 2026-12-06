@@ -1,5 +1,8 @@
 # RFC 06 — Build Reprodutível, Assinatura Local (Self-Signed / TCC), Instalação, Modo Portátil e Segurança
 
+> [!IMPORTANT]
+> **Precedência (2026-12-06):** em qualquer divergência, prevalecem a [RFC 07 — Master Blueprint](07-master-blueprint.md) (decisões §1.2, §6.1, §6.1.2 e desvios §6.1.1) e os ADRs [0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md)–[0008](../adrs/0008-hybrid-calendar-integration.md). Os achados desta RFC e a errata pendente estão em [`validation-and-improvements.md`](validation-and-improvements.md). Já corrigido: `effective_exe_dir` resolve `X.app/Contents/MacOS` para a pasta do bundle (o modo portátil do `.app` funciona), com probe real de escrita, e o triple Rust do `justfile` abaixo é `aarch64-apple-darwin`. Não substitua `scripts/verify-boundaries.sh` pelo snippet desta RFC, que é menos rígido.
+
 - **Status:** Draft
 - **Data:** 2026-12-04
 - **Crates / Componentes:** `scripts/setup-macos-codesign.sh`, `scripts/install-macos.sh`, `justfile`, `native/macos-bridge`, `apps/desktop/src-tauri`, `crates/core/kage-core-storage`, `crates/core/kage-core-cli`, `crates/core/kage-core-bus`, `crates/modules/kage-mod-scheduler`, `crates/modules/kage-mod-calendar`, `.gitignore`, `.github/workflows/ci-release.yml` (proposto)
@@ -1089,9 +1092,11 @@ build-ui:
     npm --prefix apps/desktop/ui ci
     npm --prefix apps/desktop/ui run build
 
-# Compila SwiftPM + Core + Módulos + Frontend + Tauri v2 (.app assinado) em 1 comando
+# Compila SwiftPM + Core + Módulos + Frontend + Tauri v2 (.app assinado) em 1 comando.
+# Errata 2026-12-06: o Swift usa `--arch arm64`, mas Cargo/Tauri exigem o triple `aarch64-apple-darwin`
+# (`arm64-apple-darwin` não existe no Rust); `x86_64` é igual nos dois.
 build-macos arch="arm64": test-core verify-boundaries (build-swift arch) build-core build-ui
-    cargo tauri build --manifest-path apps/desktop/src-tauri/Cargo.toml --target {{arch}}-apple-darwin --bundles app
+    cargo tauri build --manifest-path apps/desktop/src-tauri/Cargo.toml --target {{ if arch == "arm64" { "aarch64" } else { arch } }}-apple-darwin --bundles app
 
 # Monta pacote portátil macOS (.zip) contendo portable.mode + data/
 package-macos-portable version="0.1.0" arch="arm64": (build-macos arch)
@@ -1101,7 +1106,7 @@ package-macos-portable version="0.1.0" arch="arm64": (build-macos arch)
     rm -rf "${OUT_DIR}" "dist/KageKoe-{{version}}-macos-{{arch}}-portable.zip"
     mkdir -p "${OUT_DIR}/data"
     touch "${OUT_DIR}/portable.mode"
-    ditto "apps/desktop/src-tauri/target/{{arch}}-apple-darwin/release/bundle/macos/KageKoe.app" "${OUT_DIR}/KageKoe.app"
+    ditto "apps/desktop/src-tauri/target/{{ if arch == "arm64" { "aarch64" } else { arch } }}-apple-darwin/release/bundle/macos/KageKoe.app" "${OUT_DIR}/KageKoe.app"
     cp "target/release/kage-core" "${OUT_DIR}/kage-core"
     ditto -c -k --sequesterRsrc --keepParent "${OUT_DIR}" "dist/KageKoe-{{version}}-macos-{{arch}}-portable.zip"
 

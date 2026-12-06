@@ -1,5 +1,8 @@
 # RFC 04: Armazenamento Local (Filesystem-First + SQLite), Templates MiniJinja, Conversor Universal Embutido e Agendador Resiliente
 
+> [!IMPORTANT]
+> **Precedência (2026-12-06):** em qualquer divergência, prevalecem a [RFC 07 — Master Blueprint](07-master-blueprint.md) (decisões §1.2, §6.1, §6.1.2 e desvios §6.1.1) e os ADRs [0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md)–[0008](../adrs/0008-hybrid-calendar-integration.md). Os achados desta RFC e a errata pendente estão em [`validation-and-improvements.md`](validation-and-improvements.md). O `kage-core-storage` implementado é a referência do storage: migração `core_storage` v1 (`sessions_fts` sem `session_id`), `SessionStore` com `FinalizedSession`, reindexação de `notes.md`/`summary.md` e `audio.flac` como padrão. O agendador evolui para workflows na RFC 08.
+
 - **Status:** Draft
 - **Data:** 2026-12-04
 - **Crates / Componentes:** `kage-core-storage`, `kage-core-bus`, `kage-core-cli`, `kage-mod-summarizer`, `kage-mod-converter`, `kage-mod-scheduler`, CLI composta `kage` (Anel Externo, ex.: `crates/modules/kage-ctl` / `apps/cli`)
