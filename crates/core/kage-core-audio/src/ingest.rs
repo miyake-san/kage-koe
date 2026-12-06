@@ -81,6 +81,8 @@ pub struct IngestReport {
     pub dropped_frames: u64,
     /// Frames de silêncio inseridos para alinhar trilhas com relógios independentes.
     pub padded_frames: u64,
+    /// Silêncio inserido (ms, somado entre trilhas) onde um stream parou e voltou.
+    pub gap_filled_ms: u64,
     pub silence_alerts: Vec<AudioChannelSource>,
 }
 
@@ -147,7 +149,15 @@ struct Track {
     mono: Vec<f32>,
     disk_out: Vec<f32>,
     analysis_out: Vec<f32>,
+    /// Relógio do host (ns) esperado para o próximo pacote; detecta streams que pararam e voltaram.
+    next_host_ns: Option<u64>,
+    gap_filled_ms: u64,
 }
+
+/// Saltos no relógio do host acima disso viram silêncio (jitter normal de callback fica abaixo).
+const GAP_FILL_THRESHOLD_NS: u64 = 100_000_000;
+/// Saltos absurdos (relógio inválido, suspensão longa) não são preenchidos.
+const GAP_FILL_MAX_NS: u64 = 30 * 60 * 1_000_000_000;
 
 impl Track {
     fn new(channel: AudioChannelSource, consumer: PcmConsumer, cfg: &IngestConfig) -> Self {
@@ -163,7 +173,28 @@ impl Track {
             mono: Vec::with_capacity(4096),
             disk_out: Vec::with_capacity(8192),
             analysis_out: Vec::with_capacity(4096),
+            next_host_ns: None,
+            gap_filled_ms: 0,
         }
+    }
+
+    /// Se o stream ficou parado (callbacks pararam e voltaram), insere o silêncio equivalente para
+    /// manter a trilha fiel ao relógio de parede (os timestamps da transcrição dependem disso).
+    fn fill_gap_before(&mut self, pkt: &PcmPacket) {
+        let rate = u64::from(pkt.sample_rate_hz.max(1));
+        if let Some(expected) = self.next_host_ns {
+            let gap_ns = pkt.host_time_ns.saturating_sub(expected);
+            if (GAP_FILL_THRESHOLD_NS..=GAP_FILL_MAX_NS).contains(&gap_ns) {
+                let gap_frames = (gap_ns * rate / 1_000_000_000) as usize;
+                self.mono.clear();
+                self.mono.resize(gap_frames, 0.0);
+                self.to_disk.process(&self.mono, &mut self.disk_out);
+                self.to_analysis.process(&self.mono, &mut self.analysis_out);
+                self.gap_filled_ms += gap_ns / 1_000_000;
+            }
+        }
+        let duration_ns = pkt.frames() as u64 * 1_000_000_000 / rate;
+        self.next_host_ns = Some(pkt.host_time_ns.saturating_add(duration_ns));
     }
 
     /// Processa um pacote; deixa a saída em `disk_out` / `analysis_out`.
@@ -179,6 +210,7 @@ impl Track {
             self.to_disk = StreamResampler::new(pkt.sample_rate_hz, self.disk_hz);
             self.to_analysis = StreamResampler::new(pkt.sample_rate_hz, self.analysis_hz);
         }
+        self.fill_gap_before(pkt);
         self.mono.clear();
         downmix_to_mono(pkt.samples(), pkt.channels, &mut self.mono);
         self.to_disk.process(&self.mono, &mut self.disk_out);
@@ -285,6 +317,7 @@ fn run(
             .map(|t| t.consumer.stats().dropped_frames.load(Ordering::Relaxed))
             .sum(),
         padded_frames: aligner.padded_frames(),
+        gap_filled_ms: tracks.iter().map(|t| t.gap_filled_ms).sum(),
         silence_alerts: alerts,
     })
 }

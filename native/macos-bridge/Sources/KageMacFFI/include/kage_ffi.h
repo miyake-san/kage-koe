@@ -11,7 +11,8 @@ extern "C" {
 #endif
 
 /// Versão do ABI. Incrementar a cada mudança incompatível de struct/callback.
-#define KAGE_FFI_ABI_VERSION 1u
+/// v2: + `KAGE_EVENT_STREAM_RESTARTED` (watchdog de vida dos streams).
+#define KAGE_FFI_ABI_VERSION 2u
 
 typedef enum KageAudioStatus {
     KAGE_AUDIO_OK = 0,
@@ -33,7 +34,10 @@ typedef enum KageMacAudioEventKind {
     KAGE_EVENT_DEVICE_SWITCHED = 1,
     KAGE_EVENT_DEVICE_DISCONNECTED = 2,
     KAGE_EVENT_TARGET_PID_EXITED = 3,
-    KAGE_EVENT_SAMPLE_RATE_CHANGED = 4
+    KAGE_EVENT_SAMPLE_RATE_CHANGED = 4,
+    /// Um stream parou de entregar frames (ou o AVAudioEngine mudou de configuração) e foi
+    /// reconstruído automaticamente. `value_u32` = ms parado; `detail_utf8` = motivo.
+    KAGE_EVENT_STREAM_RESTARTED = 5
 } KageMacAudioEventKind;
 
 typedef struct KageTapStartConfig {
@@ -68,6 +72,10 @@ typedef void (*KageAudioEventCallback)(void* user_data,
                                        const char* detail_utf8);
 
 uint32_t kage_ffi_abi_version(void);
+
+/// Contadores atômicos relaxed (RT-safe), usados pelo watchdog de vida dos streams.
+void kage_ffi_counter_add(uint64_t* counter, uint64_t value);
+uint64_t kage_ffi_counter_load(const uint64_t* counter);
 
 #ifdef __cplusplus
 }

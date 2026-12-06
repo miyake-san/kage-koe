@@ -32,6 +32,7 @@ fn main() {
 
     let (mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
     let (sys_p, sys_c) = pcm_ring(DEFAULT_RING_PACKETS);
+    let (mic_stats, sys_stats) = (mic_p.stats(), sys_p.stats());
     let cfg = IngestConfig::new(session_id, dir.clone(), CaptureMode::MeetingDualTrack);
     let worker = AudioIngestWorker::spawn(
         cfg,
@@ -64,8 +65,27 @@ fn main() {
         .expect("falha ao iniciar a captura");
 
     println!("Gravando {secs}s em {} …", dir.display());
-    for _ in 0..secs * 10 {
+    println!("  seg | mic frames/s | sistema frames/s   (esperado ~48000 em cada)");
+    let (mut last_mic, mut last_sys) = (0u64, 0u64);
+    for tick in 1..=secs * 10 {
         std::thread::sleep(Duration::from_millis(100));
+        if tick % 10 == 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (mic, sys) = (
+                mic_stats.received_frames.load(Relaxed),
+                sys_stats.received_frames.load(Relaxed),
+            );
+            let flag = |d: u64| if d == 0 { " ✗ parado" } else { "" };
+            println!(
+                "  {:>3} | {:>12}{} | {:>16}{}",
+                tick / 10,
+                mic - last_mic,
+                flag(mic - last_mic),
+                sys - last_sys,
+                flag(sys - last_sys)
+            );
+            (last_mic, last_sys) = (mic, sys);
+        }
         while let Ok(ev) = events.try_recv() {
             match ev {
                 CoreEvent::AudioSilenceWarning {
@@ -95,8 +115,8 @@ fn main() {
         report.system_frames_received
     );
     println!(
-        "  descartados (backpressure): {} | silêncio de alinhamento: {} frames | alertas TCC: {:?}",
-        report.dropped_frames, report.padded_frames, report.silence_alerts
+        "  descartados (backpressure): {} | alinhamento: {} frames | lacunas preenchidas: {} ms | alertas TCC: {:?}",
+        report.dropped_frames, report.padded_frames, report.gap_filled_ms, report.silence_alerts
     );
     println!("  Ouça com: open \"{}\"", report.recording.path.display());
 

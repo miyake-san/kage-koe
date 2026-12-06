@@ -92,6 +92,11 @@ unsafe extern "C" fn on_event(
         }
         KAGE_EVENT_DEVICE_DISCONNECTED => BackendEvent::DeviceDisconnected { channel, detail },
         KAGE_EVENT_TARGET_PID_EXITED => BackendEvent::TargetProcessExited { pid: value },
+        KAGE_EVENT_STREAM_RESTARTED => BackendEvent::StreamRestarted {
+            channel,
+            stalled_ms: value,
+            reason: detail,
+        },
         _ => return,
     };
     sink(event);

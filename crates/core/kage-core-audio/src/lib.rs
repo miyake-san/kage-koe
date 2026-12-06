@@ -82,6 +82,13 @@ pub enum BackendEvent {
     TargetProcessExited {
         pid: u32,
     },
+    /// O backend detectou um stream parado e o reconstruiu sozinho. A lacuna vira silêncio no
+    /// arquivo (preenchimento pelo relógio do host na ingestão).
+    StreamRestarted {
+        channel: AudioChannelSource,
+        stalled_ms: u32,
+        reason: String,
+    },
 }
 
 impl BackendEvent {
@@ -264,6 +271,59 @@ mod tests {
             "gravação continua apesar do alerta"
         );
         assert!(dir.path().join("audio.wav").exists());
+    }
+
+    #[test]
+    fn stalled_stream_gap_is_filled_with_silence_to_keep_wall_clock_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let cfg = IngestConfig::new(
+            Uuid::new_v4(),
+            dir.path().to_path_buf(),
+            CaptureMode::MicOnly,
+        );
+        let worker = AudioIngestWorker::spawn(
+            cfg,
+            IngestInputs {
+                mic: Some(c),
+                system: None,
+            },
+            Box::new(NullAnalysisSink),
+            None,
+        )
+        .unwrap();
+
+        let block = vec![0.3f32; 480]; // 10 ms a 48 kHz
+        let push_second = |p: &mut PcmProducer, start_ns: u64| {
+            for i in 0..100u64 {
+                while p.free_packets() == 0 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                p.push_interleaved(48_000, 1, &block, start_ns + i * 10_000_000);
+            }
+        };
+        push_second(&mut p, 0); // 0–1 s
+        push_second(&mut p, 3_000_000_000); // callbacks pararam 2 s e voltaram (3–4 s)
+        drop(p);
+        let report = worker.stop().unwrap();
+
+        assert!(
+            (report.gap_filled_ms as i64 - 2_000).abs() <= 15,
+            "{}",
+            report.gap_filled_ms
+        );
+        assert!(
+            (report.recording.duration_ms() as i64 - 4_000).abs() <= 15,
+            "{:?}",
+            report.recording
+        );
+    }
+
+    #[test]
+    fn small_callback_jitter_is_not_treated_as_a_gap() {
+        let (dir, report, _) = run_mock_session(Some(sine(48_000, 1)), None, 1, None);
+        drop(dir);
+        assert_eq!(report.gap_filled_ms, 0);
     }
 
     #[test]

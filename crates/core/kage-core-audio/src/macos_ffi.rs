@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::os::raw::c_char;
 
 /// Deve coincidir com `KAGE_FFI_ABI_VERSION` em `kage_ffi.h`.
-pub const EXPECTED_ABI_VERSION: u32 = 1;
+pub const EXPECTED_ABI_VERSION: u32 = 2;
 
 pub const KAGE_AUDIO_OK: i32 = 0;
 pub const KAGE_AUDIO_ERR_UNSUPPORTED_OS: i32 = -1;
@@ -25,6 +25,7 @@ pub const KAGE_EVENT_DEVICE_SWITCHED: u32 = 1;
 pub const KAGE_EVENT_DEVICE_DISCONNECTED: u32 = 2;
 pub const KAGE_EVENT_TARGET_PID_EXITED: u32 = 3;
 pub const KAGE_EVENT_SAMPLE_RATE_CHANGED: u32 = 4;
+pub const KAGE_EVENT_STREAM_RESTARTED: u32 = 5;
 
 #[repr(C)]
 pub struct KageTapStartConfig {
