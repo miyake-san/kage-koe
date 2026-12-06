@@ -1,0 +1,254 @@
+# Handoff — Roadmap de Implementação (Marcos 0 → 4)
+
+> **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
+>
+> - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
+> - **Atualizado em:** 2026-12-05 · **Branch:** `miyake-san/chore-rust-workspace-setup` (publicada em `origin`)
+
+---
+
+## 0. Como retomar em 5 minutos
+
+```bash
+git switch miyake-san/chore-rust-workspace-setup && git pull
+cargo test --workspace                      # deve ficar verde
+./scripts/verify-boundaries.sh              # deve terminar em "verify-boundaries: OK"
+swift build --package-path native/macos-bridge
+cargo test -p kage-core-audio --features macos-process-tap   # só macOS
+```
+
+Leitura mínima, nesta ordem:
+1. [AGENTS.md](../../AGENTS.md): o contrato de engenharia (fronteira do Core, stealth, anti-perda).
+2. [RFC 07](../rfcs/07-master-blueprint.md) §1.2 (decisões canônicas), §3 (schema SQL), §5 (roadmap) e §6.1/§6.1.1 (decisões aceitas e desvios).
+3. Os ADRs [0001](../adrs/0001-rust-tauri-hexagonal-core.md)–[0008](../adrs/0008-hybrid-calendar-integration.md).
+4. A RFC específica do marco que você vai atacar (indicada em cada seção abaixo).
+
+---
+
+## 1. Estado atual
+
+| Marco | Status | Observação |
+|---|---|---|
+| **0** — Core headless | 🟡 **Fatias 1–2 de 4 concluídas** | Process Tap validado em hardware (§4.0); faltam as fatias 3–4 |
+| **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
+| **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
+| **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
+| **4** — Voice Studio + Ditado + MCP + Criptografia | ⚪ Não iniciado | Depende dos Marcos 2–3 |
+
+### Commits já feitos
+
+| Commit | Conteúdo |
+|---|---|
+| `0684a8f` | RFCs 01–07, as 4 decisões aceitas, os desvios, ADRs 0004–0008 e a config de exemplo |
+| `232df7c` | Fatia 1: `kage-core-bus`, `kage-core-storage` e CLI `kage-core` (`status`/`doctor`/`sessions`/`search`), mais `verify-boundaries` |
+| `d178f57` | Fatia 2: SwiftPM dividido em 5 alvos, Process Tap em `KageMacAudio` e feature `macos-process-tap` |
+| `72ab189` | Probe manual `crates/core/kage-core-audio/examples/tap_probe.rs` |
+
+### O que já existe e pode ser reutilizado
+
+| Componente | Onde | Pronto para |
+|---|---|---|
+| Contrato de eventos/comandos | `crates/core/kage-core-bus/src/lib.rs` | `CoreCommand`, `CommandBus`, `CoreEvent` (12 variantes), porta `SecretVault`, `RedactedSecret` |
+| Caminhos do workspace | `kage-core-storage/src/paths.rs` | `WorkspacePaths::resolve`, `AppRuntimeDirs`, `OsBaseDirs`, `effective_exe_dir` (AppImage) |
+| Escrita atômica | `kage-core-storage/src/atomic.rs` | `atomic_write_bytes` (retorna SHA-256), `sha256_file` |
+| Banco SQLite | `kage-core-storage/src/db.rs` | `Database::write` (ator escritor único), `Database::read` (pool), `apply_migrations(component, …)` |
+| Sessões + busca | `kage-core-storage/src/session_store.rs` | `SessionStore` (create/append/finalize/notes/search/list) e `recover_on_startup` |
+| Reparo de áudio | `kage-core-storage/src/recovery.rs` | `repair_wav_in_place`, `repair_ogg_in_place` |
+| Ponte de áudio macOS | `native/macos-bridge/Sources/KageMacAudio/` + `include/kage_mac_audio.h` | Process Tap + mic via C-ABI; bindings em `kage-core-audio/src/macos_ffi.rs` |
+
+---
+
+## 2. Regras invioláveis (verificadas ou a verificar)
+
+1. **Fronteira do Core:** nada em `crates/core/*` depende de `kage-mod-*`, Tauri, typst/docx-rs/comrak/minijinja, axum/rmcp, AppKit ou EventKit. `./scripts/verify-boundaries.sh` verifica isso. **Ao adicionar um crate proibido novo, estenda o regex `FORBIDDEN_IN_CORE` do script.**
+2. **SQLite único:** só `kage-core-storage` depende de `rusqlite`. Módulos externos recebem o `Database` injetado e registram migrações próprias com `component = "mod_<nome>"`. Nunca edite uma migração publicada; crie a próxima versão.
+3. **Filesystem-first:** a pasta da sessão é a fonte da verdade, gravada antes do índice; o índice deve ser sempre reconstruível com `kage-core doctor`.
+4. **Anti-perda:** o áudio bruto vai para o disco (`.part`) **antes** de qualquer STT ou API.
+5. **Tempo real:** nada de alocação, lock, I/O ou ARC nos callbacks de áudio. Use SPSC `rtrb` e atômicos.
+6. **Isolamento de memória:** modelos pesados rodam em worker ou sidecar encerrável, nunca no processo principal (ADR-0006).
+7. **Segredos:** nunca em `config.toml`, SQLite, logs ou git; só via `SecretVault`. Não commitar gravações, modelos, `.key`/`.p12`.
+8. **Scripts:** `set -euo pipefail` e idempotentes.
+9. **Commits:** Conventional Commits, um commit por fatia, com `cargo fmt`, `cargo test --workspace`, `clippy -D warnings` e `verify-boundaries` verdes antes.
+
+---
+
+## 3. Armadilhas já descobertas (leia antes de codar)
+
+| Armadilha | Detalhe | Onde está documentado |
+|---|---|---|
+| **FTS5 de conteúdo externo** | As colunas da tabela FTS precisam ter o **mesmo nome** das colunas da tabela de conteúdo. O DDL original da RFC tinha `session_id` em `sessions_fts`, mas `sessions` usa `id`. Vale também para `transcript_chunks`/`transcript_vec` no Marco 3. | RFC 07 §6.1.1 |
+| **TCC não roda em agente** | Executar captura de áudio, Speech, Calendar ou Accessibility dispara prompts na tela do usuário. Agentes devem escrever testes que **não toquem o hardware** e deixar um probe manual (veja `tap_probe.rs`). | — |
+| **TCC na CLI** | Binários fora de `.app` precisam de `__TEXT,__info_plist` embutido e de assinatura com `KageKoe Local Dev`; senão o TCC atribui a permissão ao terminal ou aborta com `SIGABRT`. | RFC 06 §3.4, ADR-0003 |
+| **Ponte Swift opcional** | `kage-core-audio` só linka Swift com `--features macos-process-tap` (o `build.rs` roda `swift build` em `OUT_DIR`). O padrão sem feature mantém `cargo test -p 'kage-core-*'` funcionando em qualquer SO e no CI Linux. Siga o mesmo padrão para `KageMacSpeech` (`macos-apple-speech`). | ADR-0004, RFC 07 §6.1.1 |
+| **`KageMacFFI` é C** | Os tipos do ABI ficam em `Sources/KageMacFFI/include/kage_ffi.h`; os protótipos ficam em `native/macos-bridge/include/*.h`. Não declare o protótipo de uma função `@_cdecl` dentro do módulo que o Swift importa (gera conflito de símbolo). Ao mudar o ABI, incremente `KAGE_FFI_ABI_VERSION` **e** `EXPECTED_ABI_VERSION` no Rust. | — |
+| **`.part` em uso** | `recover_on_startup` ignora `.part` modificado há menos de 30 s (gravação ativa de outro processo). O gravador da fatia 3 precisa fazer flush pelo menos a cada 1 s para isso continuar válido. | RFC 07 §6.1.1 |
+| **Clippy `result_large_err`** | Erros que carregam `CoreCommand` precisam de `Box`; veja `CommandBusClosed`. | RFC 07 §6.1.1 |
+| **Push pelo agente** | O sandbox do agente bloqueia o GitHub (SSH e HTTPS); o push precisa rodar fora do sandbox, com aprovação do usuário. | — |
+| **`sync_all` no macOS** | A std já usa `F_FULLFSYNC`; não reimplemente com `fcntl`. | `atomic.rs` |
+
+---
+
+## 4. Marco 0 — Core Headless Testável (restante)
+
+**Objetivo:** pipeline `Captura dual-track → Disco anti-crash → VAD → STT → SQLite FTS5 → kage-core` 100% headless no macOS, sem UI nem módulos externos.
+**RFCs:** [01 §3.1, §3.3, §3.5](../rfcs/01-audio-stealth.md) · [02 §3, §4.3, §7.2](../rfcs/02-stt-diarization-router.md) · [04 §3.1](../rfcs/04-storage-templates-converter-scheduler.md) · [06 §3.4](../rfcs/06-build-packaging-security.md)
+
+### 4.0 ✅ Process Tap validado em hardware real (2026-12-06)
+```text
+$ cargo run -p kage-core-audio --features macos-process-tap --example tap_probe -- 5
+ABI v1 | Process Tap suportado: true | Mic TCC: Authorized
+Sistema       246272 frames  48000 Hz x2  pico 0.8018  ✓ OK
+Microfone     240000 frames  48000 Hz x1  pico 0.7396  ✓ OK
+```
+O tap entrega frames continuamente (inclusive em silêncio) e o mic está a 48 kHz mono no MacBook Pro.
+**Ainda não testado:** a troca de saída durante a captura (alto-falante ↔ AirPods), que deve gerar `evento kind=1`. Repita o probe trocando a saída antes de fechar o Marco 0.
+Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOProc, −6 microfone negado. Se o sistema vier só com silêncio, libere em *Ajustes › Privacidade e Segurança › Gravação de Áudio do Sistema*.
+
+### 4.1 Fatia 3: pipeline lock-free + gravador + VAD
+| Item | Arquivos | Notas |
+|---|---|---|
+| Wrapper seguro da sessão macOS | `kage-core-audio/src/macos.rs` (novo) | `struct MacProcessTapBackend: AudioCaptureBackend`. O `user_data` aponta para os produtores `rtrb` (um por canal). Destroy no `Drop`. Eventos (`DEVICE_SWITCHED`, `TARGET_PID_EXITED`) viram `CoreEvent::AudioDeviceSwitched`, pela fila de controle e não pelo RT. |
+| SPSC + ingestão | `kage-core-audio/src/pipeline.rs` | `rtrb = "0.3"` (`write_chunk_uninit`), drop counter atômico em backpressure e `AudioIngestWorker` em thread dedicada consumindo os dois anéis. |
+| `TccSilenceWatchdog` | `kage-core-audio/src/watchdog.rs` | Já existe `is_absolute_silence`. Se não houver nenhuma amostra ≠ 0 nos primeiros 2000 ms, emite `AudioSilenceWarning` **sem** parar a gravação. Teste com backend mock injetando zeros (RFC 07 risco #1). |
+| Gravador anti-crash | `kage-core-audio/src/recorder.rs` | Comece por **WAV** (`hound = "3.5"`): `audio.wav.part` com flush a cada 1 s, fsync a cada 5 s e rename para `audio.wav` no stop. Opus (`ogg` + `audiopus`, feature `opus-recording`) pode vir depois, por causa do CMake. A recuperação já está pronta no storage. **Teste de caos:** `SIGKILL` aos 10 s, depois `kage-core doctor` recupera ≥ 9 s. |
+| Reamostragem | `kage-core-audio/src/resample.rs` | `rubato = "0.16"`: 48 kHz estéreo → 16 kHz mono para VAD/STT. O disco guarda o áudio na taxa nativa. |
+| Silero VAD | `crates/core/kage-core-vad` | `ort = "2.0.0-rc.9"` (`load-dynamic`), `ndarray = "0.16"`, `SileroVadConfig::meeting_default()` / `dictation_default()` (valores na RFC 07 §1.2.3) e `SpeechSegmenter`. O modelo fica em `_system/models/silero-vad/` com verificação SHA-256. **Hardened Runtime:** a dylib do onnxruntime deve ficar em `Contents/Frameworks/`, assinada (RFC 07 §1.2.1). |
+| Backend mock | `kage-core-audio/src/mock.rs` | `MockAudioBackend` reproduz um WAV/seno, o que permite testar o pipeline inteiro sem TCC. Prioridade alta: destrava o CI. |
+
+**Pronto quando:** testes com mock cobrem watchdog, gravação, caos e segmentação VAD; `clippy`, `verify-boundaries` e `cargo test` (com e sem a feature) estão verdes.
+
+### 4.2 Fatia 4: STT base + CLI completa
+| Item | Arquivos | Notas |
+|---|---|---|
+| `KageMacSpeech` | `native/macos-bridge/Sources/KageMacSpeech/` + `include/kage_mac_speech.h` | Contrato C-ABI na RFC 02 §3.5. `SpeechAnalyzer`/`SpeechTranscriber` no macOS 26+ e `SFSpeechRecognizer` on-device com *sliding re-sessioning* de 46 s com 1,5 s de overlap no 14–15. `supports_language` (§3.4). |
+| Adaptador STT | `crates/core/kage-core-stt` | Feature `macos-apple-speech` (mesmo padrão do `build.rs` do áudio). Recebe `models_dir: PathBuf` por parâmetro, sem depender do storage. Cloud BYOK básico opcional fica atrás da feature `cloud` (`reqwest` com `rustls-tls`). |
+| Orquestrador | `kage-core-cli` (ou `kage-core-audio::session`) | Consome `CommandBus`: `StartSession` → `SessionStore::create_session` → backend de áudio → VAD → STT → `append_segments`; `StopSession` → `finalize_session` → `CoreEvent::SessionCompleted`. |
+| CLI | `kage-core-cli/src/main.rs` | Adiciona `record` (Ctrl+C = stop, com `--title`, `--mic-only`, `--pid`), `transcribe <arquivo>` e `models {list,download,verify}`. |
+| `__TEXT,__info_plist` | `kage-core-cli/build.rs` + `Info.plist` próprio | `-Wl,-sectcreate,__TEXT,__info_plist,<plist>` com `NSMicrophoneUsageDescription`, `NSAudioCaptureUsageDescription` e `NSSpeechRecognitionUsageDescription`. |
+
+**DoD do Marco 0 (RFC 07 §5):**
+- `kage-core record` grava mic + áudio de chamada em dual-track, sem o indicador de *Screen Recording*.
+- Depois de um `SIGKILL`, `kage-core doctor` recupera ≥ 90% do áudio.
+- `kage-core search` responde em menos de 1 ms, ignorando acentos.
+
+**Verificação:**
+```bash
+just test-core && just verify-boundaries
+otool -L target/debug/kage-core | grep -E "AppKit|EventKit" && exit 1 || true
+cargo run -p kage-core-cli --bin kage-core -- --help
+```
+
+---
+
+## 5. Marco 1 — App Stealth macOS + Apple Speech + Whisper Worker + TCC
+
+**Objetivo:** `KageKoe.app` stealth com assinatura persistente (TCC preservado entre builds), Apple Speech completo e `kage-worker-stt` isolado para Whisper.
+**RFCs:** [01 §3.4, §3.5.4.B](../rfcs/01-audio-stealth.md) · [02 §3–§4](../rfcs/02-stt-diarization-router.md) · [06 §3, §4](../rfcs/06-build-packaging-security.md) · **ADRs:** 0002, 0003, 0006
+
+| Fatia | Entregas | Arquivos principais |
+|---|---|---|
+| 1. Assinatura e instalação | `setup-macos-codesign.sh` com OpenSSL `-legacy`, detecção de CN duplicado e `set-key-partition-list`; assinatura inside-out (sem `--deep` final); `just build-macos`, `just install-macos`, `just package-macos-portable` | `scripts/`, `justfile` (receitas completas na RFC 06 §7.3) |
+| 2. Shell stealth | `LSUIElement`, `ActivationPolicy::Accessory`, `NSPanel` não-ativável para o HUD, `sharingType = .none`, hotkeys `Cmd+Shift+R/H/M`, Panic Hide em menos de 16 ms, `ScreenShareWatcher` e ícone camaleão | `apps/desktop/src-tauri/*`, `native/macos-bridge/Sources/KageMacStealth/` + `include/kage_mac_stealth.h` (RFC 01 §3.5.4.B) |
+| 3. Speech + worker Whisper | `kage-worker-stt` (novo binário em `crates/core/`): `whisper-rs` com CoreML+Metal, IPC binário via stdin/stdout, `idle_shutdown_secs`; `ModelManager` com download resumível em `.staging/` + SHA-256 | `crates/core/kage-worker-stt`, `kage-core-stt` (RFC 02 §4.1–§4.6) |
+| 4. Frontend inicial | Lista de sessões, busca FTS5, player via `asset:`, editor Tiptap para `notes.md` (com conflito por SHA, já suportado por `save_manual_notes`), janela HUD | `apps/desktop/ui` (React/TS); comandos IPC na RFC 07 §2.4 |
+
+**Atenção:**
+- Tirar `apps/desktop/src-tauri` do `[workspace].exclude` quando o `ui/dist` existir.
+- Os comandos IPC devem canonicalizar caminhos dentro de `WorkspacePaths::root_dir`; é proibido usar `plugin-fs` aberto ou `plugin-shell` genérico.
+- A CSP estrita está na RFC 07 §1.2.3.
+
+**DoD:**
+- Reinstalar via `just install-macos` preserva 100% do TCC sem novo prompt.
+- Em compartilhamento de tela inteira (OBS/Meet/Zoom) no macOS 15+/26, nenhuma janela aparece.
+- O worker Whisper encerra sozinho e devolve a RAM/VRAM.
+
+**Verificação:**
+```bash
+./scripts/setup-macos-codesign.sh && just build-macos && just install-macos
+codesign --verify --deep --strict --verbose=2 /Applications/KageKoe.app
+codesign -d -r- /Applications/KageKoe.app
+cargo test --locked -p kage-core-stt -p kage-worker-stt
+```
+
+---
+
+## 6. Marco 2 — Model Router + Summarizer + Conversor + Scheduler + CLI `kage`
+
+**Objetivo:** atas estruturadas no estilo Granola, PDF/DOCX sem ferramentas externas e exportações automáticas e resilientes.
+**RFCs:** [02 §6–§8](../rfcs/02-stt-diarization-router.md) · [04 §3.2–§3.5](../rfcs/04-storage-templates-converter-scheduler.md) · [06 §6.3](../rfcs/06-build-packaging-security.md) · **ADRs:** 0004, 0005, 0006, 0007
+
+| Fatia | Entregas | Notas |
+|---|---|---|
+| 1. Router e filas | `ResilientRouter`, `CircuitBreaker` (sonda única em HalfOpen), `PrivacyProfile::AirGappedLocalOnly` estrutural, trait `DurableJobQueue` em `kage-core-router` (**sem rusqlite**), `SqliteRouterJobQueue` (`router_jobs`) + `PipelineJobQueue` (`pipeline_jobs`) em `kage-core-storage` (nova migração `core_storage` v2, DDL na RFC 07 §3.3 tabelas 9–10), `SecretVault` (`OsKeyringVault` com `keyring = "3"`, `PortableAgeVault` com `age = "0.11"`), clientes BYOK | Ao criar `pipeline_jobs`: `finalize_session` insere o job **na mesma transação** antes de publicar `SessionCompleted` (outbox), e `recover_on_startup` passa a preencher `stale_jobs_requeued`. |
+| 2. Summarizer | Fusão `notes.md` > transcript > metadata, Map-Reduce, `minijinja` + frontmatter (`serde_yml`), escrita atômica de `summary.md`, tabela `summaries` | Templates em `templates/summaries/` (já existem 2); `SessionStore::update_summary` precisa ser criado no storage. |
+| 3. Conversor | `comrak` → `DocumentIr` → `KageTypstWorld` (sandbox, sem rede, fontes embarcadas) + `docx-rs` + HTML/TXT/SRT/VTT | **Pode começar já**: é Rust puro e não depende dos Marcos 0–1. Inclua o teste de injeção `#read("/etc/passwd")` (RFC 07 risco #7). Tema inicial: `templates/pdf/executive-clean.typ`. |
+| 4. Scheduler + `apps/cli` | `croner` + `chrono-tz`, catch-up coalescido, lock `fs2` em `AppRuntimeDirs.locks_dir`, hash incremental, destinos LocalFolder/S3/SFTP/WebDAV/Webhook, `kage run-scheduled-exports`, LaunchAgent `StartInterval=300` com logs em `~/Library/Logs/dev.miyake.kagekoe/` | Criar `apps/cli` (binário `kage`) e adicioná-lo ao workspace. Os segredos dos destinos ficam só no `SecretVault`. |
+
+**DoD:**
+- Em `AirGapped`, nenhum socket externo é aberto.
+- `429`/`5xx`/offline aciona failover ou fila.
+- PDF/DOCX válidos em menos de 100 ms, sem Pandoc/LaTeX/Chrome.
+- Catch-up único após suspensão, e a segunda execução pula 100% dos arquivos inalterados.
+
+**Verificação:**
+```bash
+just test-core && just verify-boundaries
+cargo test --locked -p kage-core-router -p kage-mod-summarizer -p kage-mod-converter -p kage-mod-scheduler -p kage-cli
+launchctl print "gui/$(id -u)/dev.miyake.kagekoe.exporter"
+```
+
+---
+
+## 7. Marco 3 — Calendários + Paridade Windows/Linux + Diarização & Parakeet
+
+**Objetivo:** automação por agenda, captura e stealth nativos em Windows/Linux e diarização offline com voiceprints.
+**RFCs:** [05 (inteira)](../rfcs/05-calendar-integrations.md) · [02 §5, §4.5](../rfcs/02-stt-diarization-router.md) · [01 §3.2](../rfcs/01-audio-stealth.md) · [06 §5.4–§5.5, §7.4](../rfcs/06-build-packaging-security.md) · **ADR:** 0008
+
+| Fatia | Entregas | Notas |
+|---|---|---|
+| 1. Calendários | `EventKitCalendar` (`KageMacCalendar`), Google (PKCE + `syncToken`), Outlook Graph (PKCE + delta, tratamento de `AADSTS90094`), CalDAV iCloud, `.ics`, `RecurrenceExpander` (`rrule` + mapa Windows TZID → IANA), dedup em 3 chaves, tabelas `calendar_*`, `MeetingAutomationEngine` | **Decisões aceitas:** Client ID OAuth próprio (chaves `google_oauth_client_id`/`outlook_oauth_client_id` já no exemplo de config) e `language_hint` por calendário com `default_language_hint` como fallback, **sem inferência**. As migrações usam `component = "mod_calendar"` via `Database::apply_migrations`. Refresh single-flight por `source_id` (teste wiremock: 10 refreshes geram 1 POST). |
+| 2. Diarização + Parakeet | `pyannote-segmentation-3.0` + WeSpeaker ONNX, `SqliteVoiceprintStore` (trait em `kage-core-diarization`, impl no storage), bônus de `SpeakerHint`, EMA, busca híbrida FTS5 + `sqlite-vec` (RRF, `search_hybrid`), Parakeet TDT no worker | **Clean-room** (RFC 02 §5.1). Atenção à armadilha de nomes de coluna do FTS5/vec0. |
+| 3. Windows e Linux | `WinWasapiBackend` (Process Loopback por PID + preenchimento de silêncio via QPC), `WDA_EXCLUDEFROMCAPTURE`, Task Scheduler, NSIS/ZIP; `LinuxPipeWireBackend` + fallback PulseAudio, `systemd --user`, AppImage/deb; CI `.github/workflows/ci-release.yml` | O CI deve rodar `just test-core && just verify-boundaries` nos 3 SOs (no Linux/Windows sem a feature Swift). `effective_exe_dir` já trata AppImage. |
+
+**DoD:**
+- Uma reunião detectada pré-preenche `metadata.json`, injeta hotwords, inicia e encerra conforme a política e reconhece palestrantes recorrentes.
+- O CI fica verde nos 3 SOs.
+- Drift WASAPI abaixo de 20 ms em 5 min.
+
+---
+
+## 8. Marco 4 — Voice Studio + Ditado Global + Gateway MCP/OpenAI + Criptografia
+
+**Objetivo:** síntese e clonagem de voz, timeline multi-track, ditado universal, integração com agentes via MCP e criptografia opt-in de ponta a ponta.
+**RFCs:** [03 (inteira)](../rfcs/03-voice-studio-voicebox.md) · [06 §6](../rfcs/06-build-packaging-security.md) · **ADRs:** 0005, 0006
+
+| Fatia | Entregas | Notas |
+|---|---|---|
+| 1. Ditado global | `CaptureMode::MicOnly` efêmero (zero arquivos em `recordings/`), pílula não-ativável, guarda `IsSecureEventInputEnabled()`, colagem com restauração do clipboard por `changeCount` | Reutiliza o pipeline de áudio + VAD (`dictation_default`) + STT do Marco 0. |
+| 2. Voice Studio | Tier A Kokoro ONNX; Tier B sidecar `uv` + FastAPI em `AppRuntimeDirs.runtimes_dir` (token efêmero, `idle_shutdown` de 15 min, LRU de 1 modelo); Tier C remoto; clonagem de ~10 s; *Meeting-to-Podcast* via porta `PodcastScriptGenerator`; mixer (`symphonia`, `rubato`, ducking, −16 LUFS, MP3 CHAP/CTOC e M4B) | Os tipos de `voice_profiles`/`stories`/`story_tracks` usam `component = "mod_voice_studio"`. Exigir `consent_confirmed` na clonagem. `mp3lame` (LGPL) fica atrás de feature. |
+| 3. Gateway MCP/OpenAI | `axum` em `127.0.0.1:17495` (proteção contra DNS rebinding/Host + Bearer), `/v1/audio/speech`, `rmcp` (`stdio` via `kage mcp stdio` + Streamable HTTP `/mcp`) com 10 tools, 5 resources e 2 prompts | Somente leitura do storage via pool; escrita só pelo ator. |
+| 4. Criptografia | Feature `encrypted-db` (SQLCipher via `bundled-sqlcipher-vendored-openssl`), streaming `age` direto para `.opus.age.part`, `kage vault {encrypt-db,decrypt-db,encrypt-session,rotate-keys}`, `.githooks/pre-commit` | **Decisão aceita: `confidential_only`**: só sessões com tag confidencial (`confidential_tags` na config) são cifradas. É obrigatório gerar `recovery-key.txt`. A recuperação de `.age.part` exige um caminho novo em `recover_on_startup`. |
+
+**DoD:**
+- O ditado cola em qualquer editor e respeita SecureInput.
+- Clone de 10 s e podcast M4B/MP3 sem reter RAM após o idle.
+- Um cliente MCP lista 10 tools e 5 resources.
+- Uma sessão confidencial grava zero bytes em texto claro.
+
+---
+
+## 9. Backlog transversal
+
+- [ ] **RFC 07 → `Accepted`:** só falta `docs/architecture/diagrams/` (diagramas editáveis do DAG, do ER e do fluxo de captura).
+- [ ] **PR para `main`:** a branch está publicada; abrir o PR quando o probe do Process Tap passar.
+- [ ] Remover dependências não usadas nos stubs `kage-mod-*` e `tracing`/`authors`/`repository` do workspace (avisos do cargo).
+- [ ] `brew install just` na máquina (os scripts também funcionam direto).
+- [ ] CI mínimo antecipado (Linux: `cargo test --workspace` + `verify-boundaries` sem Swift); não precisa esperar o Marco 3.
+- [ ] Logs estruturados (`tracing`) com redação de segredos em `AppRuntimeDirs.logs_dir`, antes do Marco 1.
+
+## 10. Ao terminar uma fatia
+
+1. `cargo fmt --all && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && ./scripts/verify-boundaries.sh` (e `swift build` se mexeu na ponte).
+2. Registre desvios da RFC em **RFC 07 §6.1.1** e no ADR afetado.
+3. Atualize as tabelas das seções 1 e 3 deste documento.
+4. Faça um commit Conventional por fatia (`feat(core): …`, `feat(macos-bridge): …`).
