@@ -12,7 +12,8 @@ extern "C" {
 
 /// Versão do ABI. Incrementar a cada mudança incompatível de struct/callback.
 /// v2: + `KAGE_EVENT_STREAM_RESTARTED` (watchdog de vida dos streams).
-#define KAGE_FFI_ABI_VERSION 2u
+/// v3: + seleção explícita do microfone (`mic_selection`/`mic_device_uid`) e listagem de entradas.
+#define KAGE_FFI_ABI_VERSION 3u
 
 typedef enum KageAudioStatus {
     KAGE_AUDIO_OK = 0,
@@ -40,6 +41,36 @@ typedef enum KageMacAudioEventKind {
     KAGE_EVENT_STREAM_RESTARTED = 5
 } KageMacAudioEventKind;
 
+/// Qual microfone capturar. Abrir o mic de um fone Bluetooth força o perfil HFP (16 kHz, modo
+/// chamada): a saída do fone se reconfigura, derrubando o Aggregate Device do tap e o AVAudioEngine.
+typedef enum KageMicSelection {
+    /// Padrão do sistema, exceto quando ele é Bluetooth: aí usa o mic embutido (mantém A2DP).
+    KAGE_MIC_AUTO = 0,
+    /// Sempre o microfone padrão do sistema (aceita o HFP se for Bluetooth).
+    KAGE_MIC_SYSTEM_DEFAULT = 1,
+    /// O dispositivo com o UID em `mic_device_uid`.
+    KAGE_MIC_DEVICE_UID = 2
+} KageMicSelection;
+
+typedef enum KageTransportKind {
+    KAGE_TRANSPORT_UNKNOWN = 0,
+    KAGE_TRANSPORT_BUILT_IN = 1,
+    KAGE_TRANSPORT_BLUETOOTH = 2,
+    KAGE_TRANSPORT_USB = 3,
+    KAGE_TRANSPORT_VIRTUAL = 4,
+    KAGE_TRANSPORT_OTHER = 5
+} KageTransportKind;
+
+/// Um dispositivo de entrada (chamado uma vez por dispositivo). Strings válidas só durante a chamada.
+typedef void (*KageInputDeviceCallback)(void* user_data,
+                                        const char* uid_utf8,
+                                        const char* name_utf8,
+                                        uint32_t transport_kind,
+                                        uint32_t input_channels,
+                                        uint32_t nominal_sample_rate_hz,
+                                        bool is_system_default,
+                                        bool is_auto_choice);
+
 typedef struct KageTapStartConfig {
     bool capture_system_audio;
     bool capture_microphone;
@@ -50,6 +81,10 @@ typedef struct KageTapStartConfig {
     size_t target_pids_len;
     /// Reservado: 0 = taxa nativa do dispositivo. A reamostragem para 16 kHz ocorre no Rust (rubato).
     uint32_t preferred_sample_rate_hz;
+    /// `KageMicSelection`.
+    uint32_t mic_selection;
+    /// UID (UTF-8) quando `mic_selection == KAGE_MIC_DEVICE_UID`; senão pode ser NULL.
+    const char* mic_device_uid;
 } KageTapStartConfig;
 
 /// Executado no thread RT do Core Audio (sistema) ou no thread de áudio do AVAudioEngine (mic):

@@ -7,7 +7,16 @@ use std::ffi::c_void;
 use std::os::raw::c_char;
 
 /// Deve coincidir com `KAGE_FFI_ABI_VERSION` em `kage_ffi.h`.
-pub const EXPECTED_ABI_VERSION: u32 = 2;
+pub const EXPECTED_ABI_VERSION: u32 = 3;
+
+pub const KAGE_MIC_AUTO: u32 = 0;
+pub const KAGE_MIC_SYSTEM_DEFAULT: u32 = 1;
+pub const KAGE_MIC_DEVICE_UID: u32 = 2;
+
+pub const KAGE_TRANSPORT_BUILT_IN: u32 = 1;
+pub const KAGE_TRANSPORT_BLUETOOTH: u32 = 2;
+pub const KAGE_TRANSPORT_USB: u32 = 3;
+pub const KAGE_TRANSPORT_VIRTUAL: u32 = 4;
 
 pub const KAGE_AUDIO_OK: i32 = 0;
 pub const KAGE_AUDIO_ERR_UNSUPPORTED_OS: i32 = -1;
@@ -35,7 +44,20 @@ pub struct KageTapStartConfig {
     pub target_pids: *const u32,
     pub target_pids_len: usize,
     pub preferred_sample_rate_hz: u32,
+    pub mic_selection: u32,
+    pub mic_device_uid: *const c_char,
 }
+
+pub type KageInputDeviceCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    uid_utf8: *const c_char,
+    name_utf8: *const c_char,
+    transport_kind: u32,
+    input_channels: u32,
+    nominal_sample_rate_hz: u32,
+    is_system_default: bool,
+    is_auto_choice: bool,
+);
 
 pub type KageAudioPcmCallback = unsafe extern "C" fn(
     user_data: *mut c_void,
@@ -59,6 +81,10 @@ extern "C" {
     pub fn kage_ffi_abi_version() -> u32;
     pub fn kage_audio_is_process_tap_supported() -> bool;
     pub fn kage_audio_check_mic_tcc_status() -> i32;
+    pub fn kage_audio_list_input_devices(
+        cb: Option<KageInputDeviceCallback>,
+        user_data: *mut c_void,
+    ) -> i32;
     pub fn kage_audio_tap_create(
         config: *const KageTapStartConfig,
         pcm_cb: Option<KageAudioPcmCallback>,
@@ -100,11 +126,100 @@ pub fn mic_permission() -> MicPermission {
     }
 }
 
+/// Dispositivo de entrada visto pelo CoreAudio (enumerar não exige TCC nem abre stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDeviceInfo {
+    pub uid: String,
+    pub name: String,
+    pub transport: Transport,
+    pub input_channels: u32,
+    pub nominal_sample_rate_hz: u32,
+    pub is_system_default: bool,
+    /// O que `MicDeviceSelection::Auto` escolheria agora.
+    pub is_auto_choice: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    BuiltIn,
+    Bluetooth,
+    Usb,
+    Virtual,
+    Other,
+}
+
+pub fn list_input_devices() -> Vec<InputDeviceInfo> {
+    unsafe extern "C" fn collect(
+        user: *mut c_void,
+        uid: *const c_char,
+        name: *const c_char,
+        transport: u32,
+        channels: u32,
+        rate: u32,
+        is_default: bool,
+        is_auto: bool,
+    ) {
+        // SAFETY: `user` é o `Vec` abaixo; as strings são válidas durante a chamada.
+        let out = unsafe { &mut *(user as *mut Vec<InputDeviceInfo>) };
+        let text = |p: *const c_char| {
+            if p.is_null() {
+                String::new()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(p) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+        out.push(InputDeviceInfo {
+            uid: text(uid),
+            name: text(name),
+            transport: match transport {
+                KAGE_TRANSPORT_BUILT_IN => Transport::BuiltIn,
+                KAGE_TRANSPORT_BLUETOOTH => Transport::Bluetooth,
+                KAGE_TRANSPORT_USB => Transport::Usb,
+                KAGE_TRANSPORT_VIRTUAL => Transport::Virtual,
+                _ => Transport::Other,
+            },
+            input_channels: channels,
+            nominal_sample_rate_hz: rate,
+            is_system_default: is_default,
+            is_auto_choice: is_auto,
+        });
+    }
+    let mut devices: Vec<InputDeviceInfo> = Vec::new();
+    // SAFETY: o callback é síncrono; `devices` vive durante toda a chamada.
+    unsafe { kage_audio_list_input_devices(Some(collect), &mut devices as *mut _ as *mut c_void) };
+    devices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Estes testes não criam tap nem abrem o microfone: nenhum prompt TCC é disparado.
+
+    #[test]
+    fn lists_input_devices_with_a_single_auto_choice() {
+        let devices = list_input_devices();
+        for d in &devices {
+            eprintln!("{d:?}");
+        }
+        if !devices.is_empty() {
+            assert_eq!(devices.iter().filter(|d| d.is_auto_choice).count(), 1);
+            assert!(devices
+                .iter()
+                .all(|d| d.input_channels > 0 && !d.uid.is_empty()));
+            // Política A2DP: com um padrão Bluetooth e mic embutido disponível, `auto` evita o Bluetooth.
+            let default_is_bt = devices
+                .iter()
+                .any(|d| d.is_system_default && d.transport == Transport::Bluetooth);
+            let has_builtin = devices.iter().any(|d| d.transport == Transport::BuiltIn);
+            let auto = devices.iter().find(|d| d.is_auto_choice).unwrap();
+            if default_is_bt && has_builtin {
+                assert_eq!(auto.transport, Transport::BuiltIn);
+            }
+        }
+    }
 
     #[test]
     fn swift_bridge_abi_matches() {
@@ -136,6 +251,8 @@ mod tests {
             target_pids: std::ptr::null(),
             target_pids_len: 0,
             preferred_sample_rate_hz: 0,
+            mic_selection: KAGE_MIC_AUTO,
+            mic_device_uid: std::ptr::null(),
         };
         // SAFETY: ponteiros válidos; a ponte valida argumentos antes de qualquer chamada ao HAL.
         let status = unsafe {

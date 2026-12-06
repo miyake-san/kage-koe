@@ -18,6 +18,10 @@ bool kage_audio_is_process_tap_supported(void);
 /// detectado pelo `TccSilenceWatchdog` no Rust.)
 int32_t kage_audio_check_mic_tcc_status(void);
 
+/// Lista os dispositivos de entrada (não exige permissão TCC; não abre nenhum stream) e indica qual
+/// seria escolhido por `KAGE_MIC_AUTO`. Retorna o número de dispositivos.
+int32_t kage_audio_list_input_devices(KageInputDeviceCallback cb, void* user_data);
+
 /// Cria o Process Tap privado + Aggregate Device privado (sem iniciar I/O).
 /// Retorna `KAGE_AUDIO_OK` e preenche `*out_handle`, ou um `KageAudioStatus` negativo.
 int32_t kage_audio_tap_create(const KageTapStartConfig* config,

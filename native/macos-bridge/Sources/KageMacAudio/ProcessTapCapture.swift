@@ -128,6 +128,8 @@ final class TapSession {
     private let captureMic: Bool
     private let excludeSelf: Bool
     private let targetPIDs: [pid_t]
+    private let micSelection: KageMicSelection
+    private let micDeviceUID: String?
     private let pcmCallback: KageAudioPcmCallback?
     private let eventCallback: KageAudioEventCallback?
     private let userData: UnsafeMutableRawPointer?
@@ -171,6 +173,8 @@ final class TapSession {
         } else {
             targetPIDs = []
         }
+        micSelection = KageMicSelection(rawValue: config.mic_selection)
+        micDeviceUID = config.mic_device_uid.map { String(cString: $0) }
         self.pcmCallback = pcmCallback
         self.eventCallback = eventCallback
         self.userData = userData
@@ -479,8 +483,25 @@ final class TapSession {
     // MARK: Microfone independente (preserva A2DP; ver RFC 01 §3.1.2)
 
     private func startMic() -> Int32 {
+        guard let device = resolveMicDevice(selection: micSelection, uid: micDeviceUID) else {
+            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
+                 "microfone não encontrado (seleção \(micSelection.rawValue), uid \(micDeviceUID ?? "-"))")
+            return status(KAGE_AUDIO_ERR_INVALID_ARG)
+        }
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        // Fixa o dispositivo ANTES de ler o formato/preparar o engine: sem isso o AVAudioEngine
+        // segue o padrão do sistema (ex.: o mic HFP do fone Bluetooth).
+        if let unit = input.audioUnit {
+            var deviceID = device.id
+            let err = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                           &deviceID, UInt32(MemoryLayout<AudioObjectID>.size))
+            if err != noErr {
+                emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, UInt32(bitPattern: err),
+                     "não foi possível selecionar \(device.name)")
+                return status(KAGE_AUDIO_ERR_IOPROC_FAILED)
+            }
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             return status(KAGE_AUDIO_ERR_INVALID_ARG)
@@ -528,6 +549,8 @@ final class TapSession {
             return status(KAGE_AUDIO_ERR_IOPROC_FAILED)
         }
         micEngine = engine
+        // Informa qual microfone está sendo gravado (diagnóstico e UI).
+        emit(KAGE_EVENT_DEVICE_SWITCHED, KAGE_CHANNEL_LOCAL_MIC, sampleRate, device.name)
         // O AVAudioEngine para sozinho quando o hardware muda de configuração (ex.: o Aggregate
         // Device do tap sendo criado/iniciado, troca de mic). Sem isso, o mic fica mudo em silêncio.
         micConfigObserver = NotificationCenter.default.addObserver(

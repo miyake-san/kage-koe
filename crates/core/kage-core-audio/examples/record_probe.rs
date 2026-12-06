@@ -1,11 +1,14 @@
 //! Probe manual do pipeline completo: Process Tap + mic → anéis SPSC → ingestão → `audio.wav`.
 //!
 //! ```bash
-//! cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 10
+//! cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 10 [auto|default|<UID>]
 //! ```
 //! Grava N segundos em uma pasta temporária e imprime o relatório. O arquivo é estéreo:
 //! canal esquerdo = microfone, canal direito = áudio do sistema. Troque a saída de áudio
 //! (alto-falante ↔ AirPods) durante a gravação para testar a reconstrução do Aggregate Device.
+//!
+//! Microfone: `auto` (padrão) evita o mic de fones Bluetooth (que força o perfil HFP e derruba a
+//! captura) usando o mic embutido; `default` força o padrão do sistema; ou passe o UID listado.
 
 #[cfg(all(target_os = "macos", feature = "macos-process-tap"))]
 fn main() {
@@ -20,6 +23,25 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(10);
+    let mic_device: MicDeviceSelection = std::env::args()
+        .nth(2)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or_default();
+
+    println!("Microfones disponíveis (★ = escolha do modo auto, · = padrão do sistema):");
+    for d in kage_core_audio::macos_ffi::list_input_devices() {
+        println!(
+            "  {}{} {:<28} {:?} {} Hz x{}  uid={}",
+            if d.is_auto_choice { "★" } else { " " },
+            if d.is_system_default { "·" } else { " " },
+            d.name,
+            d.transport,
+            d.nominal_sample_rate_hz,
+            d.input_channels,
+            d.uid
+        );
+    }
+    println!("Seleção: {mic_device:?}\n");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -55,7 +77,10 @@ fn main() {
     let mut backend = MacProcessTapBackend::new();
     backend
         .start(
-            &CaptureConfig::default(),
+            &CaptureConfig {
+                mic_device,
+                ..CaptureConfig::default()
+            },
             CaptureSinks {
                 mic: Some(mic_p),
                 system: Some(sys_p),
@@ -92,11 +117,17 @@ fn main() {
                     channel, message, ..
                 } => eprintln!("⚠ {channel:?}: {message}"),
                 CoreEvent::AudioDeviceSwitched {
+                    channel,
                     device_name,
                     new_sample_rate_hz,
                     ..
                 } => {
-                    eprintln!("🔁 saída trocada para {device_name} ({new_sample_rate_hz} Hz)")
+                    let what = if channel == kage_core_bus::AudioChannelSource::LocalMic {
+                        "🎙 microfone em uso"
+                    } else {
+                        "🔁 saída do sistema"
+                    };
+                    eprintln!("{what}: {device_name} ({new_sample_rate_hz} Hz)")
                 }
                 _ => {}
             }

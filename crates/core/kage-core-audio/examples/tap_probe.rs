@@ -77,6 +77,8 @@ fn main() {
         target_pids: std::ptr::null(),
         target_pids_len: 0,
         preferred_sample_rate_hz: 0,
+        mic_selection: KAGE_MIC_AUTO,
+        mic_device_uid: std::ptr::null(),
     };
     let mut handle: *mut c_void = std::ptr::null_mut();
     let user = &*meter as *const Meter as *mut c_void;

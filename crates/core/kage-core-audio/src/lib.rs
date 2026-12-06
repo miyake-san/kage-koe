@@ -54,6 +54,8 @@ pub struct CaptureConfig {
     pub silence_tcc_watchdog_ms: u64,
     /// Vazio = tap global (excluindo o próprio processo); senão, mixdown só destes PIDs.
     pub target_process_pids: Vec<u32>,
+    #[serde(default)]
+    pub mic_device: MicDeviceSelection,
 }
 
 impl Default for CaptureConfig {
@@ -63,7 +65,37 @@ impl Default for CaptureConfig {
             sample_rate_hz: 16_000,
             silence_tcc_watchdog_ms: 2_000,
             target_process_pids: Vec::new(),
+            mic_device: MicDeviceSelection::Auto,
         }
+    }
+}
+
+/// Qual microfone gravar.
+///
+/// Abrir o microfone de um fone Bluetooth força o perfil HFP (16 kHz, "modo chamada"): a saída do
+/// fone se reconfigura por ~2–3 s, o que derrubava a captura do sistema e o mic. Por isso o padrão
+/// `Auto` usa o mic embutido quando o padrão do sistema é Bluetooth (o fone segue em A2DP).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicDeviceSelection {
+    #[default]
+    Auto,
+    /// Sempre o padrão do sistema (aceita o HFP se for Bluetooth).
+    SystemDefault,
+    /// Dispositivo específico pelo UID do CoreAudio.
+    Uid(String),
+}
+
+impl std::str::FromStr for MicDeviceSelection {
+    type Err = std::convert::Infallible;
+
+    /// `auto` | `default` | qualquer outro texto = UID do dispositivo.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "auto" => Self::Auto,
+            "default" | "system" => Self::SystemDefault,
+            uid => Self::Uid(uid.to_string()),
+        })
     }
 }
 

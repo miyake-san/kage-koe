@@ -8,7 +8,7 @@
 //!   é liberado.
 
 use std::cell::UnsafeCell;
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 
 use kage_core_bus::{AudioChannelSource, CaptureMode};
@@ -17,6 +17,7 @@ use crate::macos_ffi::*;
 use crate::ring::PcmProducer;
 use crate::{
     AudioCaptureBackend, AudioError, BackendEvent, BackendEventSink, CaptureConfig, CaptureSinks,
+    MicDeviceSelection,
 };
 
 struct CallbackState {
@@ -157,6 +158,16 @@ impl AudioCaptureBackend for MacProcessTapBackend {
             system: UnsafeCell::new(if capture_system { sinks.system } else { None }),
             events: sinks.events,
         });
+        let (mic_selection, mic_uid) = match &config.mic_device {
+            MicDeviceSelection::Auto => (KAGE_MIC_AUTO, None),
+            MicDeviceSelection::SystemDefault => (KAGE_MIC_SYSTEM_DEFAULT, None),
+            MicDeviceSelection::Uid(uid) => (
+                KAGE_MIC_DEVICE_UID,
+                Some(CString::new(uid.as_str()).map_err(|_| {
+                    AudioError::DeviceUnavailable("UID de microfone com byte NUL".into())
+                })?),
+            ),
+        };
         let tap_config = KageTapStartConfig {
             capture_system_audio: capture_system,
             // SAFETY: leitura antes de qualquer callback existir.
@@ -165,6 +176,9 @@ impl AudioCaptureBackend for MacProcessTapBackend {
             target_pids: config.target_process_pids.as_ptr(),
             target_pids_len: config.target_process_pids.len(),
             preferred_sample_rate_hz: 0,
+            mic_selection,
+            // A ponte copia a string em `tap_create`; `mic_uid` só precisa viver até lá.
+            mic_device_uid: mic_uid.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
         };
         let user = &*state as *const CallbackState as *mut c_void;
         let mut raw: *mut c_void = std::ptr::null_mut();
