@@ -209,14 +209,20 @@ mod tests {
             assert!(devices
                 .iter()
                 .all(|d| d.input_channels > 0 && !d.uid.is_empty()));
-            // Política A2DP: com um padrão Bluetooth e mic embutido disponível, `auto` evita o Bluetooth.
-            let default_is_bt = devices
-                .iter()
-                .any(|d| d.is_system_default && d.transport == Transport::Bluetooth);
+            // Política: `auto` evita Bluetooth (HFP) e dispositivos virtuais (ex.: Perssua) quando
+            // há mic embutido; nunca escolhe um virtual se existir um dispositivo físico.
+            let default_is_avoided = devices.iter().any(|d| {
+                d.is_system_default
+                    && matches!(d.transport, Transport::Bluetooth | Transport::Virtual)
+            });
             let has_builtin = devices.iter().any(|d| d.transport == Transport::BuiltIn);
+            let has_physical = devices.iter().any(|d| d.transport != Transport::Virtual);
             let auto = devices.iter().find(|d| d.is_auto_choice).unwrap();
-            if default_is_bt && has_builtin {
+            if default_is_avoided && has_builtin {
                 assert_eq!(auto.transport, Transport::BuiltIn);
+            }
+            if has_physical {
+                assert_ne!(auto.transport, Transport::Virtual);
             }
         }
     }

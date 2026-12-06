@@ -137,14 +137,21 @@ func inputDevices() -> [InputDevice] {
     }
 }
 
-/// Escolha do modo `auto`: o padrão do sistema, a menos que ele seja Bluetooth e exista um mic embutido.
+/// Escolha do modo `auto`: o padrão do sistema, exceto quando ele é
+/// - Bluetooth: abrir o mic força o HFP e degrada/reconfigura o fone;
+/// - virtual (ex.: Perssua, BlackHole, Loopback): é um "meio de campo" de outro app, não a sua voz.
+/// Nesses casos usa o mic embutido; sem ele, o primeiro dispositivo físico disponível.
 func autoMicChoice(_ devices: [InputDevice]) -> InputDevice? {
+    let avoided: Set<UInt32> = [KAGE_TRANSPORT_BLUETOOTH.rawValue, KAGE_TRANSPORT_VIRTUAL.rawValue]
     let builtIn = devices.first { $0.transport == KAGE_TRANSPORT_BUILT_IN }
-    if let defaultID = defaultInputDeviceID(), let def = devices.first(where: { $0.id == defaultID }) {
-        if def.transport == KAGE_TRANSPORT_BLUETOOTH, let builtIn { return builtIn }
+    if let defaultID = defaultInputDeviceID(), let def = devices.first(where: { $0.id == defaultID }),
+       !avoided.contains(def.transport.rawValue)
+    {
         return def
     }
-    return builtIn ?? devices.first
+    return builtIn
+        ?? devices.first { !avoided.contains($0.transport.rawValue) }
+        ?? devices.first
 }
 
 /// Resolve a seleção configurada para um dispositivo concreto (`nil` = não encontrado).
