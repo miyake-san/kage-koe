@@ -29,7 +29,7 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **Fatias 1–2 de 4 concluídas** | Process Tap validado em hardware (§4.0); faltam as fatias 3–4 |
+| **0** — Core headless | 🟡 **Fatias 1–2 concluídas, 3 parcial** | Process Tap validado em hardware (§4.0); pipeline de áudio pronto; faltam VAD (fatia 3) e STT/CLI (fatia 4) |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
 | **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
@@ -104,18 +104,22 @@ O tap entrega frames continuamente (inclusive em silêncio) e o mic está a 48 k
 **Ainda não testado:** a troca de saída durante a captura (alto-falante ↔ AirPods), que deve gerar `evento kind=1`. Repita o probe trocando a saída antes de fechar o Marco 0.
 Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOProc, −6 microfone negado. Se o sistema vier só com silêncio, libere em *Ajustes › Privacidade e Segurança › Gravação de Áudio do Sistema*.
 
-### 4.1 Fatia 3: pipeline lock-free + gravador + VAD
-| Item | Arquivos | Notas |
-|---|---|---|
-| Wrapper seguro da sessão macOS | `kage-core-audio/src/macos.rs` (novo) | `struct MacProcessTapBackend: AudioCaptureBackend`. O `user_data` aponta para os produtores `rtrb` (um por canal). Destroy no `Drop`. Eventos (`DEVICE_SWITCHED`, `TARGET_PID_EXITED`) viram `CoreEvent::AudioDeviceSwitched`, pela fila de controle e não pelo RT. |
-| SPSC + ingestão | `kage-core-audio/src/pipeline.rs` | `rtrb = "0.3"` (`write_chunk_uninit`), drop counter atômico em backpressure e `AudioIngestWorker` em thread dedicada consumindo os dois anéis. |
-| `TccSilenceWatchdog` | `kage-core-audio/src/watchdog.rs` | Já existe `is_absolute_silence`. Se não houver nenhuma amostra ≠ 0 nos primeiros 2000 ms, emite `AudioSilenceWarning` **sem** parar a gravação. Teste com backend mock injetando zeros (RFC 07 risco #1). |
-| Gravador anti-crash | `kage-core-audio/src/recorder.rs` | Comece por **WAV** (`hound = "3.5"`): `audio.wav.part` com flush a cada 1 s, fsync a cada 5 s e rename para `audio.wav` no stop. Opus (`ogg` + `audiopus`, feature `opus-recording`) pode vir depois, por causa do CMake. A recuperação já está pronta no storage. **Teste de caos:** `SIGKILL` aos 10 s, depois `kage-core doctor` recupera ≥ 9 s. |
-| Reamostragem | `kage-core-audio/src/resample.rs` | `rubato = "0.16"`: 48 kHz estéreo → 16 kHz mono para VAD/STT. O disco guarda o áudio na taxa nativa. |
-| Silero VAD | `crates/core/kage-core-vad` | `ort = "2.0.0-rc.9"` (`load-dynamic`), `ndarray = "0.16"`, `SileroVadConfig::meeting_default()` / `dictation_default()` (valores na RFC 07 §1.2.3) e `SpeechSegmenter`. O modelo fica em `_system/models/silero-vad/` com verificação SHA-256. **Hardened Runtime:** a dylib do onnxruntime deve ficar em `Contents/Frameworks/`, assinada (RFC 07 §1.2.1). |
-| Backend mock | `kage-core-audio/src/mock.rs` | `MockAudioBackend` reproduz um WAV/seno, o que permite testar o pipeline inteiro sem TCC. Prioridade alta: destrava o CI. |
+### 4.1 Fatia 3: pipeline lock-free + gravador + VAD (🟡 áudio concluído; falta o VAD)
+| Item | Status | Arquivos | Notas |
+|---|---|---|---|
+| Anel SPSC | ✅ | `kage-core-audio/src/ring.rs` | `PcmPacket` de 1024 amostras com formato em banda, drop counter atômico e `push_interleaved` RT-safe. |
+| Wrapper macOS | ✅ | `src/macos.rs` | `MacProcessTapBackend: AudioCaptureBackend`; `BackendEvent::to_core_event` converte para `AudioDeviceSwitched`. |
+| Ingestão | ✅ | `src/ingest.rs` | `AudioIngestWorker` (thread dedicada): disco primeiro, depois `AnalysisSink` 16 kHz mono por canal. **O VAD/STT pluga aqui**, implementando `AnalysisSink`. |
+| `TccSilenceWatchdog` | ✅ | `src/watchdog.rs` | 2000 ms de zeros absolutos geram `AudioSilenceWarning` no barramento; a gravação continua. |
+| Gravador anti-crash | ✅ | `src/recorder.rs` | WAV próprio, sem `hound`: `audio.wav.part`, cabeçalho reescrito a cada 1 s, `sync_data` a cada 5 s, rename atômico. Teste de caos: ≥ 9 s recuperados de 10 s via `repair_wav_in_place`. |
+| DSP | ✅ | `src/dsp.rs` | Downmix, `StreamResampler` (`rubato` FFT, recriado quando a taxa muda) e `DualTrackAligner` (`[mic, sistema]`, preenche com silêncio quando uma trilha atrasa mais de 500 ms). |
+| Backend mock | ✅ | `src/mock.rs` | `MockAudioBackend` (seno/silêncio, sem perdas no modo rápido). Testes end-to-end com 48 kHz + 44,1 kHz. |
+| Probe do pipeline real | ⏳ manual | `examples/record_probe.rs` | `cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 10`, depois ouça o WAV (esquerda = mic, direita = sistema). Troque a saída de áudio durante a gravação. |
+| **Silero VAD** | ⬜ | `crates/core/kage-core-vad` | `ort = "2.0.0-rc.9"` (`load-dynamic`), `ndarray = "0.16"`, `SileroVadConfig::meeting_default()` / `dictation_default()` (valores na RFC 07 §1.2.3) e `SpeechSegmenter`. Implemente como `AnalysisSink` (ou alimentado por um). O modelo fica em `_system/models/silero-vad/` com SHA-256; nos testes, use um backend de VAD falso por energia para não depender do modelo. **Hardened Runtime:** a dylib do onnxruntime vai assinada em `Contents/Frameworks/` (RFC 07 §1.2.1). |
 
-**Pronto quando:** testes com mock cobrem watchdog, gravação, caos e segmentação VAD; `clippy`, `verify-boundaries` e `cargo test` (com e sem a feature) estão verdes.
+**Desvios registrados (RFC 07 §6.1.1):** trait de backend síncrona com `CaptureSinks`, formato em banda nos pacotes e WAV 16-bit estéreo antes do Opus.
+
+**Pronto quando:** o VAD segmenta a fala nos testes com mock e o `record_probe` gera um WAV audível nos dois canais; `clippy`, `verify-boundaries` e `cargo test` (com e sem a feature) estão verdes.
 
 ### 4.2 Fatia 4: STT base + CLI completa
 | Item | Arquivos | Notas |
