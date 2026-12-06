@@ -3,7 +3,7 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-05 · **Branch:** `miyake-san/chore-rust-workspace-setup` (publicada em `origin`)
+> - **Atualizado em:** 2026-12-06 · **Branch:** `miyake-san/chore-rust-workspace-setup` (publicada em `origin`)
 
 ---
 
@@ -14,7 +14,10 @@ git switch miyake-san/chore-rust-workspace-setup && git pull
 cargo test --workspace                      # deve ficar verde
 ./scripts/verify-boundaries.sh              # deve terminar em "verify-boundaries: OK"
 swift build --package-path native/macos-bridge
-cargo test -p kage-core-audio --features macos-process-tap   # só macOS
+cargo test -p kage-core-audio --features macos-process-tap   # só macOS (lista os microfones, sem TCC)
+
+# Teste manual em hardware (dispara TCC na 1ª vez; roda no SEU terminal, não em agente):
+cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 15 [auto|default|<UID>]
 ```
 
 Leitura mínima, nesta ordem:
@@ -22,6 +25,7 @@ Leitura mínima, nesta ordem:
 2. [RFC 07](../rfcs/07-master-blueprint.md) §1.2 (decisões canônicas), §3 (schema SQL), §5 (roadmap) e §6.1/§6.1.1 (decisões aceitas e desvios).
 3. Os ADRs [0001](../adrs/0001-rust-tauri-hexagonal-core.md)–[0008](../adrs/0008-hybrid-calendar-integration.md).
 4. A RFC específica do marco que você vai atacar (indicada em cada seção abaixo).
+5. [`docs/rfcs/validation-and-improvements.md`](../rfcs/validation-and-improvements.md) (auditoria das RFCs 01–07 de 2026-12-06, **ainda não commitada**): lista bugs P0 nas RFCs e drift entre elas e o código. Antes da fatia 4, leia em especial os itens da RFC 02 (`CircuitBreaker` em `HalfOpen`, contrato `AppleSpeechEngine`/`SttRequest`).
 
 ---
 
@@ -29,7 +33,7 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **Fatias 1–2 concluídas, 3 parcial** | Process Tap validado em hardware (§4.0); pipeline de áudio pronto; faltam VAD (fatia 3) e STT/CLI (fatia 4) |
+| **0** — Core headless | 🟡 **Fatias 1–2 concluídas; 3 com áudio validado em hardware** | Captura dual-track **validada com fone Bluetooth** (§4.0/§4.1); faltam VAD + FLAC (fatia 3) e STT ao vivo + CLI (fatia 4, prioridade atual) |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
 | **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
@@ -43,6 +47,24 @@ Leitura mínima, nesta ordem:
 | `232df7c` | Fatia 1: `kage-core-bus`, `kage-core-storage` e CLI `kage-core` (`status`/`doctor`/`sessions`/`search`), mais `verify-boundaries` |
 | `d178f57` | Fatia 2: SwiftPM dividido em 5 alvos, Process Tap em `KageMacAudio` e feature `macos-process-tap` |
 | `72ab189` | Probe manual `crates/core/kage-core-audio/examples/tap_probe.rs` |
+| `d308d34` | Este handoff + validação do Process Tap em hardware; limpeza de avisos do manifesto |
+| `2c0ac9d` | Fatia 3a: anel SPSC (`PcmPacket`), `AudioIngestWorker`, watchdog TCC, gravador `audio.wav.part`, DSP (reamostragem/alinhamento), backend mock, wrapper `MacProcessTapBackend`, `record_probe` |
+| `7085c41` | Auto-recuperação: watchdog de vida dos streams (ABI v2), lacunas preenchidas pelo relógio do host, medidor por segundo no probe |
+| `3f7eaf2` | Decisões de 2026-12-06 (RFC 07 §6.1.2): FLAC, STT ao vivo com 4 provedores, motor de workflows (RFC 08) |
+| `b33a27e` | Seleção explícita do microfone (`MicDeviceSelection`, ABI v3) e listagem de dispositivos sem TCC |
+| `bb793cc` | Mic via IOProc HAL (sem `AVAudioEngine`) e aggregate ancorado nos alto-falantes embutidos |
+| `55d2f1f` | Modo `auto` também evita microfones virtuais (Perssua, BlackHole, Loopback) |
+
+### Histórico da validação em hardware (MacBook Pro, macOS 26.6, Sony WH-1000XM5)
+
+Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste automatizado pegaria.
+
+| Rodada | Sintoma observado | Causa raiz | Correção |
+|---|---|---|---|
+| 1 · `tap_probe` (dispositivos embutidos) | ✅ 5 s nos dois canais | — | — |
+| 2 · `record_probe` (fone conectado) | Mic com 0 frames; o sistema para em ~2,6 s; volta só ao trocar a saída | O mic padrão era o do fone: abri-lo força o **HFP**, a saída do fone se reconfigura por ~2–3 s e derruba o aggregate (relógio = saída do fone) e o `AVAudioEngine` | `7085c41` (watchdog + preenchimento de lacunas; paliativo) → `b33a27e` (escolha explícita do mic) |
+| 3 · mic do MacBook escolhido | Ainda 0 frames; ~7 reinícios/s; sistema com 7–16 mil frames/s e "quebra" ao trocar a saída | O `AVAudioEngine` abre o mic padrão (HFP) ao acessar `inputNode`, e reiniciar na notificação de configuração gerou um loop. O aggregate a 16 kHz em HFP era rotulado como 48 kHz | `bb793cc`: mic via IOProc HAL; aggregate ancorado nos alto-falantes embutidos; taxa lida do aggregate |
+| 4 · todas as seleções | ✅ **"Agora foi"**: voz no canal esquerdo, sistema no direito, troca de saída sem quebra | — | `55d2f1f` (política para virtuais) |
 
 ### O que já existe e pode ser reutilizado
 
@@ -54,7 +76,11 @@ Leitura mínima, nesta ordem:
 | Banco SQLite | `kage-core-storage/src/db.rs` | `Database::write` (ator escritor único), `Database::read` (pool), `apply_migrations(component, …)` |
 | Sessões + busca | `kage-core-storage/src/session_store.rs` | `SessionStore` (create/append/finalize/notes/search/list) e `recover_on_startup` |
 | Reparo de áudio | `kage-core-storage/src/recovery.rs` | `repair_wav_in_place`, `repair_ogg_in_place` |
-| Ponte de áudio macOS | `native/macos-bridge/Sources/KageMacAudio/` + `include/kage_mac_audio.h` | Process Tap + mic via C-ABI; bindings em `kage-core-audio/src/macos_ffi.rs` |
+| Ponte de áudio macOS | `native/macos-bridge/Sources/KageMacAudio/` + `include/kage_mac_audio.h` | Process Tap + mic HAL via C-ABI (**ABI v3**); bindings em `kage-core-audio/src/macos_ffi.rs` |
+| Escolha do microfone | `KageMacAudio/InputDevices.swift`, `kage_core_audio::MicDeviceSelection` | `auto` / `default` / UID; `macos_ffi::list_input_devices()` (sem TCC) |
+| Backend de captura macOS | `kage-core-audio/src/macos.rs` | `MacProcessTapBackend: AudioCaptureBackend`, com eventos `BackendEvent` (troca de saída, mic em uso, stream reiniciado) |
+| Pipeline de ingestão | `kage-core-audio/src/{ring,ingest,dsp,recorder,watchdog}.rs` | `pcm_ring`, `AudioIngestWorker` (disco primeiro + `AnalysisSink` 16 kHz por canal), `WavPartRecorder`, `TccSilenceWatchdog` |
+| Testes sem hardware | `kage-core-audio/src/mock.rs` | `MockAudioBackend` (seno/silêncio) para CI e testes end-to-end |
 
 ---
 
@@ -253,8 +279,9 @@ launchctl print "gui/$(id -u)/dev.miyake.kagekoe.exporter"
 ## 9. Backlog transversal
 
 - [ ] **RFC 07 → `Accepted`:** só falta `docs/architecture/diagrams/` (diagramas editáveis do DAG, do ER e do fluxo de captura).
-- [ ] **PR para `main`:** a branch está publicada; abrir o PR quando o probe do Process Tap passar.
-- [ ] Remover dependências não usadas nos stubs `kage-mod-*` e `tracing`/`authors`/`repository` do workspace (avisos do cargo).
+- [ ] **Errata das RFCs:** aplicar os achados de [`validation-and-improvements.md`](../rfcs/validation-and-improvements.md), começando pelas seções normativas da RFC 07 (§2.3, §3.3) e pela RFC 01 (ABI v3, mic HAL, relógio embutido), que ficaram atrás do código.
+- [ ] **PR para `main`:** a branch está publicada e a captura foi validada em hardware; o PR pode ser aberto agora ou ao final do Marco 0.
+- [x] ~~Remover `tracing`/`authors`/`repository` do workspace~~ (feito em `d308d34`). Ainda restam dependências não usadas nos stubs `kage-mod-*` (avisos do cargo).
 - [ ] `brew install just` na máquina (os scripts também funcionam direto).
 - [ ] CI mínimo antecipado (Linux: `cargo test --workspace` + `verify-boundaries` sem Swift); não precisa esperar o Marco 3.
 - [ ] Logs estruturados (`tracing`) com redação de segredos em `AppRuntimeDirs.logs_dir`, antes do Marco 1.
