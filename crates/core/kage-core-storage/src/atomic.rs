@@ -53,6 +53,24 @@ pub fn atomic_write_bytes(target_path: &Path, data: &[u8]) -> Result<String, Sto
     Ok(sha256_hex(data))
 }
 
+/// Caminho temporário oculto ao lado de `target`, no mesmo formato usado por
+/// [`atomic_write_bytes`]; órfãos são limpos por `recover_on_startup`.
+pub(crate) fn temp_path_for(target: &Path) -> std::path::PathBuf {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    parent.join(format!(
+        ".{name}{TEMP_MARKER}{}.{short}",
+        std::process::id()
+    ))
+}
+
 /// SHA-256 em hexadecimal minúsculo.
 pub fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))

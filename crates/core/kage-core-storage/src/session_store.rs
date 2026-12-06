@@ -16,7 +16,8 @@ use kage_core_bus::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::{atomic_write_bytes, sha256_file, TEMP_MARKER};
+use crate::atomic::{atomic_write_bytes, sha256_file, sha256_hex, TEMP_MARKER};
+use crate::audio_codec;
 use crate::db::Database;
 use crate::paths::{sanitize_slug, WorkspacePaths};
 use crate::recovery::{repair_ogg_in_place, repair_wav_in_place, RepairedAudio};
@@ -30,12 +31,26 @@ const METADATA_FILE: &str = "metadata.json";
 const TRANSCRIPT_TXT: &str = "transcript.txt";
 const TRANSCRIPT_JSON: &str = "transcript.json";
 const NOTES_FILE: &str = "notes.md";
-/// Ordem de preferência ao detectar o áudio final de uma sessão.
+const SUMMARY_FILE: &str = "summary.md";
+const WAV_FILE: &str = "audio.wav";
+const FLAC_FILE: &str = "audio.flac";
+/// Ordem de preferência ao detectar o áudio final de uma sessão (FLAC é o padrão, RFC 07 §6.1.2).
 const AUDIO_CANDIDATES: &[(&str, &str)] = &[
-    ("audio.opus", "opus"),
-    ("audio.wav", "wav"),
     ("audio.flac", "flac"),
+    ("audio.wav", "wav"),
+    ("audio.opus", "opus"),
 ];
+
+/// Formato final do áudio de uma sessão finalizada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalAudioFormat {
+    /// Converte `audio.wav` → `audio.flac` (verificado amostra a amostra) e apaga o WAV.
+    #[default]
+    Flac,
+    /// Mantém o `audio.wav` gravado.
+    Wav,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,6 +149,8 @@ pub struct FinalizedSession {
     pub transcript_json_path: PathBuf,
     pub segment_count: usize,
     pub status: SessionStatus,
+    /// Falha não-fatal na conversão para FLAC (o `audio.wav` foi mantido intacto).
+    pub audio_conversion_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +237,7 @@ pub struct SqliteSessionStore {
     db: Database,
     /// `.part` modificado há menos que isso é tratado como gravação ativa e não é tocado.
     active_part_grace: Duration,
+    final_audio_format: FinalAudioFormat,
 }
 
 impl SqliteSessionStore {
@@ -230,11 +248,17 @@ impl SqliteSessionStore {
             paths,
             db,
             active_part_grace: Duration::from_secs(30),
+            final_audio_format: FinalAudioFormat::default(),
         })
     }
 
     pub fn with_active_part_grace(mut self, grace: Duration) -> Self {
         self.active_part_grace = grace;
+        self
+    }
+
+    pub fn with_final_audio_format(mut self, format: FinalAudioFormat) -> Self {
+        self.final_audio_format = format;
         self
     }
 
@@ -323,6 +347,18 @@ impl SqliteSessionStore {
         atomic_write_bytes(&txt_path, transcript_txt.as_bytes())?;
         atomic_write_bytes(&json_path, &transcript_json)?;
 
+        // FLAC é CPU-bound (segundos para reuniões longas): fora das threads do runtime async.
+        let audio_conversion_error = if self.final_audio_format == FinalAudioFormat::Flac {
+            let conv_dir = dir.clone();
+            tokio::task::spawn_blocking(move || ensure_flac(&conv_dir))
+                .await
+                .map_err(|e| StorageError::Database(format!("conversão FLAC abortada: {e}")))?
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            None
+        };
+
         let recovered = meta.audio.as_ref().is_some_and(|a| a.recovered_from_crash);
         let audio = detect_audio(&dir, recovered)?;
         let audio_path = audio.as_ref().map(|a| dir.join(&a.filename));
@@ -359,6 +395,7 @@ impl SqliteSessionStore {
             transcript_json_path: json_path,
             segment_count,
             status,
+            audio_conversion_error,
         })
     }
 
@@ -376,13 +413,40 @@ impl SqliteSessionStore {
             .await
     }
 
-    /// Reindexa uma pasta cujo `metadata.json` não está no índice, incluindo `transcript.json`.
+    /// Reindexa uma pasta cujo `metadata.json` não está no índice, incluindo `transcript.json`,
+    /// `notes.md` e `summary.md` (para que a busca volte a achar notas e resumos).
     async fn reindex_orphan(
         &self,
         dir: &Path,
         meta: &SessionMetadataFile,
     ) -> Result<(), StorageError> {
         self.upsert_index(meta.clone(), dir.to_path_buf()).await?;
+        let read_md = |name: &str| -> Option<(String, String)> {
+            let bytes = fs::read(dir.join(name)).ok()?;
+            let sha = sha256_hex(&bytes);
+            Some((String::from_utf8_lossy(&bytes).into_owned(), sha))
+        };
+        let (notes, summary) = (read_md(NOTES_FILE), read_md(SUMMARY_FILE));
+        if notes.is_some() || summary.is_some() {
+            let id = meta.session_id.to_string();
+            self.db
+                .write(move |c| {
+                    if let Some((md, sha)) = notes {
+                        c.execute(
+                            "UPDATE sessions SET notes_md = ?2, notes_sha256 = ?3 WHERE id = ?1",
+                            params![id, md, sha],
+                        )?;
+                    }
+                    if let Some((md, sha)) = summary {
+                        c.execute(
+                            "UPDATE sessions SET summary_md = ?2, summary_sha256 = ?3 WHERE id = ?1",
+                            params![id, md, sha],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
         let transcript: Option<TranscriptFile> = fs::read(dir.join(TRANSCRIPT_JSON))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
@@ -659,14 +723,38 @@ fn write_metadata(dir: &Path, meta: &SessionMetadataFile) -> Result<String, Stor
     atomic_write_bytes(&dir.join(METADATA_FILE), &serde_json::to_vec_pretty(meta)?)
 }
 
+/// Garante `audio.flac` a partir de `audio.wav` e só então apaga o WAV.
+/// Idempotente e seguro contra crash em qualquer ponto:
+/// - só WAV → converte (temporário + rename) e verifica;
+/// - WAV + FLAC (crash entre o rename e a remoção do WAV) → reverifica e apaga o WAV;
+/// - FLAC que não confere com o WAV → descarta o FLAC e mantém o WAV (anti-perda).
+fn ensure_flac(dir: &Path) -> Result<(), StorageError> {
+    let (wav, flac) = (dir.join(WAV_FILE), dir.join(FLAC_FILE));
+    if !wav.is_file() {
+        return Ok(());
+    }
+    if flac.is_file() {
+        let format = audio_codec::read_wav_format(&wav)?;
+        if audio_codec::verify_flac_matches_wav(&flac, &wav, format).is_ok() {
+            fs::remove_file(&wav)?;
+            return Ok(());
+        }
+        fs::remove_file(&flac)?;
+    }
+    audio_codec::convert_wav_to_flac(&wav, &flac)?;
+    fs::remove_file(&wav)?;
+    Ok(())
+}
+
 fn detect_audio(dir: &Path, recovered: bool) -> Result<Option<AudioFileInfo>, StorageError> {
     for (name, format) in AUDIO_CANDIDATES {
         let path = dir.join(name);
         if path.is_file() {
-            let (sample_rate_hz, channels) = if *format == "wav" {
-                read_wav_format(&path)
-            } else {
-                (None, None)
+            let (sample_rate_hz, channels) = match *format {
+                "wav" => read_wav_format(&path),
+                "flac" => audio_codec::read_flac_format(&path)
+                    .map_or((None, None), |(rate, ch)| (Some(rate), Some(ch))),
+                _ => (None, None),
             };
             return Ok(Some(AudioFileInfo {
                 filename: (*name).to_string(),
@@ -822,7 +910,7 @@ fn upsert_session_row(
         .audio
         .as_ref()
         .map(|a| a.format.as_str())
-        .unwrap_or("opus");
+        .unwrap_or("flac"); // padrão RFC 07 §6.1.2 (a coluna da migração v1 ainda tem DEFAULT 'opus')
     c.execute(
         "INSERT INTO sessions (
             id, slug, dir_path, title, started_at, ended_at, duration_ms, capture_mode, audio_format,
@@ -1273,16 +1361,17 @@ mod tests {
         assert_eq!(report.interrupted_sessions_recovered, 1);
         assert!(report.unrecoverable_parts.is_empty());
         assert!(!dir.join("audio.wav.part").exists());
-        assert_eq!(
-            std::fs::metadata(dir.join("audio.wav")).unwrap().len(),
-            44 + 32_000
-        );
+        // Reparo → audio.wav → conversão verificada para FLAC (o WAV só some depois de conferir).
+        assert!(!dir.join("audio.wav").exists());
+        assert!(dir.join("audio.flac").exists());
 
         let m = read_metadata(&dir).unwrap();
         assert_eq!(m.status, SessionStatus::Recovered);
         let audio = m.audio.unwrap();
         assert!(audio.recovered_from_crash);
+        assert_eq!(audio.format, "flac");
         assert_eq!(audio.sample_rate_hz, Some(16_000));
+        assert_eq!(audio.channels, Some(1));
         assert!(std::fs::read_to_string(dir.join("transcript.txt"))
             .unwrap()
             .contains("antes do crash"));
@@ -1346,10 +1435,21 @@ mod tests {
                 )])
                 .await
                 .unwrap();
-            store
+            let done = store
                 .finalize_session(id, started + chrono::Duration::minutes(30))
                 .await
                 .unwrap();
+            // Notas editadas no Obsidian e um resumo gerado: devem voltar ao índice reconstruído.
+            std::fs::write(
+                done.session_dir.join("notes.md"),
+                "Pauta: orçamento trimestral",
+            )
+            .unwrap();
+            std::fs::write(
+                done.session_dir.join("summary.md"),
+                "Decisão: contratar auditoria",
+            )
+            .unwrap();
         }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
@@ -1363,6 +1463,125 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].matched_start_ms, Some(2_000));
         assert_eq!(store.stats().await.unwrap().segments, 1);
+        assert_eq!(
+            store.search_fts("orcamento", 10).await.unwrap().len(),
+            1,
+            "notes.md reindexado"
+        );
+        assert_eq!(
+            store.search_fts("auditoria", 10).await.unwrap().len(),
+            1,
+            "summary.md reindexado"
+        );
+    }
+
+    async fn session_with_wav(root: &Path, store: &SqliteSessionStore) -> (SessionId, PathBuf) {
+        let id = Uuid::new_v4();
+        let dir = store
+            .create_session(
+                id,
+                CaptureMode::MeetingDualTrack,
+                Utc::now(),
+                &meta("Áudio"),
+            )
+            .await
+            .unwrap();
+        assert!(dir.starts_with(root));
+        crate::audio_codec::tests::sine_wav(&dir.join("audio.wav"), 48_000, 2, 48_000);
+        (id, dir)
+    }
+
+    #[tokio::test]
+    async fn finalize_converts_wav_to_verified_flac() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let (id, dir) = session_with_wav(root.path(), &store).await;
+
+        let done = store.finalize_session(id, Utc::now()).await.unwrap();
+
+        assert_eq!(done.audio_conversion_error, None);
+        assert_eq!(done.audio_path, Some(dir.join("audio.flac")));
+        assert!(!dir.join("audio.wav").exists());
+        let audio = read_metadata(&dir).unwrap().audio.unwrap();
+        assert_eq!(
+            (audio.format.as_str(), audio.sample_rate_hz, audio.channels),
+            ("flac", Some(48_000), Some(2))
+        );
+        assert!(audio.sha256.is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(TEMP_MARKER))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn crash_between_flac_rename_and_wav_delete_is_completed_safely() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let (id, dir) = session_with_wav(root.path(), &store).await;
+        // Estado de um crash depois do rename do FLAC e antes de apagar o WAV.
+        crate::audio_codec::convert_wav_to_flac(&dir.join("audio.wav"), &dir.join("audio.flac"))
+            .unwrap();
+
+        store.finalize_session(id, Utc::now()).await.unwrap();
+        assert!(!dir.join("audio.wav").exists());
+        assert!(dir.join("audio.flac").exists());
+    }
+
+    #[tokio::test]
+    async fn mismatched_flac_is_discarded_and_rebuilt_from_wav() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let (id, dir) = session_with_wav(root.path(), &store).await;
+        // Um FLAC de OUTRO áudio ao lado do WAV: nunca pode causar a remoção do WAV correto.
+        let other = root.path().join("other.wav");
+        crate::audio_codec::tests::sine_wav(&other, 16_000, 1, 4_000);
+        crate::audio_codec::convert_wav_to_flac(&other, &dir.join("audio.flac")).unwrap();
+
+        store.finalize_session(id, Utc::now()).await.unwrap();
+        let audio = read_metadata(&dir).unwrap().audio.unwrap();
+        assert_eq!(
+            (audio.sample_rate_hz, audio.channels),
+            (Some(48_000), Some(2)),
+            "FLAC refeito a partir do WAV certo"
+        );
+        assert!(!dir.join("audio.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn wav_final_format_keeps_the_recording_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path()).with_final_audio_format(FinalAudioFormat::Wav);
+        let (id, dir) = session_with_wav(root.path(), &store).await;
+
+        let done = store.finalize_session(id, Utc::now()).await.unwrap();
+        assert_eq!(done.audio_path, Some(dir.join("audio.wav")));
+        assert!(!dir.join("audio.flac").exists());
+    }
+
+    #[tokio::test]
+    async fn session_without_audio_is_indexed_as_flac_by_default() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        store
+            .create_session(id, CaptureMode::MicOnly, Utc::now(), &meta("Sem áudio"))
+            .await
+            .unwrap();
+        let format: String = store
+            .database()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT audio_format FROM sessions WHERE id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(format, "flac");
     }
 
     #[test]

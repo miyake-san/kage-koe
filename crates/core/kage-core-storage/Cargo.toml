@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+# FLAC sem perdas (RFC 07 §6.1.2): encoder e decoder 100% Rust, sem libFLAC/CMake.
+claxon = "0.4.3"
+flacenc = { version = "0.5.1", default-features = false }
 kage-core-bus = { path = "../kage-core-bus" }
 rusqlite.workspace = true
 serde.workspace = true

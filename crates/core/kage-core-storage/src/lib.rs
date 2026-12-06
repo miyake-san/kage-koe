@@ -12,6 +12,7 @@
 //! escritas passam pelo ator escritor de [`Database`]; módulos externos recebem o handle injetado.
 
 mod atomic;
+pub mod audio_codec;
 mod db;
 pub mod migrations;
 mod paths;
@@ -31,9 +32,9 @@ pub use paths::{
     WorkspacePaths, BUNDLE_ID,
 };
 pub use session_store::{
-    AudioFileInfo, FinalizedSession, IndexStats, RecoveryReport, SearchHit, SessionMetadataFile,
-    SessionStatus, SessionStore, SessionSummary, SqliteSessionStore, TranscriptFile,
-    METADATA_SCHEMA_VERSION,
+    AudioFileInfo, FinalAudioFormat, FinalizedSession, IndexStats, RecoveryReport, SearchHit,
+    SessionMetadataFile, SessionStatus, SessionStore, SessionSummary, SqliteSessionStore,
+    TranscriptFile, METADATA_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Error)]

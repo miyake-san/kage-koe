@@ -131,15 +131,36 @@ fn dir_belongs_to_session(dir: &Path, session_id: SessionId) -> bool {
         .is_some_and(|m| m.session_id == session_id)
 }
 
-/// Diretório efetivo do executável. No Linux, dentro de um AppImage `current_exe()` aponta para
-/// `/tmp/.mount_*`; nesse caso usa-se o diretório do arquivo `.AppImage` (`$APPIMAGE`).
+/// Diretório efetivo do executável, onde `portable.mode` e `./data` são procurados:
+/// - Linux AppImage: `current_exe()` aponta para `/tmp/.mount_*`; usa-se o diretório do arquivo
+///   `.AppImage` (`$APPIMAGE`).
+/// - macOS bundle: binários ficam em `X.app/Contents/{MacOS,Helpers}/`; usa-se a pasta que contém
+///   o `X.app` (é ali que o pacote portátil coloca `portable.mode` e `data/`, RFC 06 §5.1).
 pub fn effective_exe_dir(current_exe: Option<&Path>, appimage_env: Option<&Path>) -> PathBuf {
-    appimage_env
+    let dir = appimage_env
         .filter(|p| !p.as_os_str().is_empty())
         .or(current_exe)
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."));
+    app_bundle_parent(&dir).unwrap_or(dir)
+}
+
+/// `…/X.app/Contents/MacOS` (ou `Helpers`) → `…` (a pasta que contém o bundle).
+fn app_bundle_parent(dir: &Path) -> Option<PathBuf> {
+    let leaf = dir.file_name()?.to_str()?;
+    if !matches!(leaf, "MacOS" | "Helpers") {
+        return None;
+    }
+    let contents = dir.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    let is_app = bundle
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    is_app.then(|| bundle.parent().map(Path::to_path_buf))?
 }
 
 /// Pastas protegidas onde um `./data` adjacente nunca ativa o modo portátil.
@@ -156,6 +177,14 @@ pub fn is_system_dir(dir: &Path) -> bool {
     if PREFIXES.iter().any(|p| dir.starts_with(p)) {
         return true;
     }
+    // App Translocation (Gatekeeper): o `.app` roda de uma cópia somente-leitura e aleatória;
+    // nada ao lado dele é dado do usuário.
+    if dir
+        .components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
+    {
+        return true;
+    }
     let lossy = dir
         .to_string_lossy()
         .to_ascii_lowercase()
@@ -163,8 +192,24 @@ pub fn is_system_dir(dir: &Path) -> bool {
     lossy.contains(":\\program files") || lossy.contains(":\\windows")
 }
 
+/// Probe real de escrita: `permissions().readonly()` ignora ACLs, volumes montados somente-leitura
+/// e pastas de outro usuário.
 fn is_writable_dir(dir: &Path) -> bool {
-    std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && !m.permissions().readonly())
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".kage-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Diretórios base do SO para estado interno no modo Instalado.
@@ -363,6 +408,72 @@ mod tests {
         assert_eq!(dir, PathBuf::from("/home/me/Apps"));
         let dir = effective_exe_dir(Some(Path::new("/opt/kage/kage-core")), None);
         assert_eq!(dir, PathBuf::from("/opt/kage"));
+    }
+
+    #[test]
+    fn macos_bundle_binaries_resolve_to_the_folder_containing_the_app() {
+        for exe in [
+            "/Volumes/SSD/KageKoe/KageKoe.app/Contents/MacOS/KageKoe",
+            "/Volumes/SSD/KageKoe/KageKoe.app/Contents/MacOS/kage-core",
+            "/Volumes/SSD/KageKoe/KageKoe.app/Contents/Helpers/kage-worker-stt",
+        ] {
+            assert_eq!(
+                effective_exe_dir(Some(Path::new(exe)), None),
+                PathBuf::from("/Volumes/SSD/KageKoe"),
+                "{exe}"
+            );
+        }
+        // Pastas parecidas, mas que não são um bundle `.app`, não são reescritas.
+        assert_eq!(
+            effective_exe_dir(
+                Some(Path::new("/Users/me/tools/Contents/MacOS/kage-core")),
+                None
+            ),
+            PathBuf::from("/Users/me/tools/Contents/MacOS")
+        );
+    }
+
+    #[test]
+    fn portable_marker_next_to_app_bundle_activates_portable_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("KageKoe.app/Contents/MacOS/kage-core");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(root.path().join("portable.mode"), b"").unwrap();
+
+        let exe_dir = effective_exe_dir(Some(&exe), None);
+        let paths = WorkspacePaths::resolve(&exe_dir, Path::new("/Users/me/Meetings"), None);
+        assert_eq!(paths.mode, RuntimeMode::Portable);
+        assert_eq!(paths.root_dir, root.path().join("data"));
+    }
+
+    #[test]
+    fn translocated_apps_never_enable_adjacent_data() {
+        let translocated = Path::new("/private/var/folders/xy/abc/T/AppTranslocation/1234-ABCD/d");
+        assert!(is_system_dir(translocated));
+    }
+
+    #[test]
+    fn write_probe_detects_read_only_dirs_and_leaves_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_writable_dir(dir.path()));
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "probe removido"
+        );
+        assert!(!is_writable_dir(&dir.path().join("inexistente")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = dir.path().join("ro");
+            std::fs::create_dir(&ro).unwrap();
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let writable = is_writable_dir(&ro);
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let is_root = std::env::var("USER").is_ok_and(|u| u == "root");
+            assert!(is_root || !writable, "pasta 0o555 não pode passar no probe");
+        }
     }
 
     #[test]
