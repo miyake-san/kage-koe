@@ -1,9 +1,9 @@
 # RFC 07 — Master Architecture Blueprint & Roadmap Executável
 
-- **Status:** Draft *(decisões da §6.1 aceitas em 2026-12-05; ADRs 0004–0008 registrados; split do `Package.swift` concluído; pendente: diagramas em `docs/architecture/diagrams/`)*
-- **Data:** 2026-12-04
+- **Status:** Draft *(decisões da §6.1 e §6.1.2 aceitas; ADRs 0004–0008 registrados; Marco 0 fatias 1–2 concluídas; errata de consistência e referências web aplicadas em 2026-12-06; pendente: diagramas em `docs/architecture/diagrams/`)*
+- **Data:** 2026-12-04 *(atualizada em 2026-12-06)*
 - **Crates / Componentes:** Workspace Completo (`crates/core/*`, `crates/modules/*`, `apps/desktop`, `native/macos-bridge`)
-- **ADRs Relacionados:** [ADR-0001](../adrs/0001-rust-tauri-hexagonal-core.md), [ADR-0002](../adrs/0002-macos-core-audio-tap-and-stealth.md), [ADR-0003](../adrs/0003-self-signed-local-codesign-tcc.md) *(mais `ADR-0004` a `ADR-0008` propostos nesta consolidação)*
+- **ADRs Relacionados:** [ADR-0001](../adrs/0001-rust-tauri-hexagonal-core.md), [ADR-0002](../adrs/0002-macos-core-audio-tap-and-stealth.md), [ADR-0003](../adrs/0003-self-signed-local-codesign-tcc.md), [ADR-0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md), [ADR-0005](../adrs/0005-unified-sqlite-single-writer-opt-in-encryption.md), [ADR-0006](../adrs/0006-unified-model-router-and-worker-isolation.md), [ADR-0007](../adrs/0007-pure-rust-document-pipeline-and-hybrid-scheduler.md), [ADR-0008](../adrs/0008-hybrid-calendar-integration.md)
 - **Documento Mestre:** [00-master-architecture-report.md](../architecture/00-master-architecture-report.md)
 - **Especificações Consolidadas:** [RFC 01](01-audio-stealth.md), [RFC 02](02-stt-diarization-router.md), [RFC 03](03-voice-studio-voicebox.md), [RFC 04](04-storage-templates-converter-scheduler.md), [RFC 05](05-calendar-integrations.md), [RFC 06](06-build-packaging-security.md), [Prompt 07](07-master-consolidator.prompt.md)
 
@@ -29,15 +29,15 @@ Conforme [AGENTS.md](../../AGENTS.md) §2 e [ADR-0001](../adrs/0001-rust-tauri-h
 | Crate / Componente | Anel | Dependências Observadas no Stub Atual | Dependências Propostas nas RFCs 01–06 | Veredito de Auditoria | Ação Corretiva Obrigatória |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`kage-core-bus`** | Interno | `chrono`, `serde`, `tokio`, `uuid` | Mesmas + `zeroize` (se abrigar `SecretVault`/`RedactedSecret`) | **Conforme** | Manter zero dependências internas; consolidar `CoreCommand` + extensões `CoreEvent`. |
-| **`kage-core-audio`** | Interno | `async-trait`, `kage-core-bus`, `serde`, `thiserror`, `tokio` | `rtrb`, `rubato`, `cpal`, `ogg`, `audiopus`/`hound`, `windows`/`pipewire`/`libpulse-binding`, `KageMacAudio` (macOS) | **Conforme (com ressalva SwiftPM)** | Linkar **somente** `KageMacAudio` (nunca `KageMacBridge` monolítico); zero `AppKit` / `app-stealth`. |
+| **`kage-core-audio`** | Interno | `async-trait`, `kage-core-bus`, `serde`, `thiserror`, `tokio`, `rtrb`, `rubato` | Mesmas + `flacenc` (pós-gravação), `audiopus`/`ogg` (feature `opus-recording`), `windows`/`pipewire`/`libpulse-binding`, `KageMacAudio` (feature `macos-process-tap`) | **Conforme (implementado no Marco 0, fatia 3 parcial)** | Manter `KageMacAudio` atrás da feature `macos-process-tap`; zero `AppKit` / `app-stealth`. |
 | **`kage-core-vad`** | Interno | `thiserror` | `ort`, `ndarray`, `kage-core-bus`, `serde`, `tracing` | **Conforme (atenção Hardened Runtime)** | `ort` no macOS não pode carregar dylib de pasta gravável sem Library Validation; empacotar `libonnxruntime.dylib` assinado em `Frameworks/` ou link estático. |
 | **`kage-core-router`** | Interno | `serde`, `thiserror` | `async-trait`, `chrono`, `serde`, `thiserror`, `tokio`, `tracing`, `uuid` | **Conforme** | **Proibido** importar `rusqlite` ou `reqwest`; define `DurableJobQueue` e `RoutedProvider`. |
-| **`kage-core-stt`** | Interno | `async-trait`, `kage-core-bus`, `kage-core-router`, `serde`, `thiserror` | `kage-core-vad`, `tokio` (`process`/`io`), `reqwest` (`rustls-tls`, feature `cloud`), `tokio-tungstenite`, `sha2`, `KageMacSpeech` (macOS) | **Conforme** | Linkar **somente** `KageMacSpeech`; receber `models_dir: PathBuf` por parâmetro (sem depender de `kage-core-storage`); `whisper-rs`/`sherpa-rs` ficam em `kage-worker-stt`. |
-| **`kage-worker-stt`** | Interno (Binário Isolado) | *(Novo)* | `whisper-rs`, `sherpa-rs`/`ort`, `serde_json`, `tokio`, `kage-core-bus` | **Conforme** | Processo filho isolado via IPC binário `stdin`/`stdout` (zero portas TCP, zero Tauri/UI); empacotado em `Contents/Helpers/`. |
-| **`kage-core-diarization`** | Interno | `async-trait`, `serde`, `thiserror`, `uuid` | `kage-core-bus`, `ort`, `ndarray` | **Conforme** | Recebe participantes via `SessionMetadata.attendees` / `SpeakerHint`; define trait `VoiceprintStore` implementada em `kage-core-storage`. |
-| **`kage-core-storage`** | Interno | `chrono`, `kage-core-bus`, `serde`, `serde_json`, `thiserror` | `kage-core-router`, `kage-core-diarization`, `rusqlite`, `sqlite-vec`, `sha2`, `fs2`, `tokio`, `async-trait`, `age` (feature), `zeroize` | **Conforme** | Centraliza o único driver `rusqlite` (SQLCipher opt-in) do workspace e implementa `DurableJobQueue` + `VoiceprintStore` + `PipelineJobQueue`. |
-| **`kage-core-cli`** (`kage-core`) | Interno | `kage-core-audio`, `kage-core-bus`, `kage-core-storage`, `tokio` | `clap`, todas as `kage-core-*` | **ALERTA (Conflito de Escopo no Stub)** | [`main.rs` L24](../../crates/core/kage-core-cli/src/main.rs#L24) lista `"run-scheduled-exports"`. **Remover** referência a exportações agendadas e restringir a `record`, `transcribe`, `sessions`, `search`, `status`, `doctor`, `models`. |
-| **`native/macos-bridge`** | Ponte OS | Target único `KageMacBridge` agrupando Audio + Stealth + Speech + Calendar | Cindir em `KageMacFFI` + `KageMacAudio`, `KageMacSpeech`, `KageMacStealth`, `KageMacCalendar` | **VIOLAÇÃO POTENCIAL SE NÃO CINDIDO** | Particionamento obrigatório em `Package.swift` para evitar `AppKit` e `EventKit` no Core e em `kage-core-cli`. |
+| **`kage-core-stt`** | Interno | `async-trait`, `kage-core-bus`, `kage-core-router`, `serde`, `thiserror` | `kage-core-vad`, `tokio` (`process`/`io`), `reqwest` (`rustls-tls`, feature `cloud`), `tokio-tungstenite`, `sha2`, `KageMacSpeech` (feature `macos-apple-speech`) | **Conforme** | Linkar **somente** `KageMacSpeech` via feature opcional; receber `models_dir: PathBuf` por parâmetro (sem depender de `kage-core-storage`); `whisper-rs`/`sherpa-rs` ficam em `kage-worker-stt`. |
+| **`kage-worker-stt`** | Interno (Binário Isolado) | *(Previsto p/ Marco 1)* | `whisper-rs`, `sherpa-rs`/`ort`, `serde_json`, `tokio`, `kage-core-bus` | **Conforme** | Processo filho isolado via IPC binário `stdin`/`stdout` (zero portas TCP, zero Tauri/UI); empacotado em `Contents/Helpers/`. |
+| **`kage-core-diarization`** | Interno | `async-trait`, `serde`, `thiserror`, `uuid` | `kage-core-bus`, `ort`, `ndarray` (ou delegação ao worker isolado per `ADR-0006`) | **Conforme** | Recebe participantes via `SessionMetadata.attendees` / `SpeakerHint`; define trait `VoiceprintStore` implementada em `kage-core-storage`; modelos ONNX pesados seguem política de unload/isolamento do `ADR-0006`. |
+| **`kage-core-storage`** | Interno | `chrono`, `kage-core-bus`, `rusqlite` (`bundled`), `sha2`, `serde`, `serde_json`, `thiserror`, `tokio` | Mesmas + `kage-core-router`, `kage-core-diarization`, `sqlite-vec`, `fs2`, `async-trait`, `age` (feature), `zeroize`, `keyring` | **Conforme (implementado no Marco 0, fatia 1)** | Centraliza o único driver `rusqlite` (SQLCipher opt-in) do workspace e implementa `DurableJobQueue` + `VoiceprintStore` + `PipelineJobQueue`. |
+| **`kage-core-cli`** (`kage-core`) | Interno | `kage-core-audio`, `kage-core-bus`, `kage-core-storage`, `clap`, `tokio` | `clap`, todas as `kage-core-*` | **Conforme (corrigido no Marco 0, fatia 1)** | Placeholder `"run-scheduled-exports"` já removido de [`main.rs`](../../crates/core/kage-core-cli/src/main.rs); restrito a `record`, `transcribe`, `sessions`, `search`, `status`, `doctor`, `models`. |
+| **`native/macos-bridge`** | Ponte OS | Particionado em `KageMacFFI` (C) + `KageMacAudio`, `KageMacSpeech`, `KageMacStealth`, `KageMacCalendar` | Mesmo particionamento (+ `KageMacMedia` opcional no Marco 4) | **Conforme (particionado no Marco 0, fatia 2)** | Manter `verify-boundaries` validando que `KageMacFFI`/`KageMacAudio`/`KageMacSpeech` nunca importam `AppKit` ou `EventKit`. |
 | **`kage-mod-summarizer`** | Externo | `async-trait`, `kage-core-bus`, `kage-core-router`, `serde` | `kage-core-storage`, `minijinja`, `serde_yml`, `reqwest`, `sha2` | **Conforme** | Reutiliza `kage-core-router`; nunca importa `typst`/`docx-rs`. |
 | **`kage-mod-converter`** | Externo | `serde`, `thiserror` | `comrak`, `typst`, `typst-pdf`, `docx-rs`, `serde_yml` | **Conforme** | Pure Rust sem rede e sem dependência do Core ou Tauri. |
 | **`kage-mod-scheduler`** | Externo | `async-trait`, `chrono`, `kage-core-storage`, `kage-mod-converter`, `serde`, `thiserror`, `uuid` | `croner`, `chrono-tz`, `sha2`, `zip`, `fs2`, `reqwest`, `russh`, `russh-sftp`, `kage-core-bus` | **Conforme** | Usa `SecretVault` compartilhado e conexão SQLite de `kage-core-storage`. |
@@ -63,7 +63,7 @@ Conforme [AGENTS.md](../../AGENTS.md) §2 e [ADR-0001](../adrs/0001-rust-tauri-h
 | **SQLite & Cifra** | `rusqlite` `bundled` (RFC 04/05) vs `bundled-sqlcipher-vendored-openssl` (RFC 06) | **Unificação única em `kage-core-storage`** | `rusqlite = { version = "0.32", features = ["bundled"] }` (ou `bundled-sqlcipher-vendored-openssl` via feature `encrypted-db`), `sqlite-vec = "0.1"` | Impede colisão de `libsqlite3-sys` no Cargo e erro de leitura entre driver claro e SQLCipher; `kage-mod-calendar` usa conexão gerida por `kage-core-storage`. |
 | **ONNX Runtime** | `ort` com `load-dynamic` (RFC 01) vs Library Validation Hardened Runtime (RFC 06) | **`ort` em `Frameworks/` assinados ou estático** | `ort = { version = "2.0.0-rc.9", default-features = false, features = ["ndarray", "load-dynamic"] }`, `ndarray = "0.16"` | No macOS, `load-dynamic` aponta apenas para `@executable_path/../Frameworks/libonnxruntime.dylib` assinado inside-out com `KageKoe Local Dev`. |
 | **Cofre de Segredos** | `SecretStore` XChaCha20 (`calendar_secrets.enc`, RFC 05) vs `SecretVault` `age` (`secrets.vault.age`, RFC 06) | **`SecretVault` único** | `keyring = "3"`, `age = "0.11"`, `zeroize = { version = "1.8", features = ["derive"] }` | Um único cofre (`dev.miyake.kagekoe` no Keyring ou `_system/secrets.vault.age` no modo portátil) guarda API keys, tokens OAuth, senhas CalDAV/S3 e chaves SQLCipher/`age`. |
-| **Codecs Áudio** | `audiopus` CMake no Win (RFC 01), `mp3lame-encoder` LGPL (RFC 03) | **Features isoladas com fallback puro-Rust** | `ogg = "0.9"`, `audiopus = "0.3"` (feature `opus-recording`), `hound = "3.5"`, `rubato = "0.16"`, `symphonia = "0.5"`, `id3 = "1"`, `mp3lame-encoder = "0.2"` (feature `mp3-lame`) | Permite build rápido sem CMake via `--no-default-features` (`hound` WAV) e desacopla M4B/AAC para `AudioToolbox` (macOS) ou `ffmpeg` CLI opcional (Win/Linux). |
+| **Codecs Áudio** | `audiopus` CMake no Win (RFC 01), `mp3lame-encoder` LGPL (RFC 03), `WAV` vs `FLAC` (§6.1.2) | **WAV RT + FLAC padrão (`flacenc`) + features opcionais** | Gravação RT em WAV PCM 16-bit (`audio.wav.part`, zero CMake/CPU RT), conversão pós-sessão para **`audio.flac`** via [`flacenc`](https://docs.rs/flacenc); `audiopus = "0.3"` (`opus-recording`), `ogg = "0.9"`, `hound = "3.5"`, `rubato = "0.16"`, `symphonia = "0.5"`, `id3 = "1"`, `mp3lame-encoder = "0.2"` (`mp3-lame`) | Elimina CMake/libopus no Core padrão (Marco 0), garante captura lossless sem perdas para reprocessamento STT e desacopla M4B/AAC para `AudioToolbox` (macOS) ou `ffmpeg` CLI opcional. |
 | **SFTP / ZIP / MCP** | `russh` vs `ssh2`; `rmcp` + `axum` | **Pure Rust async** | `russh = "0.48"`, `russh-sftp = "2.0"`, `zip = "2.2"`, `fs2 = "0.4"`, `axum = "0.8"`, `tower-http = "0.6"`, `rmcp = "0.1"`, `schemars = "0.8"` | Evita `libssh2` em C, mantém lock cross-process POSIX/Win (`fs2`) e expõe MCP tipado via SDK oficial `rmcp`. |
 
 #### 1.2.2 Reconciliação de Tabelas SQL e Migrações em `_system/index.sqlite`
@@ -87,11 +87,11 @@ As RFCs 02, 04, 05 e o Prompt 07 apresentaram quatro sobreposições de schema q
 
 #### 1.2.3 Concorrência, `WorkspacePaths` vs `AppRuntimeDirs` e Configuração Canônica
 - **Modelo de Concorrência SQLite (`kage-core-storage`):** 1 **Writer Actor** dedicado (`std::thread` + `tokio::sync::mpsc` com canal de resposta `oneshot`) + pool de 2–4 leitores `SQLITE_OPEN_READ_ONLY` em modo `WAL` (`busy_timeout = 5000`). **Todos** os módulos (`mod-calendar`, `mod-scheduler`, `mod-summarizer`, `mod-voice-studio`, `mod-mcp`) operam sobre esse único pool injetado por `kage-core-storage` — nunca abrindo conexões paralelas independentes ao arquivo `_system/index.sqlite`.
-- **Variável de Ambiente Portátil (`KAGE_KOE_DATA_DIR` vs `APP_DATA_DIR`):** Fixa-se **`KAGE_KOE_DATA_DIR`** como única variável canônica (conforme já implementado em `kage-core-cli`), mantendo a ordem de precedência: `KAGE_KOE_DATA_DIR` > `<effective_exe_dir>/portable.mode` > `<effective_exe_dir>/data` (se gravável e não-sistema, tratando `$APPIMAGE` no Linux) > modo `Installed`.
+- **Variável de Ambiente Portátil (`KAGE_KOE_DATA_DIR` vs `APP_DATA_DIR`):** Fixa-se **`KAGE_KOE_DATA_DIR`** como única variável canônica (conforme implementado em `kage-core-cli` e `kage-core-storage`; atualizar a referência legada `APP_DATA_DIR` em `AGENTS.md` §1), mantendo a ordem de precedência: `KAGE_KOE_DATA_DIR` > `<effective_exe_dir>/portable.mode` > `<effective_exe_dir>/data` (se gravável e não-sistema, tratando `$APPIMAGE` no Linux e normalizando `.app/Contents/MacOS` no macOS) > modo `Installed`.
 - **Separação `WorkspacePaths` vs `AppRuntimeDirs`:**
   - `WorkspacePaths` (portável / sincronizável): `recordings/`, `stories/`, `_system/index.sqlite`, `_system/models/`, `_system/templates/`, `_system/voiceprints/`.
   - `AppRuntimeDirs` (específico da máquina no modo `Installed`, encapsulado em `_system/` no modo `Portable`): `config_dir` (`config.toml`), `logs_dir`, `runtimes_dir` (sidecar `uv` + `.venv` de 1–5 GB, fora de `~/Meetings/` para não poluir iCloud/Obsidian), `locks_dir` (`scheduler.lock`), `cache_dir` e `portable_vault_path` (`secrets.vault.age`).
-- **Configuração TOML Única (`config.toml`):** Unifica os blocos de `config/kage-koe.example.toml` e RFC 02 §8.1 (`router.toml`) sob namespaces sem colisão: `[storage]`, `[stealth]`, `[router]`, `[router.circuit_breaker]`, `[router.retry]`, `[router.durable_queue]`, `[router.workers.stt]`, `[router.stt]`, `[router.llm]`, `[router.tts]`, `[voice_studio]`, `[dictation]`, `[mcp]`, `[calendars]`, `[security.encryption]`, `[compliance]` e `[[scheduled_exports]]`.
+- **Configuração TOML Única (`config.toml`):** Unifica os blocos de [`config/kage-koe.example.toml`](../../config/kage-koe.example.toml) e RFC 02 §8.1 sob namespaces sem colisão: `[storage]` (`workspace_dir`, `audio_format = "flac"`), `[stealth]`, `[router.stt]`, `[router.llm]`, `[router.tts]`, `[router.circuit_breaker]`, `[router.retry]`, `[router.durable_queue]`, `[router.workers.stt]`, `[voice_studio]`, `[dictation]`, `[mcp]`, `[calendars]`, `[security.encryption]` (`mode = "confidential_only"`, `confidential_tags`), `[compliance]` e `[[scheduled_exports]]` (evoluindo para workflows na RFC 08).
 - **Presets `SileroVadConfig` (RFC 01 vs RFC 02):** `SileroVadConfig::meeting_default()` (`pre_roll_ms = 300`, `min_speech_ms = 250`, `min_silence_ms = 700`, `max_segment_ms = 25_000`) e `SileroVadConfig::dictation_default()` (`pre_roll_ms = 250`, `min_speech_ms = 200`, `min_silence_ms = 550`, `max_segment_ms = 20_000`).
 - **Tauri & LaunchAgent (RFC 01 vs RFC 04 vs RFC 06):**
   - Janelas `main` e `hud` em `tauri.conf.json` (ambas com `visible: false`, `skipTaskbar: true`, `contentProtected: true`) + CSP estrita da RFC 06 (`media-src 'self' asset: https://asset.localhost blob:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*;`) + `hardenedRuntime: true`.
@@ -99,22 +99,22 @@ As RFCs 02, 04, 05 e o Prompt 07 apresentaram quatro sobreposições de schema q
   - `LaunchAgent` (`dev.miyake.kagekoe.exporter`) roda a cada **`300s` (5 min)** invocando `/Applications/KageKoe.app/Contents/MacOS/kage run-scheduled-exports --quiet` com logs em `~/Library/Logs/dev.miyake.kagekoe/` (nunca `/tmp`).
 
 #### 1.2.4 Particionamento SwiftPM e Split Hexagonal das CLIs
-- **`native/macos-bridge/Package.swift`:** Evolui do produto único `KageMacBridge` para 4 produtos estáticos públicos (`KageMacAudio`, `KageMacSpeech`, `KageMacStealth`, `KageMacCalendar`) + target base interno `KageMacFFI` (somente `Foundation`, tipos `KageFfiBuffer` e liberação de strings). No Marco 4, exportação nativa AAC/M4B no macOS pode usar `KageMacMedia` (`AVFoundation`/`AudioToolbox`, linkado apenas por `kage-mod-voice-studio`).
+- **`native/macos-bridge/Package.swift`:** Evolui do produto único `KageMacBridge` para 4 produtos estáticos públicos (`KageMacAudio`, `KageMacSpeech`, `KageMacStealth`, `KageMacCalendar`) + target base interno **em C** (`KageMacFFI`, usando somente `libc` — `kage_ffi.h` + `kage_ffi.c` — sem `Foundation` nem frameworks Apple, conforme §6.1.1 e `ADR-0004`). No Marco 4, exportação nativa AAC/M4B no macOS pode usar `KageMacMedia` (`AVFoundation`/`AudioToolbox`, linkado apenas por `kage-mod-voice-studio`).
 - **CLIs (`kage-core` vs `kage`):**
   - `crates/core/kage-core-cli` -> binário **`kage-core`** (Anel Interno): apenas `record`, `transcribe`, `sessions`, `search`, `status`, `doctor`, `models`.
   - `apps/cli` (`kage-cli`) -> binário **`kage`** (Anel Externo, reconciliando nomes `kagekoe`, `kage-ctl` e `kage-cli` das RFCs 03/04/06): compõe `kage-core-*` + `kage-mod-*` e expõe `run-scheduled-exports`, `summarize`, `convert`, `schedule`, `calendar`, `voice`, `mcp`, `vault` e `dictation`.
 
-### 1.3 ADRs Propostos para Formalização Pós-Aprovação
+### 1.3 ADRs Formalizados
 
-Após aprovação deste Blueprint pelo mantenedor, registrar os seguintes ADRs em `docs/adrs/` (preservando `ADR-0001`..`0003` intactos):
+As decisões consolidadas desta RFC estão formalizadas nos ADRs `0004`–`0008` em `docs/adrs/` (preservando `ADR-0001`–`0003` intactos):
 
-| ADR Proposto | Título Sugerido | Decisão Principal Formalizada |
+| ADR | Título | Decisão Principal Formalizada |
 | :--- | :--- | :--- |
-| **`ADR-0004`** | Split de CLIs (`kage-core` vs `kage`) e Particionamento SwiftPM em 4 Targets | Separação binária de CLIs por anel hexagonal e targets Swift isolados (`KageMacAudio`, `KageMacSpeech`, `KageMacStealth`, `KageMacCalendar`) para impedir `AppKit`/`EventKit` no Core. |
-| **`ADR-0005`** | Schema SQLite Unificado, Ator Escritor Único e Criptografia Opt-In (`SQLCipher` + `age`) | Ownership único de `_system/index.sqlite` em `kage-core-storage`, reconciliação `router_jobs` vs `pipeline_jobs`, `AppRuntimeDirs` separado de `WorkspacePaths`, e cifragem streaming `age` + `SecretVault`. |
-| **`ADR-0006`** | Model Router Unificado (`DurableJobQueue`) e Isolamento de Memória via Workers/Sidecar `uv` | Uso de `ResilientRouter` compartilhado por STT/LLM/TTS, `kage-worker-stt` via IPC binário e runtime Python `uv` sob demanda em `AppRuntimeDirs.runtimes_dir`. |
-| **`ADR-0007`** | Pipeline Conversor AST Pure-Rust (`comrak` + `typst` + `docx-rs`) e Agendador Híbrido | Eliminação de Pandoc/LaTeX/Chromium com `KageTypstWorld` offline/sandboxed + `croner` com catch-up e OS timers user-space. |
-| **`ADR-0008`** | Integração Híbrida de Calendários (EventKit + OAuth PKCE/CalDAV/ICS) | Deduplicação em 3 chaves, cache `calendar_events_cache` descartável e automação via `CoreCommand::StartSession`/`EnrichActiveSession`/`StopSession`. |
+| **[`ADR-0004`](../adrs/0004-cli-split-and-swiftpm-partitioning.md)** | Split de CLIs (`kage-core` vs `kage`) e Particionamento SwiftPM em 4 Targets | Separação binária de CLIs por anel hexagonal e targets Swift isolados (`KageMacAudio`, `KageMacSpeech`, `KageMacStealth`, `KageMacCalendar` sobre `KageMacFFI` em C) para impedir `AppKit`/`EventKit` no Core. |
+| **[`ADR-0005`](../adrs/0005-unified-sqlite-single-writer-opt-in-encryption.md)** | Schema SQLite Unificado, Ator Escritor Único e Criptografia Opt-In (`confidential_only`) | Ownership único de `_system/index.sqlite` em `kage-core-storage`, reconciliação `router_jobs` vs `pipeline_jobs`, `AppRuntimeDirs` separado de `WorkspacePaths`, e cifragem streaming `age` + `SecretVault`. |
+| **[`ADR-0006`](../adrs/0006-unified-model-router-and-worker-isolation.md)** | Model Router Unificado (`DurableJobQueue`) e Isolamento de Memória via Workers/Sidecar `uv` | Uso de `ResilientRouter` compartilhado por STT/LLM/TTS, `kage-worker-stt` via IPC binário e runtime Python `uv` sob demanda em `AppRuntimeDirs.runtimes_dir`. |
+| **[`ADR-0007`](../adrs/0007-pure-rust-document-pipeline-and-hybrid-scheduler.md)** | Pipeline Conversor AST Pure-Rust (`comrak` + `typst` + `docx-rs`) e Agendador Híbrido | Eliminação de Pandoc/LaTeX/Chromium com `KageTypstWorld` offline/sandboxed + `croner` com catch-up e OS timers user-space. |
+| **[`ADR-0008`](../adrs/0008-hybrid-calendar-integration.md)** | Integração Híbrida de Calendários (EventKit + OAuth PKCE BYO/CalDAV/ICS) | Deduplicação em 3 chaves, cache `calendar_events_cache` descartável, BYO Client ID, `language_hint` por calendário e automação via `CoreCommand`. |
 
 ---
 
@@ -143,10 +143,10 @@ kage-koe/
 │   └── install-macos.sh                      # Swap atômico em /Applications/KageKoe.app, assinatura inside-out, symlinks kage-core/kage, LaunchAgent
 ├── native/macos-bridge/
 │   ├── Package.swift                         # Produtos: KageMacAudio, KageMacSpeech, KageMacStealth, KageMacCalendar (+ KageMacFFI interno)
-│   ├── include/                              # kage_mac_ffi.h, kage_mac_audio.h, kage_mac_speech.h, kage_mac_stealth.h, kage_mac_calendar.h
+│   ├── include/                              # kage_mac_audio.h (+ futuros kage_mac_speech.h, kage_mac_stealth.h, kage_mac_calendar.h)
 │   └── Sources/
-│       ├── KageMacFFI/                       # KageFfiBuffer, helpers C-ABI (somente Foundation)
-│       ├── KageMacAudio/                     # ProcessTapCapture.swift + AVAudioEngine Mic (CoreAudio/AudioToolbox/AVFoundation)
+│       ├── KageMacFFI/                       # Alvo C puro (include/kage_ffi.h + kage_ffi.c, somente libc)
+│       ├── KageMacAudio/                     # ProcessTapCapture.swift + InputDevices.swift (CoreAudio/AudioToolbox/AVFoundation)
 │       ├── KageMacSpeech/                    # AppleSpeechEngine.swift (SpeechAnalyzer 26+ / SFSpeechRecognizer 14-15)
 │       ├── KageMacStealth/                   # StealthWindow.swift (NSPanel, sharingType=.none, ScreenShareWatcher, NSStatusItem camaleão)
 │       └── KageMacCalendar/                  # EventKitCalendar.swift (EKEventStore, EKEventStoreChanged)
@@ -181,7 +181,7 @@ kage-koe/
 ```mermaid
 flowchart TD
     subgraph SwiftTargets ["Ponte Nativa macOS (native/macos-bridge)"]
-        SFFI["KageMacFFI (Foundation)"]
+        SFFI["KageMacFFI (C-ABI, libc)"]
         SAUD["KageMacAudio (CoreAudio, AVFoundation)"]
         SSPC["KageMacSpeech (Speech, AVFoundation)"]
         SCAL["KageMacCalendar (EventKit)"]
@@ -517,10 +517,19 @@ impl CommandBus {
         (Self { tx }, rx)
     }
 
-    pub async fn send(&self, cmd: CoreCommand) -> Result<(), mpsc::error::SendError<CoreCommand>> {
-        self.tx.send(cmd).await
+    /// Envia o comando; se o orquestrador já encerrou, devolve o comando dentro do erro.
+    pub async fn send(&self, cmd: CoreCommand) -> Result<(), CommandBusClosed> {
+        self.tx
+            .send(cmd)
+            .await
+            .map_err(|e| CommandBusClosed(Box::new(e.0)))
     }
 }
+
+/// O orquestrador do Core não está mais recebendo comandos; contém o comando não entregue.
+#[derive(Debug, Error)]
+#[error("barramento de comandos encerrado; comando não entregue")]
+pub struct CommandBusClosed(pub Box<CoreCommand>);
 
 // === Porta unificada de segredos (reconcilia SecretStore RFC 05 + SecretVault RFC 06) ===
 
@@ -641,14 +650,14 @@ Toda interação entre o frontend React/TS e o sistema operacional atravessa com
 ### 3.1 Convenções Globais do Banco `_system/index.sqlite`
 
 1. **Conexão & PRAGMAs obrigatórios (na abertura de cada conexão do pool em `kage-core-storage`):**
-   - `PRAGMA journal_mode = WAL;`
+   - `PRAGMA journal_mode = WAL;` ([SQLite WAL](https://sqlite.org/wal.html))
    - `PRAGMA synchronous = NORMAL;`
    - `PRAGMA foreign_keys = ON;`
    - `PRAGMA busy_timeout = 5000;`
    - `PRAGMA temp_store = MEMORY;`
    - `PRAGMA cache_size = -16384;`
    - `PRAGMA wal_autocheckpoint = 1000;`
-   - *(Quando feature `encrypted-db` / SQLCipher ativa: `PRAGMA key = "x'<64_hex_chars>'"; PRAGMA cipher_page_size = 4096; PRAGMA kdf_iter = 256000;` imediatamente antes de qualquer query.)*
+   - *(Quando feature `encrypted-db` / [SQLCipher](https://www.zetetic.net/sqlcipher/sqlcipher-api/) ativa: executar imediatamente antes de qualquer query `PRAGMA key = "x'<64_hex_chars>'";` — wrapped em `Zeroizing<String>` — seguido de `PRAGMA cipher_page_size = 4096;` e asserção obrigatória de `PRAGMA cipher_version;` para impedir degradação silenciosa a driver plaintext. Nota: `PRAGMA kdf_iter` só se aplica a passphrases; chaves hex brutas de 256 bits `x'...'` pulam PBKDF2.)*
 2. **Convenção Unificada de Timestamps:**
    - Campos de auditoria e exibição (`started_at`, `ended_at`, `created_at`, `updated_at`, `applied_at`, `last_run_at`, `next_run_at`): **RFC 3339 UTC `TEXT`** (`YYYY-MM-DDTHH:MM:SS.fffZ`).
    - Campos de janela temporal de alta frequência, leases e backoffs (`next_attempt_at_ms`, `lease_until_ms`, `starts_at_ms`, `ends_at_ms`, `recurrence_id_ms`, `last_seen_at_ms`): **`INTEGER` Unix epoch milliseconds** (`i64`).
@@ -703,7 +712,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     ended_at            TEXT,
     duration_ms         INTEGER NOT NULL DEFAULT 0,
     capture_mode        TEXT NOT NULL CHECK (capture_mode IN ('MeetingDualTrack', 'MicOnly')),
-    audio_format        TEXT NOT NULL DEFAULT 'opus',
+    audio_format        TEXT NOT NULL DEFAULT 'flac', -- Nota: migração 0001 v1 publicada com DEFAULT 'opus'; gravadores passam 'flac' explicitamente (v2 alinha default)
     audio_rel_path      TEXT,
     audio_sha256        TEXT,
     is_encrypted        INTEGER NOT NULL DEFAULT 0,  -- 1 quando cifrado via age
@@ -751,8 +760,9 @@ CREATE INDEX IF NOT EXISTS idx_segments_session_time
     ON transcript_segments(session_id, start_ms);
 
 -- 4. Índice FTS5 por sessão (< 1 ms para busca agregada com BM25)
+-- Em FTS5 external-content (https://sqlite.org/fts5.html), cada coluna deve ter o mesmo nome
+-- na tabela de conteúdo (`sessions`), logo o id é obtido por JOIN em `sessions.rowid = sessions_fts.rowid`.
 CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
-    session_id UNINDEXED,
     title,
     notes_md,
     summary_md,
@@ -765,20 +775,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS trg_sessions_fts_insert AFTER INSERT ON sessions BEGIN
-    INSERT INTO sessions_fts(rowid, session_id, title, notes_md, summary_md, transcript_text, attendees_text, tags_text)
-    VALUES (new.rowid, new.id, new.title, new.notes_md, new.summary_md, new.transcript_text, new.attendees_text, new.tags_text);
+    INSERT INTO sessions_fts(rowid, title, notes_md, summary_md, transcript_text, attendees_text, tags_text)
+    VALUES (new.rowid, new.title, new.notes_md, new.summary_md, new.transcript_text, new.attendees_text, new.tags_text);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_sessions_fts_delete AFTER DELETE ON sessions BEGIN
-    INSERT INTO sessions_fts(sessions_fts, rowid, session_id, title, notes_md, summary_md, transcript_text, attendees_text, tags_text)
-    VALUES ('delete', old.rowid, old.id, old.title, old.notes_md, old.summary_md, old.transcript_text, old.attendees_text, old.tags_text);
+    INSERT INTO sessions_fts(sessions_fts, rowid, title, notes_md, summary_md, transcript_text, attendees_text, tags_text)
+    VALUES ('delete', old.rowid, old.title, old.notes_md, old.summary_md, old.transcript_text, old.attendees_text, old.tags_text);
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_sessions_fts_update AFTER UPDATE ON sessions BEGIN
-    INSERT INTO sessions_fts(sessions_fts, rowid, session_id, title, notes_md, summary_md, transcript_text, attendees_text, tags_text)
-    VALUES ('delete', old.rowid, old.id, old.title, old.notes_md, old.summary_md, old.transcript_text, old.attendees_text, old.tags_text);
-    INSERT INTO sessions_fts(rowid, session_id, title, notes_md, summary_md, transcript_text, attendees_text, tags_text)
-    VALUES (new.rowid, new.id, new.title, new.notes_md, new.summary_md, new.transcript_text, new.attendees_text, new.tags_text);
+CREATE TRIGGER IF NOT EXISTS trg_sessions_fts_update
+AFTER UPDATE OF title, notes_md, summary_md, transcript_text, attendees_text, tags_text ON sessions BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, title, notes_md, summary_md, transcript_text, attendees_text, tags_text)
+    VALUES ('delete', old.rowid, old.title, old.notes_md, old.summary_md, old.transcript_text, old.attendees_text, old.tags_text);
+    INSERT INTO sessions_fts(rowid, title, notes_md, summary_md, transcript_text, attendees_text, tags_text)
+    VALUES (new.rowid, new.title, new.notes_md, new.summary_md, new.transcript_text, new.attendees_text, new.tags_text);
 END;
 
 -- 5. Índice FTS5 granular por segmento (jump direto para start_ms)
@@ -826,6 +837,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS transcript_vec USING vec0(
     chunk_id INTEGER PRIMARY KEY,
     embedding float[384] distance_metric=cosine
 );
+
+-- Evita vetores órfãos em `vec0` quando `sessions` / `transcript_chunks` sofrem CASCADE DELETE.
+-- Nota: alterar a dimensão do embedding (ex.: 384 -> 768) exige recriar `transcript_vec` em migração dedicada.
+CREATE TRIGGER IF NOT EXISTS trg_transcript_chunks_vec_delete AFTER DELETE ON transcript_chunks BEGIN
+    DELETE FROM transcript_vec WHERE chunk_id = old.id;
+END;
 
 -- 7. Memória persistente de voiceprints (kage-core-diarization::VoiceprintStore)
 CREATE TABLE IF NOT EXISTS voiceprints (
@@ -993,6 +1010,7 @@ CREATE TABLE IF NOT EXISTS calendar_collections (
     external_calendar_id    TEXT NOT NULL,
     display_name            TEXT NOT NULL,
     color_hex               TEXT,
+    language_hint           TEXT,                    -- Override manual por calendário (ADR-0008); NULL usa fallback global
     is_primary              INTEGER NOT NULL DEFAULT 0,
     is_selected             INTEGER NOT NULL DEFAULT 1,
     automation_enabled      INTEGER NOT NULL DEFAULT 1,
@@ -1009,8 +1027,10 @@ CREATE TABLE IF NOT EXISTS calendar_collections (
 CREATE TABLE IF NOT EXISTS calendar_events_cache (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     canonical_id            TEXT NOT NULL UNIQUE,
-    primary_source_id       TEXT NOT NULL REFERENCES calendar_sources(source_id) ON DELETE CASCADE,
-    collection_id           INTEGER NOT NULL REFERENCES calendar_collections(id) ON DELETE CASCADE,
+    -- RESTRICT impede que remover uma fonte (ex.: Google) apague eventos ainda presentes em outra (ex.: EventKit).
+    -- O código de desconexão re-elege um vínculo sobrevivente em `calendar_event_sources_link` antes de podar órfãos.
+    primary_source_id       TEXT NOT NULL REFERENCES calendar_sources(source_id) ON DELETE RESTRICT,
+    collection_id           INTEGER NOT NULL REFERENCES calendar_collections(id) ON DELETE RESTRICT,
     external_id             TEXT NOT NULL,
     ical_uid                TEXT,
     master_event_id         TEXT,
@@ -1064,6 +1084,7 @@ CREATE TABLE IF NOT EXISTS calendar_event_sources_link (
 
 CREATE TABLE IF NOT EXISTS calendar_automation_state (
     dedup_fingerprint   TEXT PRIMARY KEY,
+    ical_uid            TEXT,                        -- Âncora secundária para preservar estado quando a chave de fallback 2/3 evolui
     occurrence_key      TEXT NOT NULL,
     state               TEXT NOT NULL,
     linked_session_id   TEXT,                        -- Referência opaca p/ evitar cascade em limpeza de cache
@@ -1146,7 +1167,7 @@ CREATE TABLE IF NOT EXISTS story_tracks (
 │   └── voiceprints/profiles/<uuid>/reference.wav     # Amostras de referência de clonagem zero-shot
 ├── recordings/YYYY/MM/YYYY-MM-DD_HH-MM_<slug>/
 │   ├── metadata.json                                 # Contrato canônico (schema_version = 1)
-│   ├── audio.opus[.age]                              # Ou .wav/.flac (.part durante gravação ativa anti-crash)
+│   ├── audio.flac[.age]                              # Padrão lossless (§6.1.2); captura RT em audio.wav.part (ou .wav/.opus opcional)
 │   ├── transcript.txt[.age]                          # Legível por humanos/Obsidian ([HH:MM:SS] Speaker: texto)
 │   ├── transcript.json[.age]                         # Segmentos + word timestamps + channel + speaker_id + provider + confidence
 │   ├── notes.md[.age]                                # Anotações manuais (nunca sobrescritas sem ação explícita)
@@ -1169,7 +1190,7 @@ CREATE TABLE IF NOT EXISTS story_tracks (
 ```
 
 **Regras de Extensão Cifrada (`.age`):**
-- Quando `encryption.encrypt_recordings = "always"` ou sessão marcada com tag confidencial (`#confidencial`, `#rh`, `#juridico`, `1:1`), o áudio flui em streaming diretamente para `audio.opus.age.part` (blocos ChaCha20-Poly1305 de 64 KiB via chave pública `age1...`), renomeado atomicamente no `SessionCompleted` para `audio.opus.age`.
+- Quando `security.encryption.mode = "always"` ou sessão marcada com tag confidencial (`#confidencial`, `#rh`, `#juridico`, `1:1`, modo padrão `confidential_only`), o áudio flui em streaming diretamente para `audio.wav.age.part` (ou `audio.opus.age.part` se `audio_format = "opus"`, blocos ChaCha20-Poly1305 de 64 KiB conforme [c2sp.org/age](https://c2sp.org/age) via chave pública `age1...`). No `SessionCompleted`, sessões em `audio_format = "flac"` transcodificam o stream em memória para `audio.flac.age`, verificam a contagem de frames e removem `audio.wav.age.part` de forma segura (zero plaintext em SSD).
 - Os artefatos textuais gerados em sessões cifradas recebem sufixo `.age` (`transcript.txt.age`, `transcript.json.age`, `notes.md.age`, `summary.md.age`), mantendo `metadata.json` em claro com `"encryption": { "enabled": true, "scheme": "age-x25519-v1" }` para recuperação e listagem determinística (sem expor notas nem transcrição na pasta).
 
 ### 3.6 Registro Mestre de Eventos de Domínio
@@ -1198,12 +1219,12 @@ CREATE TABLE IF NOT EXISTS story_tracks (
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **1** | **Bloqueio silencioso TCC no Core Audio Process Tap (`AudioHardwareCreateProcessTap` retorna `noErr` com zeros `0.0`)** | Crítica | Alta (se assinatura ou TCC falhar) | Watchdog `TccSilenceWatchdog` (`is_absolute_silence` por `2_000 ms` desde o início sem nenhuma amostra `!= 0.0`) emite `CoreEvent::AudioSilenceWarning` sem abortar disco; assinatura persistente `KageKoe Local Dev` (`ADR-0003`) mantém `csreq` idêntico entre builds. | Teste unitário com `MockAudioBackend` injetando `2_000 ms` de `0.0f32`; no macOS, teste pós-rebuild + `codesign -d -r-` e `log show --predicate 'subsystem == "com.apple.TCC"'`. |
 | **2** | **Vazamento visual via `ScreenCaptureKit` no macOS 15+/26 (`sharingType = .none` ignorado em captura de tela inteira)** | Crítica (Stealth) | Alta (quando janela aberta) | Operação **100% headless** por padrão (`start_headless = true`), `LSUIElement = true` + `ActivationPolicy::Accessory`, `NSPanel` não-ativável, **Panic Hide** global (`Cmd+Shift+H` < 16 ms), `ScreenShareWatcher` (`auto_hide_on_screen_share`) e ícone camaleão na Menu Bar. | Teste manual/E2E compartilhando tela inteira no Meet/Zoom/OBS no macOS 15+/26; cronômetro de resposta do `Cmd+Shift+H` (`< 16 ms`) sem perda de frames no SPSC/disco. |
-| **3** | **Contenção / Vazamento de RAM & VRAM entre `kage-worker-stt` (Whisper/Pyannote) e Sidecar `uv` (Qwen3-TTS/Chatterbox)** | Alta | Alta (Macs 8–16 GB) | Todos os modelos locais pesados rodam em subprocessos encerráveis (`kage-worker-stt` e `LocalVoiceboxSidecar`); LRU máximo de 1 modelo no sidecar; `idle_shutdown` automático (90s STT / 15m Voice) com `SIGTERM` -> `SIGKILL` devolvendo 100% da RAM/VRAM; serialização explícita de unload STT antes de LLM/TTS local pesado. | Teste de ciclo de vida spawn -> inferência -> `idle_timeout` verificando `kill(pid, 0) == ESRCH` e queda de footprint RSS/VRAM medida via `ps`/`vmmap` + watchdog `max_rss_mb`. |
+| **3** | **Contenção / Vazamento de RAM & VRAM entre `kage-worker-stt` (Whisper/Parakeet), Diarização ONNX (`pyannote`/`WeSpeaker`) e Sidecar `uv` (Qwen3-TTS/Chatterbox)** | Alta | Alta (Macs 8–16 GB) | Todos os modelos locais pesados rodam em subprocessos encerráveis (`kage-worker-stt` — estendido ou espelhado para `pyannote`/`WeSpeaker` no Marco 3 — e `LocalVoiceboxSidecar`); LRU máximo de 1 modelo no sidecar; `idle_shutdown` automático (90s STT/ML / 15m Voice) com `SIGTERM` -> `SIGKILL` devolvendo 100% da RAM/VRAM; serialização explícita de unload STT antes de LLM/TTS local pesado. | Teste de ciclo de vida spawn -> inferência -> `idle_timeout` verificando `kill(pid, 0) == ESRCH` e queda de footprint RSS/VRAM medida via `ps`/`vmmap` + watchdog `max_rss_mb`. |
 | **4** | **Falhas de OAuth, Admin Consent M365 (`AADSTS90094`), CalDAV `401` e corrida de `refresh_token` rotacionado** | Alta | Alta | Mutex `Single-Flight` por `source_id` com *double-checked locking* antes de `/token`; parada imediata de polling CalDAV no primeiro HTTP `401`; detecção explícita `TenantConsentRequired` oferecendo fallback via **EventKit** (macOS) ou feed **`.ics`**. | Suite `wiremock` disparando 10 refreshes simultâneos (valida exatamente 1 POST `/token`), simulação `AADSTS90094`, `410 Gone` (Google/Graph) e `401` CalDAV. |
-| **5** | **Corrupção em Crash/Sleep, `SQLITE_BUSY` entre GUI/`kage` CLI ou modo portátil em `exFAT`** | Alta | Média | Gravação incremental em `.opus.part`/`.wav.part` com `flush 1s` + `fsync 5s` + `recover_on_startup()`; escritor SQLite único em `WAL` (`busy_timeout=5000`); lock exclusivo `fs2` (`scheduler.lock`); `NSSupportsSuddenTermination = false`; checagem `statfs` bloqueando/alertando WAL em `exFAT`. | Chaos test com `SIGKILL` aos 10s de gravação validando recuperação `>= 9s`; teste de contenção paralela GUI + `kage run-scheduled-exports`; teste unitário de detecção de filesystem. |
+| **5** | **Corrupção em Crash/Sleep, `SQLITE_BUSY` entre GUI/`kage` CLI ou modo portátil em `exFAT`** | Alta | Média | Gravação incremental em `audio.wav.part` (ou `.opus.part`) com `flush 1s` + `fsync 5s` + `recover_on_startup()` (ignorando `.part` ativo `< 30s`); escritor SQLite único em `WAL` (`busy_timeout=5000`); lock exclusivo `fs2` (`scheduler.lock`); `NSSupportsSuddenTermination = false`; checagem `statfs` bloqueando/alertando WAL em `exFAT`. | Chaos test com `SIGKILL` aos 10s de gravação validando recuperação `>= 9s`; teste de contenção paralela GUI + `kage run-scheduled-exports`; teste unitário de detecção de filesystem. |
 | **6** | **Segurança FFI Swift ↔ Rust e Library Validation (`ort` + callbacks RT sem ARC)** | Alta | Média | Callbacks RT Core Audio em Swift `@convention(c)` sem alocação, locks ou retain/release; buffers Swift↔Rust encapsulados em `KageFfiBuffer` com `Drop` RAII (`kage_ffi_free_buffer`); `libonnxruntime.dylib` assinado dentro de `Contents/Frameworks/` (Hardened Runtime sem `disable-library-validation`); `KageMacAudio`/`KageMacSpeech` sem `AppKit`/`EventKit`. | `cargo test -p 'kage-core-*'`, `otool -L` verificando ausência de `AppKit`/`EventKit` em `kage-core`, `codesign --verify --deep --strict` e stress test de device hot-plug sem leaks ASan/TSan. |
-| **7** | **Injeção de diretivas Typst, fontes ausentes ou quebra de layout no `kage-mod-converter`** | Média | Média | `KageTypstWorld` em memória com rede desativada e sandbox estrito de diretório; escape obrigatório em `escape_typst_text()` para todos os nós AST do `comrak`; fontes `Inter` e `JetBrains Mono` embarcadas via `include_bytes!`. | Teste de segurança injetando `#read("/etc/passwd")` e `<script>` em Markdown verificando escape integral; golden tests PDF (`%PDF-1.7`) e DOCX em `< 100 ms`. |
-| **8** | **Criptografia `age`/SQLCipher vs busca FTS5, compatibilidade Obsidian e perda de chave privada** | Alta | Baixa | Modo padrão compatível com Obsidian/FileVault (`confidential_only`); quando cifrado em `age`, grava em streaming direto para `.opus.age.part` (zero plaintext em SSD) e indexa metadados/tokens apenas no SQLite protegido por SQLCipher (`SecretVault`); geração obrigatória de `recovery-key.txt` no setup do cofre. | Teste de round-trip streaming `age` `> 50 MiB` com pico de RAM `< 10 MiB`; verificação de texto zero-cleartext em disco para sessão confidencial; teste de migração atômica SQLCipher. |
+| **7** | **Injeção de diretivas Typst, fontes ausentes ou quebra de layout no `kage-mod-converter`** | Média | Média | `KageTypstWorld` em memória com rede desativada e sandbox estrito de diretório; escape obrigatório em `escape_typst_text()` / `escape_typst_string()` para todos os nós e atributos AST do `comrak`; fontes `Inter` e `JetBrains Mono` embarcadas via `include_bytes!`. | Teste de segurança injetando `#read("/etc/passwd")` e `<script>` em Markdown verificando escape integral; golden tests PDF (`%PDF-1.7`) e DOCX em `< 100 ms`. |
+| **8** | **Criptografia `age`/SQLCipher vs busca FTS5, compatibilidade Obsidian e perda de chave privada** | Alta | Baixa | Modo padrão compatível com Obsidian/FileVault (`confidential_only`); quando cifrado em `age`, grava em streaming direto para `audio.wav.age.part` -> `audio.flac.age` (zero plaintext em SSD), prevê recuperação parcial de `.age.part` truncado até o último chunk STREAM de 64 KiB completo, e indexa metadados/tokens apenas no SQLite protegido por SQLCipher (`SecretVault`); geração obrigatória de `recovery-key.txt` no setup do cofre. | Teste de round-trip streaming `age` `> 50 MiB` com pico de RAM `< 10 MiB`; simulação de crash em `.age.part`; verificação de zero-cleartext em disco para sessão confidencial; teste de migração atômica SQLCipher. |
 | **9** | **Dessincronização WASAPI Loopback em silêncio no Windows e ausência de exclusão de janela no Linux X11/Wayland** | Média | Média | Timer/relógio monotônico QPC no worker WASAPI injeta frames `0.0f32` alinhados quando `GetNextPacketSize() == 0` por `> 20 ms`; no Linux, PipeWire `PW_KEY_STREAM_CAPTURE_SINK` + fallback PulseAudio `.monitor` e operação headless padrão (+ docs Hyprland `noscreenshare`). | Teste de gravação de 5 min no Windows com áudio intermitente validando drift `LocalMic` vs `SystemAudio` `< 20 ms`; teste Linux com e sem socket PipeWire. |
 | **10** | **Quebra silenciosa de assinatura `KageKoe Local Dev` (OpenSSL 3.x `-legacy`, duplicatas CN ou CLIs sem `__info_plist`)** | Alta | Média | `setup-macos-codesign.sh` usa `-legacy` no PKCS#12, detecta duplicatas antes de importar e aplica `set-key-partition-list`; `kage-core` e `kage` embutem `__TEXT,__info_plist` no link Mach-O e recebem assinatura inside-out (sem `--deep` final). | Execução idempotente dupla de `setup-macos-codesign.sh`; `codesign --verify --deep --strict`; teste de captura via symlink `/usr/local/bin/kage-core` sem `SIGABRT` TCC. |
 
@@ -1218,13 +1239,13 @@ Cada marco abaixo entrega valor funcional testável de ponta a ponta preservando
 **Objetivo:** Colocar todo o pipeline `Captura Dual-Track -> Disco Anti-Crash -> Silero VAD -> STT -> SQLite FTS5 -> kage-core CLI` operando de forma 100% headless no macOS sem nenhuma UI Tauri nem módulo externo.
 
 - **Fatias Ordenadas:**
-  1. **Contratos do Bus & Armazenamento Base (`kage-core-bus`, `kage-core-storage`):** implementar `CoreCommand`, `CommandBus`, `CoreEvent` consolidados, `SecretVault` trait, `WorkspacePaths` (com `./data` + `APPIMAGE`), `AppRuntimeDirs`, `atomic_write_bytes`, ator escritor SQLite + `schema_migrations` + tabelas `sessions`, `transcript_segments`, `sessions_fts`, `transcript_fts` e `recover_on_startup()`.
-  2. **Particionamento SwiftPM (`KageMacFFI` + `KageMacAudio`):** cindir `native/macos-bridge/Package.swift`, implementar `AudioHardwareCreateProcessTap` (`CATapDescription`, Private Aggregate Device ancorado em `DefaultOutputDevice`, listener de troca de device, `AVAudioEngine` mic independente) e `kage_mac_audio.h`.
-  3. **Pipeline Lock-Free & VAD (`kage-core-audio`, `kage-core-vad`):** `rtrb` SPSC, `AudioIngestWorker`, `TccSilenceWatchdog`, gravador anti-crash `.opus.part`/`.wav.part` (`CrashRecovery`), `RubatoResampler` para 16 kHz mono e `SileroOnnxVad` + `SpeechSegmenter` (`ort`).
-  4. **STT Base & CLI do Core (`kage-core-stt`, `kage-core-cli`):** `KageMacSpeech` (camada inicial `SFSpeechRecognizer` / `SpeechAnalyzer`), adaptador Cloud BYOK básico opcional e remoção do placeholder `run-scheduled-exports` de `crates/core/kage-core-cli/src/main.rs`, implementando `kage-core {record, transcribe, sessions, search, status, doctor}` + embutimento `__TEXT,__info_plist` no macOS.
+  1. **Contratos do Bus & Armazenamento Base (`kage-core-bus`, `kage-core-storage`) ✅:** implementar `CoreCommand`, `CommandBus` (`CommandBusClosed`), `CoreEvent` consolidados, `SecretVault` trait, `WorkspacePaths` (com `./data` + `APPIMAGE`), `AppRuntimeDirs`, `atomic_write_bytes`, ator escritor SQLite + `schema_migrations` + tabelas `sessions`, `transcript_segments`, `sessions_fts` (sem `session_id`), `transcript_fts` e `recover_on_startup()`.
+  2. **Particionamento SwiftPM (`KageMacFFI` C + `KageMacAudio`) ✅:** cindir `native/macos-bridge/Package.swift`, implementar `AudioHardwareCreateProcessTap` (`CATapDescription`, Private Aggregate Device ancorado em alto-falantes embutidos com fallback para `DefaultOutputDevice`, listener de troca de device, IOProc HAL direto para mic com `MicDeviceSelection`) e `kage_mac_audio.h`.
+  3. **Pipeline Lock-Free, FLAC & VAD (`kage-core-audio`, `kage-core-vad`) 🟡:** `rtrb` SPSC (`PcmPacket` em banda), `AudioIngestWorker`, `TccSilenceWatchdog`, gravador anti-crash `audio.wav.part` (`CrashRecovery`) + conversão pós-sessão para `audio.flac` (`flacenc`), `RubatoResampler` para 16 kHz mono e `SileroOnnxVad` + `SpeechSegmenter` (`ort`).
+  4. **STT Base & CLI do Core (`kage-core-stt`, `kage-core-cli`):** `KageMacSpeech` (camada inicial `SFSpeechRecognizer` / `SpeechAnalyzer`), adaptador Cloud BYOK básico opcional e CLI `kage-core {record, transcribe, sessions, search, status, doctor, models}` (placeholder `run-scheduled-exports` já removido em fatia 1) + embutimento `__TEXT,__info_plist` no macOS.
 - **Definition of Done (DoD):**
-  - `kage-core record` grava microfone + áudio de uma chamada/player no macOS em dual-track (`audio.opus` + `transcript.txt` + `transcript.json` + `metadata.json`) sem pílula de *Screen Recording*.
-  - `SIGKILL` no meio da gravação seguido de `kage-core doctor` / novo comando recupera `.opus.part`/`.wav.part` preservando `>= 90%` do áudio até o último flush.
+  - `kage-core record` grava microfone + áudio de uma chamada/player no macOS em dual-track (`audio.flac` — ou `audio.wav` no modo lossless bruto — + `transcript.txt` + `transcript.json` + `metadata.json`) sem pílula de *Screen Recording*.
+  - `SIGKILL` no meio da gravação seguido de `kage-core doctor` / novo comando recupera `audio.wav.part` preservando `>= 90%` do áudio até o último flush e conclui a conversão para `audio.flac`.
   - `kage-core search "<termo>"` retorna hits em `< 1 ms` com normalização de acentos PT-BR.
 - **Comandos de Verificação:**
   ```bash
@@ -1268,7 +1289,7 @@ Cada marco abaixo entrega valor funcional testável de ponta a ponta preservando
   1. **Model Router & Fila Durável (`kage-core-router`, `kage-core-storage`, `kage-core-stt`):** implementar `ResilientRouter`, `CircuitBreaker` com sonda única `HalfOpen`, `PrivacyProfile::AirGappedLocalOnly` inviolável, `SqliteRouterJobQueue` (`router_jobs`), `PipelineJobQueue` (`pipeline_jobs`), `SecretVault` (`OsKeyringVault` + `PortableAgeVault`) e clientes BYOK (`Deepgram`, `Soniox`, `Groq`, `OpenAI`, `Gemini`).
   2. **Summarizer (`kage-mod-summarizer`):** fusão prioritária `notes.md` + `transcript` + `SessionMetadata`, Map-Reduce para reuniões longas, seeding seguro e renderização `minijinja` + frontmatter YAML com roteamento LLM (`Anthropic`/`OpenAI`/`Gemini`/`Ollama`).
   3. **Conversor Universal (`kage-mod-converter`):** `comrak` -> `DocumentIr` -> `KageTypstWorld` (`typst` + `typst-pdf` com fontes `Inter` e `JetBrains Mono` embarcadas e sandbox estrito) + `docx-rs` + HTML sanitizado + TXT + SRT/VTT (modo pós-reunião e standalone).
-  4. **Agendador & CLI Externa (`kage-mod-scheduler`, `apps/cli` -> `kage`):** `croner` + `chrono-tz`, catch-up coalescido, `fs2` lock, controle incremental SHA-256 (`export_artifact_hashes`), destinos `LocalFolder`/`S3Compatible`/`Sftp`/`WebDav`/`Webhook`, comando `kage run-scheduled-exports` e `LaunchAgent` user-level (`StartInterval = 300`).
+  4. **Agendador / Workflows & CLI Externa (`kage-mod-scheduler`, `apps/cli` -> `kage`):** elaborar **RFC 08 (Workflows)** (§6.1.2) generalizando `export_jobs` em gatilhos e passos encadeados via `pipeline_jobs`; implementar `croner` + `chrono-tz`, catch-up coalescido, `fs2` lock, controle incremental SHA-256 (`export_artifact_hashes`), destinos `LocalFolder`/`S3Compatible`/`Sftp`/`WebDav`/`Webhook`, comando `kage run-scheduled-exports` e `LaunchAgent` user-level (`StartInterval = 300`).
 - **Definition of Done (DoD):**
   - `AirGappedLocalOnly` bloqueia estruturalmente qualquer socket externo; `429`/`5xx`/offline aciona failover ou enfileira em `router_jobs` e reprocessa no retorno de rede.
   - `kage convert` gera PDF (`%PDF-1.7`, `< 100 ms`) e DOCX válidos sem Pandoc/LaTeX/LibreOffice/Chrome instalados; `#read("/etc/passwd")` em Markdown é escapado com segurança.
@@ -1288,7 +1309,7 @@ Cada marco abaixo entrega valor funcional testável de ponta a ponta preservando
 
 - **Fatias Ordenadas:**
   1. **Calendários (`kage-mod-calendar`, `KageMacCalendar`):** implementar `EventKitCalendar` (`KageMacCalendar`), `GoogleCalendarProvider` (PKCE + `syncToken`), `OutlookGraphProvider` (PKCE + Delta Query + tratamento `AADSTS90094`), `ICloudCalDavProvider`, `ICalFeedProvider`, `RecurrenceExpander` (`rrule` + mapa Windows TZID -> IANA), deduplicação em 3 chaves, cache `calendar_*`, `MeetingAutomationEngine` (Auto-Start por chamada + Auto-Stop + `CalendarGlossaryBuilder`).
-  2. **Diarização Híbrida & Parakeet (`kage-core-diarization`, `kage-worker-stt`, `kage-core-storage`):** integrar `pyannote-segmentation-3.0` + `WeSpeaker` ONNX, `SqliteVoiceprintStore` com bônus de `SpeakerHint` e EMA, busca híbrida `FTS5 + sqlite-vec` (RRF) e backend NVIDIA Parakeet TDT v2/v3 em `kage-worker-stt`.
+  2. **Diarização Híbrida & Parakeet (`kage-core-diarization`, `kage-worker-stt`, `kage-core-storage`):** integrar `pyannote-segmentation-3.0` + `WeSpeaker` ONNX (com isolamento em worker encerrável ou ciclo explícito de *unload* conforme `ADR-0006`), `SqliteVoiceprintStore` com bônus de `SpeakerHint` e EMA, busca híbrida `FTS5 + sqlite-vec` (RRF) e backend NVIDIA Parakeet TDT v2/v3 em `kage-worker-stt`.
   3. **Backends Windows & Linux (`kage-core-audio`, `apps/desktop`, `apps/cli`):** `WinWasapiBackend` (Process Loopback por PID + preenchimento de silêncio QPC) + `WDA_EXCLUDEFROMCAPTURE` + `WS_EX_TOOLWINDOW` + Task Scheduler + NSIS/ZIP; `LinuxPipeWireBackend` (`PW_KEY_STREAM_CAPTURE_SINK`) + `LinuxPulseAudioBackend` + `systemd --user` + AppImage/deb; CI `.github/workflows/ci-release.yml`.
 - **Definition of Done (DoD):**
   - Reunião detectada via EventKit/Google/ICS pré-preenche `metadata.json`, injeta `hotwords` no STT, sugere início discreto ou inicia/encerra automaticamente em chamadas confirmadas e reconhece palestrantes recorrentes via `voiceprints`.
@@ -1311,7 +1332,7 @@ Cada marco abaixo entrega valor funcional testável de ponta a ponta preservando
   1. **Ditado Global (`kage-mod-dictation`):** `CaptureMode::MicOnly` efêmero (zero gravação em `recordings/`), pílula flutuante não-ativável, guarda `IsSecureEventInputEnabled()`, snapshot/colagem/restauração de clipboard com `changeCount` e fallback amigável sem Accessibility.
   2. **Voice Studio 3 Camadas & Timeline (`kage-mod-voice-studio`):** Tier A (`EmbeddedOnnx` Kokoro-82M), Tier B (`SidecarSupervisor` gerenciando `uv` + FastAPI MLX/CUDA/CPU em `AppRuntimeDirs.runtimes_dir` com token efêmero + `idle_shutdown`), Tier C (`RemoteOrCloudApi`), clonagem ~10s via `kage-core-audio`+`vad`+`stt`, fluxo *Meeting-to-Podcast* via porta `PodcastScriptGenerator`, e mixer multi-track (`symphonia`, `rubato`, sidechain ducking, `-16 LUFS`, MP3 `CHAP`/`CTOC` e M4B `chpl`/`tx3g`).
   3. **Gateway Local OpenAI & MCP (`kage-mod-mcp`):** servidor `axum` em `127.0.0.1:17495` (proteção DNS Rebinding/Host + Bearer), endpoints `/v1/audio/speech` + `/v1/profiles/*`, e servidor `rmcp` (`stdio` via `kage mcp stdio` + Streamable HTTP `/mcp`) com as 10 Tools, 5 Resources e 2 Prompts.
-  4. **Criptografia Opt-In (`kage-core-storage`, `kage-core-audio`, `apps/cli`):** habilitar feature `encrypted-db` (SQLCipher) e streaming `age` X25519 direto para `.opus.age.part` + comandos `kage vault {encrypt-db, decrypt-db, encrypt-session, rotate-keys}` e gancho `.githooks/pre-commit`.
+  4. **Criptografia Opt-In (`kage-core-storage`, `kage-core-audio`, `apps/cli`):** habilitar feature `encrypted-db` (SQLCipher) e streaming `age` X25519 direto para `audio.wav.age.part` → `audio.flac.age` (ou `.opus.age.part` opcional) + comandos `kage vault {encrypt-db, decrypt-db, encrypt-session, rotate-keys}` e gancho `.githooks/pre-commit`.
 - **Definition of Done (DoD):**
   - Ditado global cola texto transcrito em qualquer editor no macOS/Windows restaurando o clipboard original e respeita campos `SecureInput` sem vazar senhas.
   - Clonagem zero-shot de 10s + geração de podcast M4B/MP3 a partir de `summary.md` executam sem reter RAM/VRAM após `idle_shutdown`.
@@ -1333,19 +1354,13 @@ Cada marco abaixo entrega valor funcional testável de ponta a ponta preservando
 | Papel / Eixo | Ponto Decidido | Decisão & Status |
 | :--- | :--- | :--- |
 | **Cli Split (`kage` vs `KageKoe --headless`)** | `apps/cli` (`kage`) como binário separado no Anel Externo para `run-scheduled-exports`, `mcp`, `voice`, `convert` em vez de flag `--headless` no binário Tauri. | **`apps/cli` (`kage`):** evita carregar WebKit/AppKit/GTK em jobs cron de 5 min e em `mcp stdio`. ✅ *Aceito (2026-12-05) — [ADR-0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md).* |
-| **Criptografia Padrão (`confidential_only` vs `always`)** | Sessões iniciam em texto/Opus legível (compatível com Obsidian/Finder), cifrando apenas sessões confidenciais. | **`confidential_only`:** preserva UX Filesystem-First e FileVault/BitLocker no uso comum, ativando `age` streaming sob demanda. ✅ *Aceito (2026-12-05) — [ADR-0005](../adrs/0005-unified-sqlite-single-writer-opt-in-encryption.md).* |
+| **Criptografia Padrão (`confidential_only` vs `always`)** | Sessões iniciam em texto/áudio legível (compatível com Obsidian/Finder), cifrando apenas sessões confidenciais. | **`confidential_only`:** preserva UX Filesystem-First e FileVault/BitLocker no uso comum, ativando `age` streaming sob demanda. ✅ *Aceito (2026-12-05) — [ADR-0005](../adrs/0005-unified-sqlite-single-writer-opt-in-encryption.md).* |
 | **OAuth Client IDs (`Q2` da RFC 05)** | *BYO Client ID* (Google/Entra) via `config.toml` / UI; nenhum ID embutido no build. | **BYO Client ID via UI/config:** evita embutir segredos no repositório mantendo EventKit como caminho instantâneo no macOS. ✅ *Aceito (2026-12-05) — [ADR-0008](../adrs/0008-hybrid-calendar-integration.md).* |
 | **Inferência Automática de `language_hint` (`Q1` da RFC 05)** | Override manual por calendário + fallback global; sem inferência automática. | **Override por calendário + fallback global:** evita classificações erradas em empresas multinacionais. ✅ *Aceito (2026-12-05) — [ADR-0008](../adrs/0008-hybrid-calendar-integration.md).* |
 
-### 6.1.2 Decisões Adicionais do Mantenedor (2026-12-06)
+### 6.1.1 Desvios Registrados Durante a Implementação (Marco 0, fatias 1–3)
 
-| Eixo | Decisão | Consequência no Roadmap |
-| :--- | :--- | :--- |
-| **Formato final do áudio** | **FLAC** sem perdas (estéreo `L = mic`, `R = sistema`, 48 kHz/16-bit, cerca de 300–380 MB/h). A gravação continua em `audio.wav.part` (à prova de crash, zero CPU no caminho RT) e é convertida para `audio.flac` ao finalizar a sessão, com verificação antes de apagar o WAV. | Substitui o Opus como padrão (RFC 07 §1.2.1, "Codecs Áudio"); o Opus continua opcional para exportação/podcast. Encoder 100% Rust. `recover_on_startup` repara o `.wav.part` e a conversão roda em seguida. |
-| **Transcrição em tempo real** | Streaming **por canal** (mic/sistema) a partir do `AnalysisSink` (16 kHz mono) para **Apple Speech** (on-device, primeiro) e para os provedores de nuvem **Deepgram / AssemblyAI**, **OpenAI Realtime** e **Gemini Live** (BYOK via `SecretVault`), com failover pelo Model Router. O disco continua gravando primeiro (anti-perda). | Apple Speech fecha o Marco 0 (fatia 4). Os adaptadores de nuvem em streaming entram logo depois (abertura do Marco 2, junto do `ResilientRouter`), respeitando `PrivacyProfile::AirGappedLocalOnly`. |
-| **Workflows personalizados** | Motor genérico de workflows: **gatilhos** (cron, fim de sessão, tag, evento de calendário, manual) e **passos encadeados** (resumir, converter, exportar, prompt LLM, webhook), declarados em TOML e duráveis via `pipeline_jobs`. Especificação na **RFC 08**. | Generaliza o `kage-mod-scheduler` (RFC 04 §3.4) no Marco 2. As exportações agendadas viram um caso particular de workflow. |
-
-### 6.1.1 Desvios Registrados Durante a Implementação (Marco 0, fatia 1)
+*(Nota: os desvios estruturais abaixo relativos a `sessions_fts`, `CommandBus::send` e `KageMacFFI` já foram incorporados diretamente às §§1.2, 2.3 e 3.3 desta RFC.)*
 
 | Ponto da RFC | Desvio Aplicado | Motivo |
 | :--- | :--- | :--- |
@@ -1355,15 +1370,105 @@ Cada marco abaixo entrega valor funcional testável de ponta a ponta preservando
 | §1.2.4 `KageMacFFI` | É um alvo **C** (`kage_ffi.h` + `kage_ffi.c`, somente libc) em vez de Swift sobre `Foundation`. Os protótipos das funções ficam em `native/macos-bridge/include/kage_mac_audio.h`; a ponte é linkada pelo `build.rs` de `kage-core-audio` só com a feature `macos-process-tap`. | Os tipos do ABI (`KageTapStartConfig`, callbacks, enums de status) ficam visíveis ao Swift e ao Rust a partir de uma única fonte, sem nenhum framework Apple. A feature desligada por padrão mantém `cargo test -p 'kage-core-*'` compilável em qualquer SO. |
 | RFC 01 §3.3 `AudioCaptureBackend` | A trait passou a ser **síncrona** (`start(&CaptureConfig, CaptureSinks)` / `stop()`), e o backend recebe os produtores SPSC e um `BackendEventSink` em vez de produzir `AudioFrame`s. `stop()` garante que nenhum callback roda após o retorno. | Os backends são threads/callbacks nativos; o `async` não trazia nada e complicava o contrato de "nenhum callback após stop". |
 | RFC 01 §3.3 anel `rtrb` | Os elementos do anel são `PcmPacket`s de tamanho fixo (1024 amostras) com `sample_rate_hz`/`channels`/`host_time_ns` **em banda**, em vez de `f32` soltos. | Uma troca de dispositivo muda a taxa ou o número de canais no meio do fluxo; com o formato em banda, o consumidor nunca reinterpreta amostras antigas com o formato novo. |
-| RFC 04 §3.1.4 formato em disco | A primeira versão grava `audio.wav` PCM 16-bit a 48 kHz, estéreo `[mic, sistema]` (mono em `MicOnly`); o Opus fica para depois, atrás da feature `opus-recording`. O cabeçalho WAV é reescrito a cada flush (1 s). | Evita a dependência de CMake/libopus no Marco 0. Com o cabeçalho sempre atualizado, um crash perde no máximo cerca de 1 s, mesmo sem reparo. O custo é cerca de 690 MB/h, contra cerca de 30 MB/h em Opus. |
+| RFC 04 §3.1.4 formato em disco | A primeira versão grava `audio.wav` PCM 16-bit a 48 kHz, estéreo `[mic, sistema]` (mono em `MicOnly`); o Opus fica para depois, atrás da feature `opus-recording`. O cabeçalho WAV é reescrito a cada flush (1 s). | Evita a dependência de CMake/libopus no Marco 0. Com o cabeçalho sempre atualizado, um crash perde no máximo cerca de 1 s, mesmo sem reparo. Em seguida §6.1.2 definiu **FLAC** (`flacenc`) como conversão final padrão. |
 | RFC 01 §3.1.2 microfone | O microfone é selecionado **explicitamente** (`MicDeviceSelection`: `auto` / `default` / UID; ABI v3), em vez de seguir o padrão do sistema. Em `auto`, se o padrão for Bluetooth, usa o mic embutido. Inclui watchdog de vida dos streams (ABI v2) e preenchimento de lacunas pelo relógio do host. | Teste em hardware (Sony WH-1000XM5): abrir o mic HFP do fone reconfigurou a saída e derrubou o tap (~2,6 s) e o `AVAudioEngine` (0 frames). A RFC já pedia "preservar A2DP"; agora isso é garantido no código. |
 | RFC 01 §3.1.2/§3.1.1 mic e relógio | O microfone é capturado por **IOProc HAL direto** no dispositivo escolhido (sem `AVAudioEngine`). O Aggregate Device do tap é ancorado nos **alto-falantes embutidos** (com fallback para a saída padrão em Macs sem alto-falante), em vez de na saída padrão. | O `AVAudioEngine` abre o mic padrão (HFP) ao acessar `inputNode` e entrou em loop de reinícios. Ancorar na saída padrão fazia a taxa cair para 16 kHz em HFP e causava uma quebra audível a cada troca de saída. Com o relógio embutido, a troca de saída não exige reconstrução. |
 | RFC 04 `recover_on_startup` | Arquivos `.part` modificados há menos de 30 s são tratados como gravação ativa de outro processo e não são tocados (`RecoveryReport.skipped_active_parts`). | Evita que `kage-core doctor` rodado durante uma gravação da GUI trunque o áudio em uso. |
 
+### 6.1.2 Decisões Adicionais do Mantenedor (2026-12-06)
+
+| Eixo | Decisão | Consequência no Roadmap |
+| :--- | :--- | :--- |
+| **Formato final do áudio** | **FLAC** sem perdas (estéreo `L = mic`, `R = sistema`, 48 kHz/16-bit, cerca de 300–380 MB/h). A gravação continua em `audio.wav.part` (à prova de crash, zero CPU no caminho RT) e é convertida para `audio.flac` ao finalizar a sessão, com verificação antes de apagar o WAV. | Substitui o Opus como padrão (§1.2.1 e §3.5 já atualizados); o Opus continua opcional para exportação/podcast. Encoder 100% Rust (`flacenc`). `recover_on_startup` repara o `.wav.part` e a conversão roda em seguida. |
+| **Transcrição em tempo real** | Streaming **por canal** (mic/sistema) a partir do `AnalysisSink` (16 kHz mono) para **Apple Speech** (on-device, primeiro) e para os provedores de nuvem **Deepgram / AssemblyAI**, **OpenAI Realtime** e **Gemini Live** (BYOK via `SecretVault`), com failover pelo Model Router. O disco continua gravando primeiro (anti-perda). | Apple Speech fecha o Marco 0 (fatia 4). Os adaptadores de nuvem em streaming entram logo depois (abertura do Marco 2, junto do `ResilientRouter`), respeitando `PrivacyProfile::AirGappedLocalOnly`. |
+| **Workflows personalizados** | Motor genérico de workflows: **gatilhos** (cron, fim de sessão, tag, evento de calendário, manual) e **passos encadeados** (resumir, converter, exportar, prompt LLM, webhook), declarados em TOML e duráveis via `pipeline_jobs`. Especificação na **RFC 08**. | Generaliza o `kage-mod-scheduler` (RFC 04 §3.4) no Marco 2. As exportações agendadas viram um caso particular de workflow. |
+
 ### 6.2 Rollback, Teardown e Critérios de Aceitação desta RFC
 
-- **Rollback de Arquitetura:** Como nenhuma implementação de produção foi iniciada ainda (`crates/*` e `native/macos-bridge` contêm apenas stubs mínimos), ajustes neste blueprint não exigem migração de dados em produção. Após início do Marco 0, o contrato `just verify-boundaries` + `schema_migrations` por componente garante que cada marco seja revertido ou desativado via feature flag sem corromper o workspace `~/Meetings/`.
+- **Rollback de Arquitetura:** O Marco 0 (fatias 1–2 concluídas) mantém isolamento estrito via `just verify-boundaries` e migrações versionadas por componente em `schema_migrations`. Cada marco subsequente pode ser revertido ou desativado via feature flag sem corromper o workspace `~/Meetings/` nem o `_system/index.sqlite`.
 - **Critérios para Transição `Draft -> Accepted`:**
-  1. Aprovação explícita dos 4 pontos da Seção 6.1 pelo mantenedor (`miyake-san`).
-  2. Geração dos diagramas editáveis correspondentes em `docs/architecture/diagrams/` e formalização dos ADRs `0004`–`0008` em `docs/adrs/`.
-  3. Execução da limpeza inicial do placeholder em `crates/core/kage-core-cli/src/main.rs` e particionamento de `native/macos-bridge/Package.swift` na abertura do Marco 0.
+  1. ✅ Aprovação explícita dos 4 pontos da Seção 6.1 pelo mantenedor (`miyake-san`) e formalização dos ADRs `0004`–`0008` em `docs/adrs/` (concluído em 2026-12-05).
+  2. ✅ Limpeza do placeholder em `crates/core/kage-core-cli/src/main.rs` e particionamento de `native/macos-bridge/Package.swift` na abertura do Marco 0 (concluído em 2026-12-05).
+  3. ⬜ Geração dos diagramas editáveis correspondentes em `docs/architecture/diagrams/` (único item pendente).
+
+---
+
+## 7. Referências Técnicas & Fontes Web
+
+As decisões arquiteturais, contratos nativos, algoritmos de segurança e escolha de crates desta RFC são sustentados pelas seguintes documentações oficiais, especificações e repositórios de referência:
+
+### 7.1 Projetos Open-Source de Referência (Benchmark & Licenciamento)
+- **Biscotti** (inspiração *clean-room* — PolyForm Perimeter 1.0.1): [github.com/scosman/Biscotti](https://github.com/scosman/Biscotti)
+- **Humla** (MIT): [github.com/michaelwilhelmsen/humla](https://github.com/michaelwilhelmsen/humla)
+- **Voicebox** (MIT): [github.com/jamiepine/voicebox](https://github.com/jamiepine/voicebox)
+- **Anarlog** (MIT community): [github.com/fastrepl/anarlog](https://github.com/fastrepl/anarlog)
+- **Meetily** (MIT community): [github.com/Zackriya-Solutions/meetily](https://github.com/Zackriya-Solutions/meetily)
+
+### 7.2 Plataformas Nativas (macOS, Windows, Linux) & Tauri v2
+- **Core Audio Process Tap (`AudioHardwareCreateProcessTap` & `CATapDescription`):**
+  - [`AudioHardwareCreateProcessTap(_:_:)` — Apple Developer](https://developer.apple.com/documentation/coreaudio/audiohardwarecreateprocesstap(_:_:))
+  - [`CATapDescription` — Apple Developer](https://developer.apple.com/documentation/coreaudio/catapdescription)
+  - [`NSAudioCaptureUsageDescription` — Apple Developer](https://developer.apple.com/documentation/bundleresources/information_property_list/nsaudiocaptureusagedescription)
+- **Apple Speech On-Device (`SpeechAnalyzer` / `SpeechTranscriber` & `SFSpeechRecognizer`):**
+  - [`SpeechAnalyzer` — Apple Developer](https://developer.apple.com/documentation/speech/speechanalyzer)
+  - [`SpeechTranscriber` — Apple Developer](https://developer.apple.com/documentation/speech/speechtranscriber)
+  - [`SFSpeechRecognizer` — Apple Developer](https://developer.apple.com/documentation/speech/sfspeechrecognizer)
+- **Stealth, AppKit, ScreenCaptureKit, Codesign & LaunchAgents (macOS):**
+  - [`LSUIElement` — Apple Developer](https://developer.apple.com/documentation/bundleresources/information-property-list/lsuielement)
+  - [`NSWindow.SharingType` — Apple Developer](https://developer.apple.com/documentation/appkit/nswindow/sharingtype)
+  - [`NSPanel` — Apple Developer](https://developer.apple.com/documentation/appkit/nspanel)
+  - [`ScreenCaptureKit` — Apple Developer](https://developer.apple.com/documentation/screencapturekit)
+  - [`Hardened Runtime` — Apple Developer](https://developer.apple.com/documentation/security/hardened-runtime)
+  - [`Disable Library Validation Entitlement` — Apple Developer](https://developer.apple.com/documentation/security/disable-library-validation-entitlement)
+  - [`ServiceManagement` / `launchd` Jobs — Apple Developer](https://developer.apple.com/documentation/servicemanagement) e [Creating Launch Daemons and Agents (Apple Archive)](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
+- **EventKit (macOS Calendar):**
+  - [`EKEventStore` — Apple Developer](https://developer.apple.com/documentation/eventkit/ekeventstore)
+  - [`NSCalendarsFullAccessUsageDescription` — Apple Developer](https://developer.apple.com/documentation/bundleresources/information_property_list/nscalendarsfullaccessusagedescription)
+- **Windows (WASAPI Process Loopback & `WDA_EXCLUDEFROMCAPTURE`):**
+  - [`ActivateAudioInterfaceAsync` — Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-activateaudiointerfaceasync)
+  - [`AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS` — Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params)
+  - [`SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE`) — Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser.sh-setwindowdisplayaffinity)
+- **Linux (PipeWire & systemd user timers):**
+  - [PipeWire Documentation](https://docs.pipewire.org/) e crate [`pipewire`](https://docs.rs/pipewire/latest/pipewire/)
+  - [`systemd.unit(5)` — freedesktop.org](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
+- **Tauri v2 (Capabilities, CSP, Asset Protocol):**
+  - [Tauri v2 Capabilities](https://v2.tauri.app/security/capabilities/) e [Core Permissions Reference](https://v2.tauri.app/reference/acl/permission/)
+  - [Tauri v2 Content Security Policy (CSP)](https://v2.tauri.app/security/csp/)
+  - [Tauri v2 Asset Protocol](https://v2.tauri.app/security/asset-protocol/)
+
+### 7.3 Áudio DSP, IA Local, Voice Studio & Cloud Streaming
+- **Pipeline de Áudio & Codecs Rust:** [`rtrb`](https://docs.rs/rtrb), [`rubato`](https://docs.rs/rubato), [`flacenc`](https://docs.rs/flacenc), [`symphonia`](https://docs.rs/symphonia)
+- **Inferência Local & Modelos:**
+  - [`ort` (ONNX Runtime Rust)](https://docs.rs/ort)
+  - [Silero VAD (`snakers4/silero-vad`)](https://github.com/snakers4/silero-vad)
+  - [`whisper-rs`](https://docs.rs/whisper-rs/) e [`sherpa-rs`](https://docs.rs/sherpa-rs/)
+  - [NVIDIA Parakeet TDT (`nvidia/parakeet-tdt-0.6b-v3`)](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+  - [`pyannote/segmentation-3.0`](https://huggingface.co/pyannote/segmentation-3.0)
+  - [Kokoro-82M (`hexgrad/Kokoro-82M`)](https://huggingface.co/hexgrad/Kokoro-82M)
+  - [Astral `uv` (Sidecar Python isolado)](https://docs.astral.sh/uv/)
+- **Provedores de Streaming STT em Nuvem:**
+  - [Deepgram API Docs](https://developers.deepgram.com/docs)
+  - [OpenAI Realtime API Guide](https://platform.openai.com/docs/guides/realtime)
+  - [Gemini Live API Docs](https://ai.google.dev/gemini-api/docs/live)
+
+### 7.4 Armazenamento, Criptografia, Documentos, Calendários & MCP
+- **SQLite, FTS5, Vetores & Criptografia:**
+  - [SQLite FTS5 (External Content Tables & `unicode61`)](https://sqlite.org/fts5.html)
+  - [SQLite Write-Ahead Logging (WAL)](https://sqlite.org/wal.html)
+  - [`sqlite-vec` (`asg017/sqlite-vec`)](https://github.com/asg017/sqlite-vec)
+  - [`rusqlite`](https://docs.rs/rusqlite/latest/rusqlite/)
+  - [SQLCipher API (`PRAGMA key`, `cipher_version`, `cipher_page_size`)](https://www.zetetic.net/sqlcipher/sqlcipher-api/)
+  - [Especificação `age` (`c2sp.org/age`)](https://c2sp.org/age), crate [`age`](https://docs.rs/age), [`keyring`](https://docs.rs/keyring) e [`zeroize`](https://docs.rs/zeroize/)
+- **Conversor, Templates, Agendador & Transporte:**
+  - [`comrak`](https://docs.rs/comrak), [`typst`](https://docs.rs/typst), [`docx-rs`](https://docs.rs/docx-rs), [`minijinja`](https://docs.rs/minijinja), [`serde_yml`](https://docs.rs/serde_yml/)
+  - [`croner`](https://docs.rs/croner), [`chrono-tz`](https://docs.rs/chrono-tz/), [`fs2`](https://docs.rs/fs2/)
+  - [`reqwest`](https://docs.rs/reqwest/), [`tokio-tungstenite`](https://docs.rs/tokio-tungstenite/), [`russh`](https://docs.rs/russh/)
+- **Calendários & OAuth 2.0:**
+  - [RFC 7636 — PKCE](https://datatracker.ietf.org/doc/html/rfc7636) e [RFC 8252 — OAuth 2.0 for Native Apps](https://datatracker.ietf.org/doc/html/rfc8252)
+  - [RFC 4791 — CalDAV](https://datatracker.ietf.org/doc/html/rfc4791) e [RFC 5545 — iCalendar](https://datatracker.ietf.org/doc/html/rfc5545)
+  - [Google Calendar API (`syncToken`)](https://developers.google.com/calendar/api/v3/reference/events/list) e [Microsoft Graph Calendar Delta Query](https://learn.microsoft.com/en-us/graph/api/calendar-list-delta)
+  - [`rrule`](https://docs.rs/rrule/latest/rrule/) e [`icalendar`](https://docs.rs/icalendar/latest/icalendar/)
+- **MCP & Servidor HTTP Local:**
+  - [Model Context Protocol — Transports (Streamable HTTP & stdio)](https://modelcontextprotocol.io/docs/concepts/transports)
+  - [`modelcontextprotocol/rust-sdk` (`rmcp`)](https://github.com/modelcontextprotocol/rust-sdk) / [`rmcp` no docs.rs](https://docs.rs/rmcp/) e [`axum`](https://docs.rs/axum/)
+
