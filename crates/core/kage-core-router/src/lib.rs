@@ -306,7 +306,9 @@ impl Permit {
 
 impl std::fmt::Debug for Permit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Permit").field("is_probe", &self.is_probe).finish()
+        f.debug_struct("Permit")
+            .field("is_probe", &self.is_probe)
+            .finish()
     }
 }
 

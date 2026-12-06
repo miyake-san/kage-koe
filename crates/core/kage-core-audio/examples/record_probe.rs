@@ -3,7 +3,8 @@
 //! ```bash
 //! cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 10 [auto|default|<UID>]
 //! ```
-//! Grava N segundos em uma pasta temporária e imprime o relatório. O arquivo é estéreo:
+//! Grava N segundos em uma pasta temporária, imprime o relatório e converte para FLAC (mantendo o
+//! WAV para comparação). O arquivo é estéreo:
 //! canal esquerdo = microfone, canal direito = áudio do sistema. Troque a saída de áudio
 //! (alto-falante ↔ AirPods) durante a gravação para testar a reconstrução do Aggregate Device.
 //!
@@ -150,6 +151,22 @@ fn main() {
         report.dropped_frames, report.padded_frames, report.gap_filled_ms, report.silence_alerts
     );
     println!("  Ouça com: open \"{}\"", report.recording.path.display());
+
+    // Conversão final para FLAC (mesma rotina do `finalize_session`), mantendo o WAV para comparar.
+    let flac = dir.join("audio.flac");
+    let started = std::time::Instant::now();
+    match kage_core_storage::audio_codec::convert_wav_to_flac(&report.recording.path, &flac) {
+        Ok(conv) => println!(
+            "\n✓ FLAC verificado amostra a amostra em {:.1}s: {}\n  WAV {:.1} MB → FLAC {:.1} MB ({:.0}% do tamanho)\n  Ouça com: open \"{}\"",
+            started.elapsed().as_secs_f64(),
+            flac.display(),
+            conv.wav_bytes as f64 / 1e6,
+            conv.flac_bytes as f64 / 1e6,
+            100.0 * conv.flac_bytes as f64 / conv.wav_bytes.max(1) as f64,
+            flac.display()
+        ),
+        Err(e) => eprintln!("\n✗ Falha na conversão FLAC (o WAV foi mantido): {e}"),
+    }
 
     fn uuid_like() -> kage_core_bus::SessionId {
         kage_core_bus::SessionId::from_u128(std::process::id() as u128)

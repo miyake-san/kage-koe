@@ -9,6 +9,8 @@
 
 ## 0. Como retomar em 5 minutos
 
+> Guia completo de testes (automáticos, em hardware e CLI), com o que conferir em cada um: **[`como-testar.md`](como-testar.md)**.
+
 ```bash
 git switch miyake-san/chore-rust-workspace-setup && git pull
 cargo test --workspace                      # deve ficar verde
