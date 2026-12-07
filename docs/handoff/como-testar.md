@@ -76,6 +76,12 @@ afinfo "/var/folders/…/T/kage-record-probe-<timestamp>/audio.flac"
 ```
 O canal **esquerdo** é a sua voz (mic) e o **direito** é o áudio do sistema; com fone, ouça um lado de cada vez para conferir. O `afinfo` deve mostrar 2 canais, 48000 Hz.
 
+### 2c. Converter qualquer WAV para FLAC e medir o tempo (`flac_convert`)
+```bash
+cargo run --release -p kage-core-storage --example flac_convert -- "<pasta>/audio.wav" "<destino>.flac"
+```
+Usa a mesma rotina do `finalize_session` e nunca altera o WAV de entrada. Referência medida em 2026-12-07 (MacBook Pro, gravação real de 31 s): **0,14 s em release** (225 vezes mais rápido que o tempo real; cerca de 16 s por hora de reunião) e 0,48 s em debug.
+
 ### Se algo der errado
 
 | Sintoma | O que fazer |

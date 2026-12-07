@@ -46,3 +46,17 @@ sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
+
+# Codecs e DSP otimizados mesmo em debug: sem isso, converter 31 s de áudio para FLAC levava
+# 8,3 s em `cargo run` (vs 0,14 s em release), e o reamostrador também sofre.
+[profile.dev.package.flacenc]
+opt-level = 3
+
+[profile.dev.package.claxon]
+opt-level = 3
+
+[profile.dev.package.rubato]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3
