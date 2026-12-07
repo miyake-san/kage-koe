@@ -88,7 +88,7 @@ cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
 ```
 Argumentos opcionais: idioma (padrão `pt-BR`) e microfone (como no `record_probe`), por exemplo `-- 60 en-US BuiltInMicrophoneDevice`.
 
-**Na primeira vez:** o macOS pede a permissão de **Reconhecimento de Fala**; aceite. Se o idioma não tiver o modelo on-device, o probe avisa: instale em *Ajustes › Teclado › Ditado* (ative o Ditado e adicione o idioma).
+**Na primeira vez:** o macOS pede as permissões de **Reconhecimento de Fala**, **Microfone** e **Gravação de Áudio do Sistema** em nome de `live_probe` (não do terminal); aceite as três. Enquanto não houver assinatura persistente (ADR-0003), cada recompilação pode pedir de novo. Se o idioma não tiver o modelo on-device, o probe avisa: instale em *Ajustes › Teclado › Ditado* (ative o Ditado e adicione o idioma).
 
 **O que conferir:**
 1. Enquanto alguém fala, uma linha `… Você: <texto parcial>` (ou `Remoto`) se atualiza ao vivo.
@@ -114,6 +114,7 @@ A linha inicial mostra `VAD: Silero v5` quando ele está ativo. O teste automát
 | `microfone não encontrado` | O UID mudou ou o dispositivo foi desconectado; pegue o UID na lista do início |
 | Erro `-3` / `-4` / `-5` | Falha ao criar o tap / o aggregate / iniciar o I/O: me mande o log completo |
 | `✗ Falha na conversão FLAC` | Me mande a mensagem; o WAV continua intacto |
+| `zsh: abort` logo ao pedir permissão | O TCC barrou o pedido. Rode `cargo run -p kage-core-cli --example tcc_check` (deve mostrar `✓ o filho é o próprio responsável`) e me mande o relatório `~/Library/Logs/DiagnosticReports/live_probe-*.ips` mais recente |
 | `✗ Reconhecimento de Fala: Denied` | Ajustes › Privacidade e Segurança › **Reconhecimento de Fala**: libere o Terminal |
 | `✗ pt-BR: o modelo on-device não está instalado` | Ajustes › Teclado › **Ditado**: ative e adicione o idioma; espere o download |
 | Falas detectadas, mas nenhuma frase final | Me mande a saída; pode ser o idioma errado (2º argumento) ou o modelo ainda baixando |

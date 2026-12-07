@@ -146,6 +146,16 @@ fn write_transcript(path: &Path, finals: &mut [SttStreamEvent]) -> std::io::Resu
 }
 
 fn main() {
+    // O TCC exige as descrições de uso no Info.plist do processo responsável; sem isto ele seria o
+    // terminal (que não declara Reconhecimento de Fala) e o macOS mataria o probe. Ver src/tcc.rs.
+    if kage_core_cli::tcc::ensure_responsible_or_exit()
+        == kage_core_cli::tcc::Responsibility::Unavailable
+    {
+        eprintln!(
+            "⚠ Não foi possível tornar o probe o processo responsável no TCC; se o macOS encerrar o \
+             processo ao pedir permissão, rode a partir de um app que declare as descrições de uso."
+        );
+    }
     let mut args = std::env::args().skip(1);
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(60);
     let locale = args.next().unwrap_or_else(|| "pt-BR".to_string());

@@ -480,6 +480,7 @@ dependencies = [
  "kage-core-storage",
  "kage-core-stt",
  "kage-core-vad",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

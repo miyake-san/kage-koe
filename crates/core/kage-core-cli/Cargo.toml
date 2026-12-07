@@ -7,6 +7,10 @@ authors.workspace = true
 repository.workspace = true
 build = "build.rs"
 
+[lib]
+name = "kage_core_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "kage-core"
 path = "src/main.rs"
@@ -38,3 +42,6 @@ tokio.workspace = true
 [[example]]
 name = "live_probe"
 required-features = ["macos-live"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
