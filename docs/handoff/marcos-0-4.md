@@ -3,7 +3,7 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-07 · **Branch:** `miyake-san/chore-rust-workspace-setup` (publicada em `origin`, último commit de código `2e1aca3`)
+> - **Atualizado em:** 2026-12-07 · **Branch:** `miyake-san/chore-rust-workspace-setup` (publicada em `origin`, último commit de código `8946d31`)
 
 ---
 
@@ -128,7 +128,7 @@ Leitura mínima, nesta ordem:
 | `08a069b` | O probe vira o próprio processo responsável no TCC (`kage_core_cli::tcc`, *disclaim*), mais o exemplo `tcc_check` |
 | `e431e5c` | `live_probe` mostra o nível máximo de cada canal |
 | `2e1aca3` | `SequentialRecognizer` (uma fala por vez), módulo `kage_core_cli::live`, `live_probe` sobre a fila, exemplo `batch_transcribe` |
-| *(esta fatia)* | `kage-core record`: orquestrador `kage_core_cli::recording` (testado com mock), subcomando com Ctrl+C/`--duration`/`--json`, `SttStreamEvent::is_error`, `Box<dyn VoiceActivityDetector>` |
+| `8946d31` | `kage-core record`: orquestrador `kage_core_cli::recording` (testado com mock), subcomando com Ctrl+C/`--duration`/`--json`, `SttStreamEvent::is_error`, `Box<dyn VoiceActivityDetector>` |
 
 ### Histórico da validação em hardware (MacBook Pro, macOS 26.6, Sony WH-1000XM5)
 
