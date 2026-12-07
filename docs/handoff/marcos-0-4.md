@@ -3,7 +3,55 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-06 · **Branch:** `miyake-san/chore-rust-workspace-setup` (publicada em `origin`)
+> - **Atualizado em:** 2026-12-07 · **Branch:** `miyake-san/chore-rust-workspace-setup` (publicada em `origin`, último commit de código `2e1aca3`)
+
+---
+
+## ▶ Comece aqui (nova sessão)
+
+**Onde estamos (2026-12-07):** Marco 0, fatia 4. Já funcionam em hardware real (MacBook Pro, macOS 26.6):
+- captura dual-track (mic + áudio do sistema via Process Tap), inclusive com fone Bluetooth;
+- gravação à prova de crash, convertida para FLAC verificado;
+- VAD por canal;
+- transcrição on-device com Apple Speech em pt-BR.
+
+O último problema encontrado: com os dois canais falando juntos, o Apple Speech cancelava falas (`erro 301`). Ele foi corrigido com uma **fila sequencial** (`2e1aca3`), mas **essa correção ainda não rodou em hardware**.
+
+**1º passo: pedir ao mantenedor estes dois testes** (no terminal dele; eles disparam prompts de permissão do macOS, então um agente não deve rodá-los). Detalhes em [`como-testar.md`](como-testar.md) §2d/§2e.
+```bash
+# a) Lote, sobre a gravação da rodada em que falas se perderam (rodada 8):
+cargo run -p kage-core-cli --features macos-live --example batch_transcribe -- /var/folders/m0/wrtgh8vj6r91k_rbfq8_2h8h0000gp/T/kage-live-probe-1796664009/audio.wav pt-BR
+# b) Ao vivo, de preferência com fone, falando com um vídeo tocando:
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
+```
+Critério: em (b), `reconhecidas N de M` com **N = M**, 0 sem resultado no prazo e 0 erros; linhas `Remoto:` com a fala do vídeo. Em (a), bem mais que as 9 frases da rodada 8, separadas em Você/Remoto. A pasta em `/var/folders/…/T/` é temporária: se sumiu, rode (b) e use o comando de lote que ele imprime no fim.
+
+**2º passo, se os testes passarem: implementar o `kage-core record`**, que transforma o `live_probe` numa sessão de verdade. Ver §4.2, linhas "Orquestrador + `record`" e "CLI".
+- **Partes prontas:** `kage_core_cli::live` (VAD, permissões, fila Apple, formatação), `SequentialRecognizer`, `SqliteSessionStore`, `AudioIngestWorker` e `MacProcessTapBackend`.
+- **Fluxo:**
+  1. `tcc::ensure_responsible_or_exit()` e `live::ensure_speech_ready()`;
+  2. `SessionStore::create_session` → ingestão gravando em `<sessão>/audio.wav.part`;
+  3. `AnalysisSink` com segmentador por canal → `SequentialRecognizer`;
+  4. cada final vira `append_segments` (`SttStreamEvent::to_segment`) e `CoreEvent::TranscriptSegmentReady`;
+  5. Ctrl+C → parar o backend e a ingestão, `finish()` na fila, `finalize_session` (FLAC + transcript) → `SessionCompleted`.
+- Depois, `kage-core transcribe <arquivo>` (a partir do `batch_transcribe`) e `kage-core models`. Com isso, o DoD do Marco 0 está a um passo.
+
+**Decisões em aberto do mantenedor** (não decida sozinho):
+- **Decisão 4 — identidade TCC das CLIs:** hoje o `Info.plist` usa o `CFBundleIdentifier` provisório `dev.miyake.kagekoe.core`.
+- **Decisões 1–3 da auditoria** (`validation-and-improvements.md` §5): `hud`, diarização, G2P.
+- **Silero:** só roda depois que o mantenedor executar `scripts/fetch-vad-assets.sh`, porque downloads pelo agente foram negados.
+- **Codesign:** a assinatura persistente (`scripts/setup-macos-codesign.sh`, ADR-0003) acabaria com os prompts repetidos a cada rebuild.
+
+**Como trabalhar neste repositório (aprendido nas sessões anteriores):**
+- **Comunicação:** responda em português (pt-BR).
+- **Comandos:** **um comando por chamada de Bash**. Encadear (`&&`, `;`) e scripts inline que editam arquivos são bloqueados pela política; use a ferramenta de edição.
+- **Testes:**
+  - antes de cada commit: `cargo fmt --all`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` e `./scripts/verify-boundaries.sh`;
+  - com ponte Swift: `cargo clippy -p kage-core-cli --features macos-live --all-targets -- -D warnings`;
+  - o aviso `unused dependency` do `kage-core-cli` com `macos-live` é esperado até o `record` existir.
+- **Probes:** qualquer probe que toque microfone, áudio do sistema ou fala é rodado **pelo mantenedor**; o agente só escreve testes que não abrem prompt (ex.: `tcc_check`, listagem de microfones, status de permissão).
+- **Git:** commits locais Conventional, um por fatia. **Push só com aprovação explícita**, e precisa rodar fora do sandbox, que bloqueia o GitHub.
+- **Diagnóstico de crash:** leia `~/Library/Logs/DiagnosticReports/<binário>-*.ips` (campos `termination`, `responsibleProc`). O agente **não** consegue ler arquivos de áudio na pasta temporária do mantenedor; peça a saída dos probes.
 
 ---
 
@@ -18,8 +66,13 @@ cargo test --workspace                      # deve ficar verde
 swift build --package-path native/macos-bridge
 cargo test -p kage-core-audio --features macos-process-tap   # só macOS (lista os microfones, sem TCC)
 
-# Teste manual em hardware (dispara TCC na 1ª vez; roda no SEU terminal, não em agente):
+cargo test -p kage-core-stt --features macos-apple-speech  # ponte de fala (sem prompt)
+cargo run -p kage-core-cli --example tcc_check               # identidade TCC (sem prompt)
+
+# Testes manuais em hardware (disparam TCC; rodam no terminal do mantenedor, não em agente):
 cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 15 [auto|default|<UID>]
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60 [pt-BR] [auto|default|<UID>]
+cargo run -p kage-core-cli --features macos-live --example batch_transcribe -- <audio.wav> [pt-BR]
 ```
 
 Leitura mínima, nesta ordem:
@@ -35,7 +88,7 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **Fatias 1–3 concluídas; 4 em andamento** | Captura dual-track e FLAC validados em hardware; VAD pronto (Silero aguarda os arquivos); STT ao vivo com Apple Speech implementado, aguardando o `live_probe` em hardware; faltam `record`/`transcribe`/`models` na CLI |
+| **0** — Core headless | 🟡 **Fatias 1–3 concluídas; 4 em andamento** | Captura dual-track, FLAC e Apple Speech (canal do mic) validados em hardware; VAD pronto (Silero aguarda os arquivos); fila sequencial para dois canais implementada e aguardando teste em hardware; faltam `record`/`transcribe`/`models` na CLI |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
 | **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
@@ -65,6 +118,10 @@ Leitura mínima, nesta ordem:
 | `086be99` | VAD: `SpeechSegmenter`, `EnergyVad`, Silero v5 (feature `silero`), `scripts/fetch-vad-assets.sh` |
 | `42a6c72` | Eventos de fala no segmentador + `StreamingSttSession`/`LiveTranscriber` (uma tarefa por fala) |
 | `8f295bc` | Ponte `KageMacSpeech` (Apple Speech on-device), `AppleSpeechSession`, `Info.plist` embutido na CLI, `live_probe` |
+| `a93d201` | Handoff e guia de testes da transcrição ao vivo e do Silero |
+| `08a069b` | O probe vira o próprio processo responsável no TCC (`kage_core_cli::tcc`, *disclaim*), mais o exemplo `tcc_check` |
+| `e431e5c` | `live_probe` mostra o nível máximo de cada canal |
+| `2e1aca3` | `SequentialRecognizer` (uma fala por vez), módulo `kage_core_cli::live`, `live_probe` sobre a fila, exemplo `batch_transcribe` |
 
 ### Histórico da validação em hardware (MacBook Pro, macOS 26.6, Sony WH-1000XM5)
 
@@ -77,6 +134,9 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | 3 · mic do MacBook escolhido | Ainda 0 frames; ~7 reinícios/s; sistema com 7–16 mil frames/s e "quebra" ao trocar a saída | O `AVAudioEngine` abre o mic padrão (HFP) ao acessar `inputNode`, e reiniciar na notificação de configuração gerou um loop. O aggregate a 16 kHz em HFP era rotulado como 48 kHz | `bb793cc`: mic via IOProc HAL; aggregate ancorado nos alto-falantes embutidos; taxa lida do aggregate |
 | 4 · todas as seleções | ✅ **"Agora foi"**: voz no canal esquerdo, sistema no direito, troca de saída sem quebra | — | `55d2f1f` (política para virtuais) |
 | 5 · `record_probe` 30 s + FLAC (2026-12-07, sem fone) | ✅ ~49,6 mil frames/s estáveis nos dois canais, 0 descartes, 0 lacunas; FLAC verificado com 42% do tamanho | Conversão lenta em debug (8,3 s para 31 s) | `opt-level = 3` para os codecs no perfil dev (0,48 s); release: 0,14 s |
+| 6 · `live_probe` (1ª vez) | `zsh: abort` ao pedir a permissão de fala | O TCC usou o Info.plist do processo responsável (`Orca Agents`), que não declara Reconhecimento de Fala | `08a069b`: relançamento com *disclaim*; o `Info.plist` embutido passa a valer |
+| 7 · `live_probe` 60 s, só voz | ✅ 11 de 11 frases pt-BR corretas, com parciais ao vivo | — | — |
+| 8 · `live_probe` 60 s, voz + YouTube, sem fone | ✗ VAD com 12 + 8 falas, só 9 frases; `erro 301: Recognition request was canceled` | O SFSpeechRecognizer on-device cancela uma tarefa quando outra abre no mesmo processo | `2e1aca3`: `SequentialRecognizer` (uma fala por vez) + `batch_transcribe`. **⏳ falta revalidar** |
 
 ### O que já existe e pode ser reutilizado
 
@@ -96,8 +156,9 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | WAV → FLAC | `kage-core-storage/src/audio_codec.rs` | `convert_wav_to_flac` (streaming, memória constante), `verify_flac_matches_wav` (amostra a amostra), `read_wav_format`/`read_flac_format`. Chamado por `finalize_session`; `FinalAudioFormat::{Flac,Wav}` |
 | Circuit breaker | `kage-core-router/src/lib.rs` | `CircuitBreaker::try_acquire() -> Permit` (sonda única RAII), `ProviderFailure::from_http_status`, `parse_retry_after`. **Base do failover do STT ao vivo** |
 | VAD | `kage-core-vad` | `SpeechSegmenter::{push, push_events, flush}`, `EnergyVad`, `SileroOnnxVad` + `init_runtime` (feature `silero`), `VadConfig::{meeting_default, dictation_default}` |
-| STT ao vivo | `kage-core-stt` | `LiveTranscriber<D, S>`, `StreamingSttSession`, `SttStreamEvent::to_segment`; `apple::AppleSpeechSession` (feature `macos-apple-speech`) |
-| Exemplo de orquestração | `kage-core-cli/examples/live_probe.rs` | Liga captura → ingestão → `AnalysisSink` → `LiveTranscriber` por canal → eventos. **Ponto de partida do `kage-core record`** |
+| STT | `kage-core-stt` | `SequentialRecognizer` (**use esta com Apple Speech**), `StreamingSttSession`, `SttStreamEvent::to_segment`, `LiveTranscriber` (para provedores que aceitam paralelismo); `apple::AppleSpeechSession` + `authorization_status`/`request_authorization`/`check_locale` (feature `macos-apple-speech`) |
+| Peças da CLI | `kage-core-cli/src/{tcc,live}.rs` | `tcc::ensure_responsible_or_exit` (sempre no início do `main` de binários que pedem TCC); `live::{make_vad, ensure_speech_ready, apple_sequential, format_line, write_transcript}` (feature `macos-live`) |
+| Exemplos de orquestração | `kage-core-cli/examples/{live_probe,batch_transcribe}.rs` | Ao vivo: captura → ingestão → `AnalysisSink` com segmentador por canal → fila. Lote: WAV → canais → 16 kHz → VAD → fila. **Pontos de partida do `kage-core record` e do `transcribe`** |
 
 ---
 
@@ -124,8 +185,9 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | **Não use `AVAudioEngine` para o mic** | Só acessar `engine.inputNode` já abre o mic **padrão** (o HFP do fone) antes de qualquer troca de dispositivo. Além disso, cada engine novo dispara `AVAudioEngineConfigurationChange`; reiniciar nessa notificação gerou um loop de ~7 reinícios/s e 0 frames. O mic agora é um IOProc HAL direto no dispositivo escolhido, o mesmo caminho do tap. | `b33a27e` → correção seguinte |
 | **Relógio do Aggregate Device** | Ancorar o aggregate na saída **padrão** faz a taxa cair para 16 kHz quando o fone entra em HFP (o áudio era rotulado como 48 kHz) e força uma reconstrução, com quebra audível, a cada troca de saída. O aggregate agora é ancorado nos **alto-falantes embutidos** (relógio estável), a taxa é lida do próprio aggregate e o watchdog reconstrói quando a taxa muda. | idem |
 | **TCC não roda em agente** | Executar captura de áudio, Speech, Calendar ou Accessibility dispara prompts na tela do usuário. Agentes devem escrever testes que **não toquem o hardware** e deixar um probe manual (veja `tap_probe.rs`). | — |
-| **TCC na CLI** | Binários fora de `.app` precisam de `__TEXT,__info_plist` embutido e de assinatura com `KageKoe Local Dev`; senão o TCC atribui a permissão ao terminal ou aborta com `SIGABRT`. | RFC 06 §3.4, ADR-0003 |
-| **Ponte Swift opcional** | `kage-core-audio` só linka Swift com `--features macos-process-tap` (o `build.rs` roda `swift build` em `OUT_DIR`). O padrão sem feature mantém `cargo test -p 'kage-core-*'` funcionando em qualquer SO e no CI Linux. Siga o mesmo padrão para `KageMacSpeech` (`macos-apple-speech`). | ADR-0004, RFC 07 §6.1.1 |
+| **Apple Speech não aceita tarefas paralelas** | O `SFSpeechRecognizer` on-device cancela a tarefa em andamento (`erro 301: Recognition request was canceled`) quando outra é aberta no mesmo processo, mesmo em instâncias e canais diferentes. Rodada 8: 20 falas detectadas, só 9 frases. **Use `SequentialRecognizer`** (uma fala por vez); não rode dois `LiveTranscriber` com Apple Speech ao mesmo tempo. Callbacks: o `recognizer.queue` padrão é a main queue, que não roda numa CLI; a ponte usa uma `OperationQueue` própria. | `2e1aca3`, `8f295bc` |
+| **Vazamento acústico sem fone** | Sem fone, o mic capta o áudio do sistema pelos alto-falantes e a fala remota também aparece como "Você". Correção futura: "bleed gate" da RFC 02 (comparar a energia do mic com a do sistema). | RFC 02 |
+| **Ponte Swift opcional** | `kage-core-audio` (`macos-process-tap`) e `kage-core-stt` (`macos-apple-speech`) só linkam Swift com a feature (o `build.rs` roda `swift build` em `OUT_DIR`). O padrão sem feature mantém `cargo test -p 'kage-core-*'` funcionando em qualquer SO e no CI Linux. As duas bibliotecas estáticas linkam juntas sem conflito de símbolos. | ADR-0004, RFC 07 §6.1.1 |
 | **`KageMacFFI` é C** | Os tipos do ABI ficam em `Sources/KageMacFFI/include/kage_ffi.h`; os protótipos ficam em `native/macos-bridge/include/*.h`. Não declare o protótipo de uma função `@_cdecl` dentro do módulo que o Swift importa (gera conflito de símbolo). Ao mudar o ABI, incremente `KAGE_FFI_ABI_VERSION` **e** `EXPECTED_ABI_VERSION` no Rust. | — |
 | **`.part` em uso** | `recover_on_startup` ignora `.part` modificado há menos de 30 s (gravação ativa de outro processo). O gravador da fatia 3 precisa fazer flush pelo menos a cada 1 s para isso continuar válido. | RFC 07 §6.1.1 |
 | **Clippy `result_large_err`** | Erros que carregam `CoreCommand` precisam de `Box`; veja `CommandBusClosed`. | RFC 07 §6.1.1 |
