@@ -16,7 +16,10 @@ fn main() {
         eprintln!("uso: flac_convert <entrada.wav> [saida.flac]");
         std::process::exit(2);
     };
-    let output = args.next().map(PathBuf::from).unwrap_or_else(|| input.with_extension("flac"));
+    let output = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| input.with_extension("flac"));
     if output.exists() {
         eprintln!("{} já existe; escolha outro destino", output.display());
         std::process::exit(2);
@@ -48,7 +51,10 @@ fn main() {
                 conv.flac_bytes as f64 / 1e6,
                 100.0 * conv.flac_bytes as f64 / conv.wav_bytes.max(1) as f64
             );
-            println!("  estimativa para 1 h de reunião: {:.0}s", 3600.0 * secs / audio_secs.max(1e-9));
+            println!(
+                "  estimativa para 1 h de reunião: {:.0}s",
+                3600.0 * secs / audio_secs.max(1e-9)
+            );
         }
         Err(e) => {
             eprintln!("✗ conversão falhou (WAV intacto): {e}");

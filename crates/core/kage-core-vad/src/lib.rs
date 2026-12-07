@@ -1,8 +1,22 @@
-//! Voice Activity Detection (VAD) — porta para Silero ONNX.
+//! Voice Activity Detection (VAD) do Anel Interno.
 //!
-//! Filtra silêncio e ruído antes do STT para eliminar alucinações do Whisper
-//! e economizar chamadas em provedores pagos via API.
+//! Filtra silêncio e ruído antes do STT para eliminar alucinações do Whisper e economizar chamadas
+//! em provedores pagos. Contrato: RFC 01 §3.5.3; presets: RFC 07 §1.2.3 (que tem precedência).
+//!
+//! - [`VoiceActivityDetector`]: porta por janela de 512 amostras a 16 kHz (32 ms).
+//! - [`EnergyVad`]: detector por energia com piso de ruído adaptativo, 100% Rust, sem modelo
+//!   (fallback, testes e CI).
+//! - `SileroOnnxVad` (feature `silero`): Silero VAD v5 via ONNX Runtime.
+//! - [`SpeechSegmenter`]: pré-roll + fala mínima + hangover de silêncio + corte por duração máxima,
+//!   independente do detector concreto. Um segmentador (e um detector) por canal físico.
 
+#[cfg(feature = "silero")]
+pub mod silero;
+
+use std::collections::VecDeque;
+
+use kage_core_bus::{AudioChannelSource, SessionId};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -11,6 +25,10 @@ pub enum VadError {
     ModelNotLoaded(String),
     #[error("taxa de amostragem não suportada: {0} Hz")]
     UnsupportedSampleRate(u32),
+    #[error("tamanho de janela inválido: esperado {expected}, recebido {actual}")]
+    InvalidFrameLength { expected: usize, actual: usize },
+    #[error("falha de inferência ONNX: {0}")]
+    Inference(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,8 +37,562 @@ pub struct VadDecision {
     pub probability: f32,
 }
 
-/// Porta abstrata para motores de VAD (ex.: Silero ONNX via `ort`).
+/// Porta abstrata para motores de VAD. Recebe exatamente [`VadConfig::window_samples`] amostras.
 pub trait VoiceActivityDetector: Send {
     fn process_frame(&mut self, pcm_16khz_mono: &[f32]) -> Result<VadDecision, VadError>;
     fn reset(&mut self);
+}
+
+/// Parâmetros do VAD e do segmentador.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VadConfig {
+    pub sample_rate_hz: u32,
+    pub window_samples: usize,
+    pub speech_threshold: f32,
+    pub pre_roll_ms: u32,
+    pub min_speech_ms: u32,
+    pub min_silence_ms: u32,
+    pub max_segment_ms: u32,
+}
+
+/// Nome usado nas RFCs; mantido como alias.
+pub type SileroVadConfig = VadConfig;
+
+impl VadConfig {
+    /// Reuniões: tolera pausas de respiração e frases longas (RFC 07 §1.2.3).
+    pub fn meeting_default() -> Self {
+        Self {
+            sample_rate_hz: 16_000,
+            window_samples: 512,
+            speech_threshold: 0.50,
+            pre_roll_ms: 300,
+            min_speech_ms: 250,
+            min_silence_ms: 700,
+            max_segment_ms: 25_000,
+        }
+    }
+
+    /// Ditado: fecha o segmento mais cedo para colar o texto rápido (RFC 07 §1.2.3).
+    pub fn dictation_default() -> Self {
+        Self {
+            pre_roll_ms: 250,
+            min_speech_ms: 200,
+            min_silence_ms: 550,
+            max_segment_ms: 20_000,
+            ..Self::meeting_default()
+        }
+    }
+
+    pub fn window_ms(&self) -> f64 {
+        self.window_samples as f64 * 1000.0 / f64::from(self.sample_rate_hz.max(1))
+    }
+
+    fn ms_to_windows(&self, ms: u32) -> usize {
+        (f64::from(ms) / self.window_ms()).ceil() as usize
+    }
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self::meeting_default()
+    }
+}
+
+/// Bloco de fala contínuo, sem o silêncio ao redor, pronto para o STT.
+#[derive(Debug, Clone)]
+pub struct VadSpeechChunk {
+    pub session_id: SessionId,
+    pub channel: AudioChannelSource,
+    /// Posição na trilha da sessão (inclui o pré-roll).
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub sample_rate_hz: u32,
+    pub samples_16khz_mono: Vec<f32>,
+    pub max_speech_probability: f32,
+}
+
+// ---------------------------------------------------------------------------
+// EnergyVad
+// ---------------------------------------------------------------------------
+
+/// VAD por energia (RMS em dBFS) relativo a um piso de ruído que se adapta devagar.
+///
+/// Não substitui o Silero em ambientes ruidosos, mas funciona sem modelo e é determinístico.
+#[derive(Debug, Clone)]
+pub struct EnergyVad {
+    window_samples: usize,
+    /// Energia acima do piso de ruído (dB) que corresponde a probabilidade 0,5.
+    margin_db: f32,
+    /// Abaixo disso nunca é fala (silêncio digital / ruído de fundo muito baixo).
+    absolute_floor_db: f32,
+    noise_floor_db: f32,
+}
+
+impl EnergyVad {
+    pub fn new(window_samples: usize) -> Self {
+        Self {
+            window_samples,
+            margin_db: 12.0,
+            absolute_floor_db: -55.0,
+            noise_floor_db: -60.0,
+        }
+    }
+
+    fn rms_db(samples: &[f32]) -> f32 {
+        let mean_sq = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
+        10.0 * mean_sq.max(1e-12).log10()
+    }
+}
+
+impl VoiceActivityDetector for EnergyVad {
+    fn process_frame(&mut self, pcm: &[f32]) -> Result<VadDecision, VadError> {
+        if pcm.len() != self.window_samples {
+            return Err(VadError::InvalidFrameLength {
+                expected: self.window_samples,
+                actual: pcm.len(),
+            });
+        }
+        let db = Self::rms_db(pcm);
+        // Piso de ruído: desce rápido (silêncio real) e sobe devagar (não aprende a fala como ruído).
+        let alpha = if db < self.noise_floor_db { 0.2 } else { 0.005 };
+        self.noise_floor_db += alpha * (db - self.noise_floor_db);
+
+        let above = db
+            - self
+                .noise_floor_db
+                .max(self.absolute_floor_db - self.margin_db);
+        let probability = if db < self.absolute_floor_db {
+            0.0
+        } else {
+            1.0 / (1.0 + (-(above - self.margin_db) / 3.0).exp())
+        };
+        Ok(VadDecision {
+            is_speech: probability >= 0.5,
+            probability,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.noise_floor_db = -60.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SpeechSegmenter
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegState {
+    Idle,
+    /// Fala detectada, mas ainda sem `min_speech_ms` acumulado.
+    Candidate,
+    InSpeech,
+}
+
+/// Máquina de estados de pré-roll/hangover sobre qualquer [`VoiceActivityDetector`].
+///
+/// Aceita blocos de qualquer tamanho (enquadra internamente em janelas) e marca o tempo pelo
+/// contador de amostras, que é contínuo porque a ingestão preenche lacunas com silêncio.
+pub struct SpeechSegmenter<D: VoiceActivityDetector> {
+    detector: D,
+    config: VadConfig,
+    session_id: SessionId,
+    channel: AudioChannelSource,
+    /// Amostras ainda não enquadradas.
+    pending: Vec<f32>,
+    /// Janelas recentes fora de fala (pré-roll).
+    pre_roll: VecDeque<Vec<f32>>,
+    pre_roll_windows: usize,
+    state: SegState,
+    current: Vec<f32>,
+    current_start_sample: u64,
+    speech_windows: usize,
+    silence_windows: usize,
+    max_probability: f32,
+    /// Amostras já enquadradas desde o início da trilha.
+    clock_samples: u64,
+}
+
+impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
+    pub fn new(
+        detector: D,
+        config: VadConfig,
+        session_id: SessionId,
+        channel: AudioChannelSource,
+    ) -> Self {
+        Self {
+            detector,
+            pre_roll_windows: config.ms_to_windows(config.pre_roll_ms),
+            config,
+            session_id,
+            channel,
+            pending: Vec::new(),
+            pre_roll: VecDeque::new(),
+            state: SegState::Idle,
+            current: Vec::new(),
+            current_start_sample: 0,
+            speech_windows: 0,
+            silence_windows: 0,
+            max_probability: 0.0,
+            clock_samples: 0,
+        }
+    }
+
+    pub fn config(&self) -> &VadConfig {
+        &self.config
+    }
+
+    /// Alimenta áudio mono a 16 kHz; devolve os segmentos de fala que se fecharam.
+    pub fn push(&mut self, samples: &[f32]) -> Result<Vec<VadSpeechChunk>, VadError> {
+        let w = self.config.window_samples;
+        let mut out = Vec::new();
+        self.pending.extend_from_slice(samples);
+        let mut offset = 0;
+        while self.pending.len() - offset >= w {
+            let window: Vec<f32> = self.pending[offset..offset + w].to_vec();
+            offset += w;
+            if let Some(chunk) = self.push_window(window)? {
+                out.push(chunk);
+            }
+        }
+        self.pending.drain(..offset);
+        Ok(out)
+    }
+
+    fn push_window(&mut self, window: Vec<f32>) -> Result<Option<VadSpeechChunk>, VadError> {
+        let decision = self.detector.process_frame(&window)?;
+        let speech = decision.probability >= self.config.speech_threshold;
+        let window_start = self.clock_samples;
+        self.clock_samples += window.len() as u64;
+        let min_speech = self.config.ms_to_windows(self.config.min_speech_ms);
+        let min_silence = self.config.ms_to_windows(self.config.min_silence_ms);
+        let max_samples =
+            u64::from(self.config.max_segment_ms) * u64::from(self.config.sample_rate_hz) / 1000;
+
+        match self.state {
+            SegState::Idle => {
+                if speech {
+                    self.start_segment(window_start, window, decision.probability);
+                    self.state = if min_speech <= 1 {
+                        SegState::InSpeech
+                    } else {
+                        SegState::Candidate
+                    };
+                } else {
+                    self.remember_pre_roll(window);
+                }
+                Ok(None)
+            }
+            SegState::Candidate => {
+                if speech {
+                    self.extend(window, decision.probability, true);
+                    if self.speech_windows >= min_speech {
+                        self.state = SegState::InSpeech;
+                    }
+                    Ok(None)
+                } else {
+                    // Clique/tosse curta: descarta, mas devolve o áudio ao pré-roll.
+                    let discarded = std::mem::take(&mut self.current);
+                    self.reset_segment();
+                    for chunk in discarded.chunks(self.config.window_samples) {
+                        self.remember_pre_roll(chunk.to_vec());
+                    }
+                    self.remember_pre_roll(window);
+                    Ok(None)
+                }
+            }
+            SegState::InSpeech => {
+                self.extend(window, decision.probability, speech);
+                if self.silence_windows >= min_silence {
+                    return Ok(self.close_segment(true));
+                }
+                if self.current.len() as u64 >= max_samples {
+                    // Monólogo longo: corta e continua em um novo segmento, sem perder áudio.
+                    let chunk = self.close_segment(false);
+                    self.state = SegState::InSpeech;
+                    self.current_start_sample = self.clock_samples;
+                    return Ok(chunk);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn remember_pre_roll(&mut self, window: Vec<f32>) {
+        if self.pre_roll_windows == 0 {
+            return;
+        }
+        self.pre_roll.push_back(window);
+        while self.pre_roll.len() > self.pre_roll_windows {
+            self.pre_roll.pop_front();
+        }
+    }
+
+    fn start_segment(&mut self, window_start: u64, window: Vec<f32>, probability: f32) {
+        let pre: usize = self.pre_roll.iter().map(Vec::len).sum();
+        self.current_start_sample = window_start - pre as u64;
+        self.current.clear();
+        for w in self.pre_roll.drain(..) {
+            self.current.extend_from_slice(&w);
+        }
+        self.current.extend_from_slice(&window);
+        self.speech_windows = 1;
+        self.silence_windows = 0;
+        self.max_probability = probability;
+    }
+
+    fn extend(&mut self, window: Vec<f32>, probability: f32, speech: bool) {
+        self.current.extend_from_slice(&window);
+        self.max_probability = self.max_probability.max(probability);
+        if speech {
+            self.speech_windows += 1;
+            self.silence_windows = 0;
+        } else {
+            self.silence_windows += 1;
+        }
+    }
+
+    fn reset_segment(&mut self) {
+        self.state = SegState::Idle;
+        self.current.clear();
+        self.speech_windows = 0;
+        self.silence_windows = 0;
+        self.max_probability = 0.0;
+    }
+
+    /// Fecha o segmento atual. Com `trim_trailing_silence`, remove o hangover do fim, exceto
+    /// um pedaço curto (igual ao pré-roll) para não cortar a última sílaba.
+    fn close_segment(&mut self, trim_trailing_silence: bool) -> Option<VadSpeechChunk> {
+        let w = self.config.window_samples;
+        let mut samples = std::mem::take(&mut self.current);
+        if trim_trailing_silence {
+            let keep_tail = self.pre_roll_windows.min(self.silence_windows);
+            let trim = (self.silence_windows - keep_tail) * w;
+            samples.truncate(samples.len().saturating_sub(trim));
+        }
+        let chunk = self.make_chunk(samples);
+        self.reset_segment();
+        chunk
+    }
+
+    fn make_chunk(&self, samples: Vec<f32>) -> Option<VadSpeechChunk> {
+        if samples.is_empty() {
+            return None;
+        }
+        let rate = u64::from(self.config.sample_rate_hz);
+        let start_ms = self.current_start_sample * 1000 / rate;
+        let end_ms = (self.current_start_sample + samples.len() as u64) * 1000 / rate;
+        Some(VadSpeechChunk {
+            session_id: self.session_id,
+            channel: self.channel,
+            start_ms,
+            end_ms,
+            sample_rate_hz: self.config.sample_rate_hz,
+            samples_16khz_mono: samples,
+            max_speech_probability: self.max_probability,
+        })
+    }
+
+    /// Encerra a trilha: devolve a fala em andamento (se já confirmada) e reinicia o estado.
+    pub fn flush(&mut self) -> Option<VadSpeechChunk> {
+        let chunk = match self.state {
+            SegState::InSpeech => self.close_segment(true),
+            _ => {
+                self.reset_segment();
+                None
+            }
+        };
+        self.pending.clear();
+        self.pre_roll.clear();
+        self.detector.reset();
+        chunk
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    const RATE: usize = 16_000;
+
+    fn tone(ms: usize, amplitude: f32) -> Vec<f32> {
+        (0..RATE * ms / 1000)
+            .map(|i| {
+                (i as f32 * 2.0 * std::f32::consts::PI * 220.0 / RATE as f32).sin() * amplitude
+            })
+            .collect()
+    }
+
+    fn silence(ms: usize) -> Vec<f32> {
+        // Ruído de fundo baixo e determinístico (~-70 dBFS), como num ambiente silencioso real.
+        (0..RATE * ms / 1000)
+            .map(|i| if i % 2 == 0 { 3e-4 } else { -3e-4 })
+            .collect()
+    }
+
+    fn segmenter(config: VadConfig) -> SpeechSegmenter<EnergyVad> {
+        SpeechSegmenter::new(
+            EnergyVad::new(512),
+            config,
+            Uuid::nil(),
+            AudioChannelSource::LocalMic,
+        )
+    }
+
+    fn run(seg: &mut SpeechSegmenter<EnergyVad>, parts: &[Vec<f32>]) -> Vec<VadSpeechChunk> {
+        let mut out = Vec::new();
+        for p in parts {
+            // Blocos de tamanho irregular, como os entregues pela ingestão.
+            for block in p.chunks(733) {
+                out.extend(seg.push(block).unwrap());
+            }
+        }
+        out.extend(seg.flush());
+        out
+    }
+
+    #[test]
+    fn presets_follow_rfc_07() {
+        let m = VadConfig::meeting_default();
+        assert_eq!(
+            (
+                m.pre_roll_ms,
+                m.min_speech_ms,
+                m.min_silence_ms,
+                m.max_segment_ms
+            ),
+            (300, 250, 700, 25_000)
+        );
+        let d = VadConfig::dictation_default();
+        assert_eq!(
+            (
+                d.pre_roll_ms,
+                d.min_speech_ms,
+                d.min_silence_ms,
+                d.max_segment_ms
+            ),
+            (250, 200, 550, 20_000)
+        );
+        assert_eq!(m.window_ms(), 32.0);
+    }
+
+    #[test]
+    fn energy_vad_separates_speech_from_background() {
+        let mut vad = EnergyVad::new(512);
+        for w in silence(1_000).chunks(512).filter(|c| c.len() == 512) {
+            assert!(!vad.process_frame(w).unwrap().is_speech);
+        }
+        let loud = tone(32, 0.3);
+        assert!(vad.process_frame(&loud).unwrap().is_speech);
+        assert!(matches!(
+            vad.process_frame(&[0.0; 100]),
+            Err(VadError::InvalidFrameLength { .. })
+        ));
+    }
+
+    #[test]
+    fn emits_one_segment_per_utterance_with_pre_roll_and_trimmed_tail() {
+        let mut seg = segmenter(VadConfig::meeting_default());
+        let chunks = run(
+            &mut seg,
+            &[
+                silence(1_000),
+                tone(1_500, 0.3),
+                silence(1_500),
+                tone(800, 0.3),
+                silence(1_500),
+            ],
+        );
+
+        assert_eq!(
+            chunks.len(),
+            2,
+            "{:?}",
+            chunks
+                .iter()
+                .map(|c| (c.start_ms, c.end_ms))
+                .collect::<Vec<_>>()
+        );
+        let first = &chunks[0];
+        // Fala começa em 1000 ms; o pré-roll (~300 ms) recua o início.
+        assert!(
+            (650..=1_000).contains(&first.start_ms),
+            "start {}",
+            first.start_ms
+        );
+        // Termina logo depois da fala (2500 ms) + cauda curta, não depois do hangover inteiro.
+        assert!(
+            (2_500..=2_900).contains(&first.end_ms),
+            "end {}",
+            first.end_ms
+        );
+        assert_eq!(
+            first.samples_16khz_mono.len() as u64,
+            (first.end_ms - first.start_ms) * 16
+        );
+        assert!(first.max_speech_probability > 0.9);
+
+        let second = &chunks[1];
+        assert!(
+            (3_650..=4_000).contains(&second.start_ms),
+            "start {}",
+            second.start_ms
+        );
+    }
+
+    #[test]
+    fn short_clicks_are_discarded() {
+        let mut seg = segmenter(VadConfig::meeting_default());
+        // 96 ms de "clique" (< 250 ms de fala mínima).
+        let chunks = run(&mut seg, &[silence(1_000), tone(96, 0.5), silence(1_500)]);
+        assert!(chunks.is_empty());
+    }
+
+    #[test]
+    fn short_pauses_stay_inside_the_segment() {
+        let mut seg = segmenter(VadConfig::meeting_default());
+        // Pausa de 400 ms (< 700 ms de hangover) entre duas frases.
+        let chunks = run(
+            &mut seg,
+            &[
+                silence(500),
+                tone(1_000, 0.3),
+                silence(400),
+                tone(1_000, 0.3),
+                silence(1_500),
+            ],
+        );
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn long_monologue_is_split_at_max_segment_without_losing_audio() {
+        let config = VadConfig {
+            max_segment_ms: 2_000,
+            ..VadConfig::meeting_default()
+        };
+        let mut seg = segmenter(config);
+        let chunks = run(&mut seg, &[silence(500), tone(5_000, 0.3), silence(1_500)]);
+        assert!(chunks.len() >= 3, "{}", chunks.len());
+        // Segmentos consecutivos do mesmo monólogo são contíguos (sem buraco no meio).
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].end_ms, pair[1].start_ms);
+        }
+        let total: usize = chunks.iter().map(|c| c.samples_16khz_mono.len()).sum();
+        assert!(total >= RATE * 5, "toda a fala preservada: {total}");
+    }
+
+    #[test]
+    fn flush_returns_speech_in_progress() {
+        let mut seg = segmenter(VadConfig::meeting_default());
+        let mut chunks = Vec::new();
+        for b in [silence(500), tone(1_000, 0.3)] {
+            chunks.extend(seg.push(&b).unwrap());
+        }
+        assert!(chunks.is_empty());
+        let last = seg.flush().expect("fala em andamento ao encerrar");
+        assert!(last.end_ms >= 1_400);
+        assert!(seg.flush().is_none());
+    }
 }

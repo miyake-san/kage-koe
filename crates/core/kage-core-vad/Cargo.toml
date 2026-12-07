@@ -4,5 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Silero VAD v5 via ONNX Runtime (`libonnxruntime` carregada em runtime; ver src/silero.rs).
+silero = ["dep:ort"]
+
 [dependencies]
+kage-core-bus = { path = "../kage-core-bus" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "std"], optional = true }
+serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
