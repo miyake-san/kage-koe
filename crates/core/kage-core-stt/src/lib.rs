@@ -7,7 +7,10 @@
 
 #[cfg(all(target_os = "macos", feature = "macos-apple-speech"))]
 pub mod apple;
+pub mod sequential;
 pub mod streaming;
+
+pub use sequential::{SequentialRecognizer, SequentialStats};
 
 pub use streaming::{LiveStats, LiveTranscriber, StreamingSttSession, SttStreamEvent};
 

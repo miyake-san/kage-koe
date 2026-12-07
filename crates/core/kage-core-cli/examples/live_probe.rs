@@ -1,17 +1,17 @@
-//! Probe manual da transcrição ao vivo: Process Tap + mic → VAD por canal → Apple Speech on-device.
+//! Probe manual da transcrição ao vivo: Process Tap + mic → VAD por canal → fila única → Apple Speech.
 //!
 //! ```bash
 //! cargo run -p kage-core-cli --features macos-live --example live_probe -- 60 [pt-BR] [auto|default|<UID>]
 //! ```
-//! - Mostra a legenda parcial enquanto alguém fala e imprime cada frase final como
-//!   `[mm:ss] Você: …` (microfone) ou `[mm:ss] Remoto: …` (áudio do sistema).
-//! - Grava `audio.wav` (dual-track) e `transcript.txt` numa pasta temporária.
-//! - VAD: Silero se `KAGE_SILERO_MODEL` e `ORT_DYLIB_PATH` estiverem definidos
-//!   (`scripts/fetch-vad-assets.sh`); senão, VAD de energia.
-//! - Na primeira execução o macOS pede a permissão de Reconhecimento de Fala.
+//! - Mostra `● Você falando…` / `● Remoto falando…` enquanto o VAD detecta fala e imprime cada
+//!   frase como `[mm:ss] Você: …` (microfone) ou `[mm:ss] Remoto: …` (áudio do sistema) ~1–2 s
+//!   depois do fim dela.
+//! - Uma fala por vez no reconhecedor (`SequentialRecognizer`): o SFSpeechRecognizer on-device
+//!   cancelava tarefas concorrentes (erro 301) quando os dois canais falavam juntos.
+//! - Grava `audio.wav` (esquerda = mic, direita = sistema) e `transcript.txt` numa pasta
+//!   temporária. Para comparar, rode depois o `batch_transcribe` sobre esse `audio.wav`.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,65 +23,17 @@ use kage_core_audio::{
     DEFAULT_RING_PACKETS,
 };
 use kage_core_bus::{AudioChannelSource, CaptureMode, SessionId};
-use kage_core_stt::apple::{self, AppleSpeechSession, LocaleStatus, SpeechAuthorization};
-use kage_core_stt::{LiveTranscriber, SttStreamEvent};
-use kage_core_vad::silero::{init_runtime, SileroOnnxVad};
-use kage_core_vad::{
-    EnergyVad, SpeechSegmenter, VadConfig, VadDecision, VadError, VoiceActivityDetector,
-};
-
-/// Silero quando disponível; energia como fallback.
-enum AnyVad {
-    Energy(EnergyVad),
-    Silero(Box<SileroOnnxVad>),
-}
-
-impl VoiceActivityDetector for AnyVad {
-    fn process_frame(&mut self, pcm: &[f32]) -> Result<VadDecision, VadError> {
-        match self {
-            Self::Energy(v) => v.process_frame(pcm),
-            Self::Silero(v) => v.process_frame(pcm),
-        }
-    }
-    fn reset(&mut self) {
-        match self {
-            Self::Energy(v) => v.reset(),
-            Self::Silero(v) => v.reset(),
-        }
-    }
-}
-
-fn make_vad(config: &VadConfig) -> (AnyVad, &'static str) {
-    let model = std::env::var_os("KAGE_SILERO_MODEL").map(PathBuf::from);
-    let dylib = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
-    if let (Some(model), Some(dylib)) = (model, dylib) {
-        let silero =
-            init_runtime(&dylib).and_then(|_| SileroOnnxVad::open(&model, config.speech_threshold));
-        match silero {
-            Ok(v) => return (AnyVad::Silero(Box::new(v)), "Silero v5"),
-            Err(e) => eprintln!("⚠ Silero indisponível ({e}); usando VAD de energia"),
-        }
-    }
-    (
-        AnyVad::Energy(EnergyVad::new(config.window_samples)),
-        "energia",
-    )
-}
-
-type Transcriber = LiveTranscriber<AnyVad, AppleSpeechSession>;
-
-/// Recebe o áudio de análise (16 kHz mono por canal) da ingestão e alimenta os transcritores.
-struct LiveSink {
-    mic: Arc<Mutex<Transcriber>>,
-    system: Arc<Mutex<Transcriber>>,
-    levels: Arc<Mutex<Levels>>,
-}
+use kage_core_cli::live::{self, AnyVad};
+use kage_core_stt::{SequentialRecognizer, SttStreamEvent};
+use kage_core_vad::{SegmentEvent, SpeechSegmenter, VadConfig};
 
 /// Pico de energia por canal (diagnóstico: o áudio do sistema chegou ao reconhecedor?).
 #[derive(Default)]
 struct Levels {
     mic_peak_db: Option<f32>,
     system_peak_db: Option<f32>,
+    mic_utterances: u64,
+    system_utterances: u64,
 }
 
 fn rms_db(samples: &[f32]) -> f32 {
@@ -97,6 +49,36 @@ fn fmt_level(db: Option<f32>) -> String {
     }
 }
 
+/// Recebe o áudio de análise (16 kHz mono por canal), segmenta e enfileira as falas.
+struct LiveSink {
+    mic: SpeechSegmenter<AnyVad>,
+    system: SpeechSegmenter<AnyVad>,
+    recognizer: Arc<SequentialRecognizer>,
+    levels: Arc<Mutex<Levels>>,
+}
+
+impl LiveSink {
+    fn handle(&self, events: Vec<SegmentEvent>, channel: AudioChannelSource) {
+        for event in events {
+            match event {
+                SegmentEvent::Started { .. } => {
+                    if let Ok(mut l) = self.levels.lock() {
+                        if channel == AudioChannelSource::LocalMic {
+                            l.mic_utterances += 1;
+                        } else {
+                            l.system_utterances += 1;
+                        }
+                    }
+                    print!("\x1b[2K\r  ● {} falando…", live::label(channel));
+                    let _ = std::io::stdout().flush();
+                }
+                SegmentEvent::Continued { .. } => {}
+                SegmentEvent::Ended { chunk } => self.recognizer.submit(chunk),
+            }
+        }
+    }
+}
+
 impl AnalysisSink for LiveSink {
     fn on_audio(&mut self, channel: AudioChannelSource, samples: &[f32], _stream_ms: u64) {
         if let Ok(mut levels) = self.levels.lock() {
@@ -108,83 +90,51 @@ impl AnalysisSink for LiveSink {
             };
             *slot = Some(slot.map_or(db, |p| p.max(db)));
         }
-        let target = if channel == AudioChannelSource::LocalMic {
-            &self.mic
+        let segmenter = if channel == AudioChannelSource::LocalMic {
+            &mut self.mic
         } else {
-            &self.system
+            &mut self.system
         };
-        if let Ok(mut t) = target.lock() {
-            if let Err(e) = t.push(samples) {
-                eprintln!("⚠ VAD: {e}");
-            }
+        match segmenter.push_events(samples) {
+            Ok(events) => self.handle(events, channel),
+            Err(e) => eprintln!("⚠ VAD: {e}"),
         }
     }
 }
 
-fn label(channel: AudioChannelSource) -> &'static str {
-    if channel == AudioChannelSource::LocalMic {
-        "Você"
-    } else {
-        "Remoto"
+impl Drop for LiveSink {
+    /// Fim da ingestão: fecha as falas em andamento e as manda para a fila.
+    fn drop(&mut self) {
+        let (mic, system) = (self.mic.flush_events(), self.system.flush_events());
+        self.handle(mic, AudioChannelSource::LocalMic);
+        self.handle(system, AudioChannelSource::SystemAudio);
     }
 }
 
-fn clock(ms: u64) -> String {
-    let s = ms / 1000;
-    format!("{:02}:{:02}", s / 60, s % 60)
-}
-
-/// Imprime parciais numa linha que se sobrescreve e finais em linhas próprias.
-fn drain(rx: &Receiver<SttStreamEvent>, finals: &mut Vec<SttStreamEvent>) {
+fn drain(rx: &Receiver<SttStreamEvent>, finals: &mut Vec<SttStreamEvent>, errors: &mut u64) {
     while let Ok(ev) = rx.try_recv() {
-        let text = ev.text.trim();
-        if ev.is_final {
-            if !text.is_empty() {
-                print!("\x1b[2K\r");
-                println!("[{}] {}: {}", clock(ev.start_ms), label(ev.channel), text);
-                finals.push(ev);
-            }
-        } else if !text.is_empty() {
-            let tail: String = text
-                .chars()
-                .rev()
-                .take(90)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            print!("\x1b[2K\r  … {}: {}", label(ev.channel), tail);
+        if !ev.is_final {
+            continue;
+        }
+        if live::is_error(&ev) {
+            *errors += 1;
+            print!("\x1b[2K\r");
+            println!("  ⚠ {} {}", live::label(ev.channel), ev.text);
+        } else if !ev.text.trim().is_empty() {
+            print!("\x1b[2K\r");
+            println!("{}", live::format_line(&ev));
+            finals.push(ev);
         }
         let _ = std::io::stdout().flush();
     }
 }
 
-fn write_transcript(path: &Path, finals: &mut [SttStreamEvent]) -> std::io::Result<()> {
-    finals.sort_by_key(|e| (e.start_ms, e.utterance_id));
-    let body: String = finals
-        .iter()
-        .map(|e| {
-            format!(
-                "[{}] {}: {}\n",
-                clock(e.start_ms),
-                label(e.channel),
-                e.text.trim()
-            )
-        })
-        .collect();
-    std::fs::write(path, body)
-}
-
 fn main() {
-    // O TCC exige as descrições de uso no Info.plist do processo responsável; sem isto ele seria o
-    // terminal (que não declara Reconhecimento de Fala) e o macOS mataria o probe. Ver src/tcc.rs.
+    // O TCC exige as descrições de uso no Info.plist do processo responsável (ver src/tcc.rs).
     if kage_core_cli::tcc::ensure_responsible_or_exit()
         == kage_core_cli::tcc::Responsibility::Unavailable
     {
-        eprintln!(
-            "⚠ Não foi possível tornar o probe o processo responsável no TCC; se o macOS encerrar o \
-             processo ao pedir permissão, rode a partir de um app que declare as descrições de uso."
-        );
+        eprintln!("⚠ Não foi possível tornar o probe o processo responsável no TCC.");
     }
     let mut args = std::env::args().skip(1);
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(60);
@@ -192,53 +142,34 @@ fn main() {
     let mic_device: MicDeviceSelection =
         args.next().map(|s| s.parse().unwrap()).unwrap_or_default();
 
-    // 1. Permissão de Reconhecimento de Fala (o prompt do macOS aparece só na primeira vez).
-    let mut auth = apple::authorization_status();
-    if auth == SpeechAuthorization::NotDetermined {
-        println!("Pedindo permissão de Reconhecimento de Fala ao macOS…");
-        auth = std::thread::spawn(apple::request_authorization)
-            .join()
-            .unwrap_or(auth);
-    }
-    if auth != SpeechAuthorization::Authorized {
-        eprintln!(
-            "✗ Reconhecimento de Fala: {auth:?}. Libere em Ajustes › Privacidade e Segurança › \
-             Reconhecimento de Fala (para o Terminal) e rode de novo."
-        );
+    if let Err(e) = live::ensure_speech_ready(&locale) {
+        eprintln!("✗ {e}");
         std::process::exit(1);
     }
-    match apple::check_locale(&locale) {
-        LocaleStatus::Ready => {}
-        LocaleStatus::NeedsDownload => {
-            eprintln!(
-                "✗ {locale}: o modelo on-device não está instalado. Em Ajustes › Teclado › Ditado, \
-                 ative o Ditado e adicione o idioma {locale}; espere o download e rode de novo."
-            );
-            std::process::exit(1);
-        }
-        other => {
-            eprintln!("✗ {locale}: {other:?}");
-            std::process::exit(1);
-        }
-    }
 
-    // 2. Transcritores (um por canal), cada um com seu VAD e sua sessão Apple Speech.
+    // Fila única de reconhecimento + um segmentador (VAD) por canal.
     let session_id = SessionId::from_u128(u128::from(std::process::id()));
     let config = VadConfig::meeting_default();
     let (tx, rx) = channel::<SttStreamEvent>();
-    let mut vad_name = "";
-    let mut make = |channel: AudioChannelSource| -> Arc<Mutex<Transcriber>> {
-        let (vad, name) = make_vad(&config);
-        vad_name = name;
-        let session = AppleSpeechSession::new(&locale, channel, &[], true, tx.clone())
-            .unwrap_or_else(|e| panic!("Apple Speech ({channel:?}): {e}"));
-        let seg = SpeechSegmenter::new(vad, config, session_id, channel);
-        Arc::new(Mutex::new(LiveTranscriber::new(seg, session)))
+    let channels = [
+        AudioChannelSource::LocalMic,
+        AudioChannelSource::SystemAudio,
+    ];
+    let recognizer = Arc::new(
+        live::apple_sequential(&locale, &channels, tx)
+            .unwrap_or_else(|e| panic!("Apple Speech: {e}")),
+    );
+    let (mic_vad, vad_name) = live::make_vad(&config);
+    let (sys_vad, _) = live::make_vad(&config);
+    let levels = Arc::new(Mutex::new(Levels::default()));
+    let sink = LiveSink {
+        mic: SpeechSegmenter::new(mic_vad, config, session_id, AudioChannelSource::LocalMic),
+        system: SpeechSegmenter::new(sys_vad, config, session_id, AudioChannelSource::SystemAudio),
+        recognizer: Arc::clone(&recognizer),
+        levels: Arc::clone(&levels),
     };
-    let mic = make(AudioChannelSource::LocalMic);
-    let system = make(AudioChannelSource::SystemAudio);
 
-    // 3. Captura + ingestão (disco primeiro), com o áudio de análise indo para os transcritores.
+    // Captura + ingestão (disco primeiro).
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -246,12 +177,6 @@ fn main() {
     let dir = std::env::temp_dir().join(format!("kage-live-probe-{stamp}"));
     let (mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
     let (sys_p, sys_c) = pcm_ring(DEFAULT_RING_PACKETS);
-    let levels = Arc::new(Mutex::new(Levels::default()));
-    let sink = LiveSink {
-        mic: Arc::clone(&mic),
-        system: Arc::clone(&system),
-        levels: Arc::clone(&levels),
-    };
     let worker = AudioIngestWorker::spawn(
         IngestConfig::new(session_id, dir.clone(), CaptureMode::MeetingDualTrack),
         IngestInputs {
@@ -287,64 +212,53 @@ fn main() {
         )
         .expect("falha ao iniciar a captura");
 
-    println!("Transcrevendo ao vivo por {secs}s ({locale}, VAD: {vad_name}). Fale e toque algum áudio…\n");
-    let mut finals = Vec::new();
+    println!("Transcrevendo ao vivo por {secs}s ({locale}, VAD: {vad_name}, uma fala por vez). Fale e toque algum áudio…\n");
+    let (mut finals, mut errors) = (Vec::new(), 0u64);
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
-        drain(&rx, &mut finals);
+        drain(&rx, &mut finals, &mut errors);
     }
 
-    // 4. Encerramento: para a captura, fecha as falas abertas e espera os finais chegarem.
+    // Encerramento: para a captura; o Drop do sink fecha as falas abertas; a fila termina o resto.
     backend.stop().expect("falha ao parar a captura");
     let report = worker.stop().expect("falha ao finalizar a gravação");
-    mic.lock().unwrap().finish();
-    system.lock().unwrap().finish();
-    let grace = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < grace {
-        std::thread::sleep(Duration::from_millis(100));
-        drain(&rx, &mut finals);
-    }
+    print!("\x1b[2K\r  … terminando as últimas frases");
+    let _ = std::io::stdout().flush();
+    let stats = Arc::try_unwrap(recognizer)
+        .map(SequentialRecognizer::finish)
+        .unwrap_or_default();
+    drain(&rx, &mut finals, &mut errors);
     print!("\x1b[2K\r");
 
     let transcript = dir.join("transcript.txt");
-    if let Err(e) = write_transcript(&transcript, &mut finals) {
+    if let Err(e) = live::write_transcript(&transcript, &mut finals) {
         eprintln!("⚠ transcript.txt: {e}");
     }
-    let (m, s) = (mic.lock().unwrap().stats(), system.lock().unwrap().stats());
+    let l = levels.lock().unwrap();
     println!(
-        "\n✓ {} frases finais | falas detectadas: Você {} · Remoto {}",
+        "\n✓ {} frases | falas detectadas: Você {} · Remoto {} | reconhecidas {} de {} (sem resultado no prazo: {}, erros: {})",
         finals.len(),
-        m.utterances,
-        s.utterances
+        l.mic_utterances,
+        l.system_utterances,
+        stats.finals,
+        stats.submitted,
+        stats.timeouts,
+        stats.provider_errors.max(errors)
     );
-    if let Ok(l) = levels.lock() {
-        println!(
-            "  nível máximo: Você {} · Remoto {}",
-            fmt_level(l.mic_peak_db),
-            fmt_level(l.system_peak_db)
-        );
-        if s.utterances == 0 && l.system_peak_db.is_none_or(|db| db < -60.0) {
-            println!(
-                "  (nada tocou no áudio do sistema: abra um vídeo para testar o canal Remoto)"
-            );
-        }
-    }
-    if m.provider_errors + s.provider_errors > 0 {
-        println!(
-            "  ⚠ erros do Apple Speech: {} (último: {:?})",
-            m.provider_errors + s.provider_errors,
-            mic.lock()
-                .unwrap()
-                .last_error()
-                .or(system.lock().unwrap().last_error())
-                .map(ToString::to_string)
-        );
-    }
+    println!(
+        "  nível máximo: Você {} · Remoto {}",
+        fmt_level(l.mic_peak_db),
+        fmt_level(l.system_peak_db)
+    );
     println!(
         "  áudio: {} ({:.1}s)",
         report.recording.path.display(),
         report.recording.duration_ms() as f64 / 1000.0
     );
     println!("  transcrição: {}", transcript.display());
+    println!(
+        "  comparar com o lote: cargo run -p kage-core-cli --features macos-live --example batch_transcribe -- \"{}\" {locale}",
+        report.recording.path.display()
+    );
 }

@@ -21,6 +21,7 @@ default = []
 macos-live = [
     "dep:kage-core-audio",
     "dep:kage-core-bus",
+    "dep:kage-core-router",
     "dep:kage-core-stt",
     "dep:kage-core-vad",
     "kage-core-audio/macos-process-tap",
@@ -32,6 +33,7 @@ macos-live = [
 clap.workspace = true
 kage-core-audio = { path = "../kage-core-audio", optional = true }
 kage-core-bus = { path = "../kage-core-bus", optional = true }
+kage-core-router = { path = "../kage-core-router", optional = true }
 kage-core-storage = { path = "../kage-core-storage" }
 kage-core-stt = { path = "../kage-core-stt", optional = true }
 kage-core-vad = { path = "../kage-core-vad", optional = true }
@@ -41,6 +43,10 @@ tokio.workspace = true
 
 [[example]]
 name = "live_probe"
+required-features = ["macos-live"]
+
+[[example]]
+name = "batch_transcribe"
 required-features = ["macos-live"]
 
 [target.'cfg(target_os = "macos")'.dependencies]

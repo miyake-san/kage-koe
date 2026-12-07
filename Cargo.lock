@@ -477,6 +477,7 @@ dependencies = [
  "clap",
  "kage-core-audio",
  "kage-core-bus",
+ "kage-core-router",
  "kage-core-storage",
  "kage-core-stt",
  "kage-core-vad",

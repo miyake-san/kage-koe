@@ -40,7 +40,7 @@ impl CaptureMode {
 }
 
 /// Origem física do áudio para diarização trivial ("Você" vs "Remoto").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AudioChannelSource {
     LocalMic,
     SystemAudio,

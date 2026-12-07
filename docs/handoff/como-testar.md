@@ -91,9 +91,16 @@ Argumentos opcionais: idioma (padrão `pt-BR`) e microfone (como no `record_prob
 **Na primeira vez:** o macOS pede as permissões de **Reconhecimento de Fala**, **Microfone** e **Gravação de Áudio do Sistema** em nome de `live_probe` (não do terminal); aceite as três. Enquanto não houver assinatura persistente (ADR-0003), cada recompilação pode pedir de novo. Se o idioma não tiver o modelo on-device, o probe avisa: instale em *Ajustes › Teclado › Ditado* (ative o Ditado e adicione o idioma).
 
 **O que conferir:**
-1. Enquanto alguém fala, uma linha `… Você: <texto parcial>` (ou `Remoto`) se atualiza ao vivo.
-2. Ao fim de cada frase (~0,7 s de silêncio), aparece uma linha final: `[mm:ss] Você: …` para a sua voz e `[mm:ss] Remoto: …` para o áudio do sistema (um vídeo do YouTube serve para testar).
-3. No fim: o número de frases e falas detectadas, mais os caminhos de `audio.wav` e `transcript.txt`.
+1. Enquanto alguém fala, aparece `● Você falando…` ou `● Remoto falando…`. Não há legenda parcial: o reconhecedor processa uma fala por vez, porque com dois canais simultâneos o macOS cancelava frases.
+2. ~1–2 s depois do fim de cada frase, aparece `[mm:ss] Você: …` (sua voz) ou `[mm:ss] Remoto: …` (áudio do sistema; um vídeo do YouTube serve para testar).
+3. No fim: `reconhecidas N de M` deve ter **N = M**, com 0 sem resultado no prazo e 0 erros, mais os níveis de cada canal e os caminhos de `audio.wav` e `transcript.txt`.
+4. Com fone, sua voz fica só em "Você"; sem fone, o microfone também capta o vídeo pelos alto-falantes e parte dele aparece como "Você".
+
+### 2e. Transcrição em lote por canal (`batch_transcribe`)
+```bash
+cargo run -p kage-core-cli --features macos-live --example batch_transcribe -- "<pasta>/audio.wav" pt-BR
+```
+O `live_probe` imprime no fim o comando exato com o caminho do seu `audio.wav`. Ele transcreve a gravação canal por canal (esquerda = Você, direita = Remoto) e grava `transcript-batch.txt` ao lado. Compare com o `transcript.txt` do probe ao vivo: os dois devem conter as mesmas frases.
 
 **VAD:** sem configurar nada, usa o VAD de energia. Para usar o Silero v5:
 ```bash
