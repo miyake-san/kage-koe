@@ -82,6 +82,29 @@ cargo run --release -p kage-core-storage --example flac_convert -- "<pasta>/audi
 ```
 Usa a mesma rotina do `finalize_session` e nunca altera o WAV de entrada. Referência medida em 2026-12-07 (MacBook Pro, gravação real de 31 s): **0,14 s em release** (225 vezes mais rápido que o tempo real; cerca de 16 s por hora de reunião) e 0,48 s em debug.
 
+### 2d. Transcrição ao vivo (`live_probe`)
+```bash
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
+```
+Argumentos opcionais: idioma (padrão `pt-BR`) e microfone (como no `record_probe`), por exemplo `-- 60 en-US BuiltInMicrophoneDevice`.
+
+**Na primeira vez:** o macOS pede a permissão de **Reconhecimento de Fala**; aceite. Se o idioma não tiver o modelo on-device, o probe avisa: instale em *Ajustes › Teclado › Ditado* (ative o Ditado e adicione o idioma).
+
+**O que conferir:**
+1. Enquanto alguém fala, uma linha `… Você: <texto parcial>` (ou `Remoto`) se atualiza ao vivo.
+2. Ao fim de cada frase (~0,7 s de silêncio), aparece uma linha final: `[mm:ss] Você: …` para a sua voz e `[mm:ss] Remoto: …` para o áudio do sistema (um vídeo do YouTube serve para testar).
+3. No fim: o número de frases e falas detectadas, mais os caminhos de `audio.wav` e `transcript.txt`.
+
+**VAD:** sem configurar nada, usa o VAD de energia. Para usar o Silero v5:
+```bash
+./scripts/fetch-vad-assets.sh
+export KAGE_SILERO_MODEL="$HOME/kage-teste/_system/models/silero-vad/silero_vad.onnx"
+export ORT_DYLIB_PATH="$HOME/kage-teste/_system/runtimes/onnxruntime/libonnxruntime.dylib"
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
+```
+A linha inicial mostra `VAD: Silero v5` quando ele está ativo. O teste automático do Silero também passa a rodar:
+`cargo test -p kage-core-vad --features silero -- --ignored`.
+
 ### Se algo der errado
 
 | Sintoma | O que fazer |
@@ -91,6 +114,10 @@ Usa a mesma rotina do `finalize_session` e nunca altera o WAV de entrada. Refer�
 | `microfone não encontrado` | O UID mudou ou o dispositivo foi desconectado; pegue o UID na lista do início |
 | Erro `-3` / `-4` / `-5` | Falha ao criar o tap / o aggregate / iniciar o I/O: me mande o log completo |
 | `✗ Falha na conversão FLAC` | Me mande a mensagem; o WAV continua intacto |
+| `✗ Reconhecimento de Fala: Denied` | Ajustes › Privacidade e Segurança › **Reconhecimento de Fala**: libere o Terminal |
+| `✗ pt-BR: o modelo on-device não está instalado` | Ajustes › Teclado › **Ditado**: ative e adicione o idioma; espere o download |
+| Falas detectadas, mas nenhuma frase final | Me mande a saída; pode ser o idioma errado (2º argumento) ou o modelo ainda baixando |
+| Muitas falas falsas com ruído de fundo | Use o Silero (`fetch-vad-assets.sh`); o VAD de energia é mais sensível a ruído |
 
 ---
 
