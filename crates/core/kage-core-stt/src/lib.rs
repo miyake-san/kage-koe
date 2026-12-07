@@ -5,6 +5,8 @@
 //! - Modelos locais open-source em workers isolados (`whisper.cpp`, NVIDIA Parakeet ONNX)
 //! - Provedores cloud BYOK (Deepgram, Soniox, Groq, OpenAI, Gemini, ElevenLabs)
 
+#[cfg(all(target_os = "macos", feature = "macos-apple-speech"))]
+pub mod apple;
 pub mod streaming;
 
 pub use streaming::{LiveStats, LiveTranscriber, StreamingSttSession, SttStreamEvent};

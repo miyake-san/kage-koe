@@ -475,7 +475,11 @@ name = "kage-core-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "kage-core-audio",
+ "kage-core-bus",
  "kage-core-storage",
+ "kage-core-stt",
+ "kage-core-vad",
  "serde",
  "serde_json",
  "tokio",

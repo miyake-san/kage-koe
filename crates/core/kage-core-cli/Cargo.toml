@@ -5,15 +5,36 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "kage-core"
 path = "src/main.rs"
 
-# `kage-core-audio`/`kage-core-stt` entram junto com `record`/`transcribe` (Marco 0, fatias 3–4).
+[features]
+default = []
+# Captura + transcrição ao vivo no macOS (ponte Swift de áudio e de fala, Silero opcional).
+macos-live = [
+    "dep:kage-core-audio",
+    "dep:kage-core-bus",
+    "dep:kage-core-stt",
+    "dep:kage-core-vad",
+    "kage-core-audio/macos-process-tap",
+    "kage-core-stt/macos-apple-speech",
+    "kage-core-vad/silero",
+]
+
 [dependencies]
 clap.workspace = true
+kage-core-audio = { path = "../kage-core-audio", optional = true }
+kage-core-bus = { path = "../kage-core-bus", optional = true }
 kage-core-storage = { path = "../kage-core-storage" }
+kage-core-stt = { path = "../kage-core-stt", optional = true }
+kage-core-vad = { path = "../kage-core-vad", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[[example]]
+name = "live_probe"
+required-features = ["macos-live"]

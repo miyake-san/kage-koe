@@ -32,7 +32,7 @@ let package = Package(
         .target(
             name: "KageMacSpeech",
             dependencies: ["KageMacFFI"],
-            linkerSettings: [.linkedFramework("Speech")]
+            linkerSettings: [.linkedFramework("Speech"), .linkedFramework("AVFoundation")]
         ),
         .target(
             name: "KageMacStealth",
