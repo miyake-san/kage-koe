@@ -74,10 +74,40 @@ type Transcriber = LiveTranscriber<AnyVad, AppleSpeechSession>;
 struct LiveSink {
     mic: Arc<Mutex<Transcriber>>,
     system: Arc<Mutex<Transcriber>>,
+    levels: Arc<Mutex<Levels>>,
+}
+
+/// Pico de energia por canal (diagnóstico: o áudio do sistema chegou ao reconhecedor?).
+#[derive(Default)]
+struct Levels {
+    mic_peak_db: Option<f32>,
+    system_peak_db: Option<f32>,
+}
+
+fn rms_db(samples: &[f32]) -> f32 {
+    let mean = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
+    10.0 * mean.max(1e-12).log10()
+}
+
+fn fmt_level(db: Option<f32>) -> String {
+    match db {
+        None => "sem áudio".into(),
+        Some(db) if db < -60.0 => format!("{db:.0} dBFS (silêncio)"),
+        Some(db) => format!("{db:.0} dBFS"),
+    }
 }
 
 impl AnalysisSink for LiveSink {
     fn on_audio(&mut self, channel: AudioChannelSource, samples: &[f32], _stream_ms: u64) {
+        if let Ok(mut levels) = self.levels.lock() {
+            let db = rms_db(samples);
+            let slot = if channel == AudioChannelSource::LocalMic {
+                &mut levels.mic_peak_db
+            } else {
+                &mut levels.system_peak_db
+            };
+            *slot = Some(slot.map_or(db, |p| p.max(db)));
+        }
         let target = if channel == AudioChannelSource::LocalMic {
             &self.mic
         } else {
@@ -216,9 +246,11 @@ fn main() {
     let dir = std::env::temp_dir().join(format!("kage-live-probe-{stamp}"));
     let (mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
     let (sys_p, sys_c) = pcm_ring(DEFAULT_RING_PACKETS);
+    let levels = Arc::new(Mutex::new(Levels::default()));
     let sink = LiveSink {
         mic: Arc::clone(&mic),
         system: Arc::clone(&system),
+        levels: Arc::clone(&levels),
     };
     let worker = AudioIngestWorker::spawn(
         IngestConfig::new(session_id, dir.clone(), CaptureMode::MeetingDualTrack),
@@ -286,6 +318,18 @@ fn main() {
         m.utterances,
         s.utterances
     );
+    if let Ok(l) = levels.lock() {
+        println!(
+            "  nível máximo: Você {} · Remoto {}",
+            fmt_level(l.mic_peak_db),
+            fmt_level(l.system_peak_db)
+        );
+        if s.utterances == 0 && l.system_peak_db.is_none_or(|db| db < -60.0) {
+            println!(
+                "  (nada tocou no áudio do sistema: abra um vídeo para testar o canal Remoto)"
+            );
+        }
+    }
     if m.provider_errors + s.provider_errors > 0 {
         println!(
             "  ⚠ erros do Apple Speech: {} (último: {:?})",
