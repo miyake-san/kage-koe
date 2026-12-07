@@ -3,10 +3,20 @@ name = "kage-core-stt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+# Compila e linka a ponte Swift `KageMacSpeech` (Apple Speech on-device). Exige macOS + Xcode CLT.
+macos-apple-speech = []
 
 [dependencies]
 async-trait.workspace = true
 kage-core-bus = { path = "../kage-core-bus" }
 kage-core-router = { path = "../kage-core-router" }
+kage-core-vad = { path = "../kage-core-vad" }
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

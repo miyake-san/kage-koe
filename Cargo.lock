@@ -525,8 +525,10 @@ dependencies = [
  "async-trait",
  "kage-core-bus",
  "kage-core-router",
+ "kage-core-vad",
  "serde",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]

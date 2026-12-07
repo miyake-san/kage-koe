@@ -5,6 +5,10 @@
 //! - Modelos locais open-source em workers isolados (`whisper.cpp`, NVIDIA Parakeet ONNX)
 //! - Provedores cloud BYOK (Deepgram, Soniox, Groq, OpenAI, Gemini, ElevenLabs)
 
+pub mod streaming;
+
+pub use streaming::{LiveStats, LiveTranscriber, StreamingSttSession, SttStreamEvent};
+
 use async_trait::async_trait;
 use kage_core_bus::{AudioChannelSource, SessionId, TranscriptSegment};
 use kage_core_router::ProviderFailure;

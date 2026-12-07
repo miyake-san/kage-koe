@@ -181,6 +181,17 @@ impl VoiceActivityDetector for EnergyVad {
 // SpeechSegmenter
 // ---------------------------------------------------------------------------
 
+/// Eventos de fala em tempo real, para STT em streaming (uma tarefa de reconhecimento por fala).
+#[derive(Debug, Clone)]
+pub enum SegmentEvent {
+    /// Fala confirmada (passou de `min_speech_ms`): traz o pré-roll e o áudio já acumulado.
+    Started { start_ms: u64, samples: Vec<f32> },
+    /// Mais áudio da fala em andamento (inclui o silêncio do hangover).
+    Continued { samples: Vec<f32> },
+    /// Fala encerrada; o `chunk` traz o áudio completo, com a cauda de silêncio aparada.
+    Ended { chunk: VadSpeechChunk },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegState {
     Idle,
@@ -211,6 +222,7 @@ pub struct SpeechSegmenter<D: VoiceActivityDetector> {
     max_probability: f32,
     /// Amostras já enquadradas desde o início da trilha.
     clock_samples: u64,
+    events: Vec<SegmentEvent>,
 }
 
 impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
@@ -235,6 +247,7 @@ impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
             silence_windows: 0,
             max_probability: 0.0,
             clock_samples: 0,
+            events: Vec::new(),
         }
     }
 
@@ -242,21 +255,47 @@ impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
         &self.config
     }
 
+    pub fn channel(&self) -> AudioChannelSource {
+        self.channel
+    }
+
     /// Alimenta áudio mono a 16 kHz; devolve os segmentos de fala que se fecharam.
     pub fn push(&mut self, samples: &[f32]) -> Result<Vec<VadSpeechChunk>, VadError> {
+        Ok(Self::only_chunks(self.push_events(samples)?))
+    }
+
+    /// Como [`Self::push`], mas devolve todos os eventos (início, continuação e fim de fala).
+    pub fn push_events(&mut self, samples: &[f32]) -> Result<Vec<SegmentEvent>, VadError> {
         let w = self.config.window_samples;
-        let mut out = Vec::new();
         self.pending.extend_from_slice(samples);
         let mut offset = 0;
         while self.pending.len() - offset >= w {
             let window: Vec<f32> = self.pending[offset..offset + w].to_vec();
             offset += w;
             if let Some(chunk) = self.push_window(window)? {
-                out.push(chunk);
+                self.events.push(SegmentEvent::Ended { chunk });
             }
         }
         self.pending.drain(..offset);
-        Ok(out)
+        Ok(std::mem::take(&mut self.events))
+    }
+
+    fn only_chunks(events: Vec<SegmentEvent>) -> Vec<VadSpeechChunk> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                SegmentEvent::Ended { chunk } => Some(chunk),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn emit_started(&mut self) {
+        let rate = u64::from(self.config.sample_rate_hz.max(1));
+        self.events.push(SegmentEvent::Started {
+            start_ms: self.current_start_sample * 1000 / rate,
+            samples: self.current.clone(),
+        });
     }
 
     fn push_window(&mut self, window: Vec<f32>) -> Result<Option<VadSpeechChunk>, VadError> {
@@ -273,11 +312,12 @@ impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
             SegState::Idle => {
                 if speech {
                     self.start_segment(window_start, window, decision.probability);
-                    self.state = if min_speech <= 1 {
-                        SegState::InSpeech
+                    if min_speech <= 1 {
+                        self.state = SegState::InSpeech;
+                        self.emit_started();
                     } else {
-                        SegState::Candidate
-                    };
+                        self.state = SegState::Candidate;
+                    }
                 } else {
                     self.remember_pre_roll(window);
                 }
@@ -288,6 +328,7 @@ impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
                     self.extend(window, decision.probability, true);
                     if self.speech_windows >= min_speech {
                         self.state = SegState::InSpeech;
+                        self.emit_started();
                     }
                     Ok(None)
                 } else {
@@ -302,6 +343,9 @@ impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
                 }
             }
             SegState::InSpeech => {
+                self.events.push(SegmentEvent::Continued {
+                    samples: window.clone(),
+                });
                 self.extend(window, decision.probability, speech);
                 if self.silence_windows >= min_silence {
                     return Ok(self.close_segment(true));
@@ -309,9 +353,13 @@ impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
                 if self.current.len() as u64 >= max_samples {
                     // Monólogo longo: corta e continua em um novo segmento, sem perder áudio.
                     let chunk = self.close_segment(false);
+                    if let Some(chunk) = chunk {
+                        self.events.push(SegmentEvent::Ended { chunk });
+                    }
                     self.state = SegState::InSpeech;
                     self.current_start_sample = self.clock_samples;
-                    return Ok(chunk);
+                    self.emit_started();
+                    return Ok(None);
                 }
                 Ok(None)
             }
@@ -391,6 +439,14 @@ impl<D: VoiceActivityDetector> SpeechSegmenter<D> {
             samples_16khz_mono: samples,
             max_speech_probability: self.max_probability,
         })
+    }
+
+    /// Como [`Self::flush`], mas como evento (`Ended`) para quem consome [`Self::push_events`].
+    pub fn flush_events(&mut self) -> Vec<SegmentEvent> {
+        self.flush()
+            .map(|chunk| SegmentEvent::Ended { chunk })
+            .into_iter()
+            .collect()
     }
 
     /// Encerra a trilha: devolve a fala em andamento (se já confirmada) e reinicia o estado.
@@ -581,6 +637,107 @@ mod tests {
         }
         let total: usize = chunks.iter().map(|c| c.samples_16khz_mono.len()).sum();
         assert!(total >= RATE * 5, "toda a fala preservada: {total}");
+    }
+
+    fn events_of(seg: &mut SpeechSegmenter<EnergyVad>, parts: &[Vec<f32>]) -> Vec<SegmentEvent> {
+        let mut out = Vec::new();
+        for p in parts {
+            for block in p.chunks(733) {
+                out.extend(seg.push_events(block).unwrap());
+            }
+        }
+        out.extend(seg.flush_events());
+        out
+    }
+
+    #[test]
+    fn events_stream_one_utterance_live() {
+        let mut seg = segmenter(VadConfig::meeting_default());
+        let events = events_of(
+            &mut seg,
+            &[silence(1_000), tone(1_500, 0.3), silence(1_500)],
+        );
+
+        let kinds: Vec<char> = events
+            .iter()
+            .map(|e| match e {
+                SegmentEvent::Started { .. } => 'S',
+                SegmentEvent::Continued { .. } => 'c',
+                SegmentEvent::Ended { .. } => 'E',
+            })
+            .collect();
+        let pattern: String = kinds.iter().collect();
+        assert!(
+            pattern.starts_with('S') && pattern.ends_with('E'),
+            "{pattern}"
+        );
+        assert_eq!(kinds.iter().filter(|k| **k == 'S').count(), 1);
+        assert_eq!(kinds.iter().filter(|k| **k == 'E').count(), 1);
+
+        let SegmentEvent::Started { start_ms, samples } = &events[0] else {
+            unreachable!()
+        };
+        assert!(
+            (650..=1_000).contains(start_ms),
+            "pré-roll no início: {start_ms}"
+        );
+        assert!(
+            samples.len() >= 512 * 8,
+            "pré-roll + janelas de confirmação já vêm no Started"
+        );
+
+        let streamed: usize = events
+            .iter()
+            .map(|e| match e {
+                SegmentEvent::Started { samples, .. } | SegmentEvent::Continued { samples } => {
+                    samples.len()
+                }
+                SegmentEvent::Ended { .. } => 0,
+            })
+            .sum();
+        let SegmentEvent::Ended { chunk } = events.last().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(chunk.start_ms, *start_ms);
+        assert!(
+            streamed >= chunk.samples_16khz_mono.len(),
+            "o streaming cobre todo o áudio do segmento"
+        );
+    }
+
+    #[test]
+    fn events_split_long_monologue_into_back_to_back_utterances() {
+        let config = VadConfig {
+            max_segment_ms: 2_000,
+            ..VadConfig::meeting_default()
+        };
+        let mut seg = segmenter(config);
+        let events = events_of(&mut seg, &[silence(500), tone(5_000, 0.3), silence(1_500)]);
+        let starts = events
+            .iter()
+            .filter(|e| matches!(e, SegmentEvent::Started { .. }))
+            .count();
+        let ends = events
+            .iter()
+            .filter(|e| matches!(e, SegmentEvent::Ended { .. }))
+            .count();
+        assert_eq!(starts, ends, "toda fala aberta é fechada");
+        assert!(starts >= 3);
+        // Nunca dois Started seguidos sem um Ended entre eles.
+        let mut open = false;
+        for e in &events {
+            match e {
+                SegmentEvent::Started { .. } => {
+                    assert!(!open);
+                    open = true;
+                }
+                SegmentEvent::Ended { .. } => {
+                    assert!(open);
+                    open = false;
+                }
+                SegmentEvent::Continued { .. } => assert!(open),
+            }
+        }
     }
 
     #[test]
