@@ -146,7 +146,7 @@ fn run<S: StreamingSttSession>(
                     let done =
                         ev.is_final && ev.channel == chunk.channel && ev.utterance_id == utterance;
                     if done {
-                        if ev.text.starts_with("[erro") {
+                        if ev.is_error() {
                             stats.provider_errors += 1;
                         } else {
                             stats.finals += 1;

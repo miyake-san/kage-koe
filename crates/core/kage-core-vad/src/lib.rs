@@ -43,6 +43,16 @@ pub trait VoiceActivityDetector: Send {
     fn reset(&mut self);
 }
 
+/// Permite escolher o detector em runtime (`SpeechSegmenter<Box<dyn VoiceActivityDetector>>`).
+impl<D: VoiceActivityDetector + ?Sized> VoiceActivityDetector for Box<D> {
+    fn process_frame(&mut self, pcm_16khz_mono: &[f32]) -> Result<VadDecision, VadError> {
+        (**self).process_frame(pcm_16khz_mono)
+    }
+    fn reset(&mut self) {
+        (**self).reset()
+    }
+}
+
 /// Parâmetros do VAD e do segmentador.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VadConfig {

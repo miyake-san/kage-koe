@@ -31,6 +31,12 @@ pub struct SttStreamEvent {
 }
 
 impl SttStreamEvent {
+    /// Resultado final que, na verdade, é um erro do provedor (`[erro <código>: …]`): não é fala e
+    /// não deve ir para a transcrição.
+    pub fn is_error(&self) -> bool {
+        self.text.starts_with("[erro")
+    }
+
     pub fn to_segment(&self, session_id: SessionId) -> TranscriptSegment {
         TranscriptSegment {
             session_id,

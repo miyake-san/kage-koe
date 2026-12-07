@@ -1,4 +1,4 @@
-# Como testar o kage-koe (estado de 2026-12-06)
+# Como testar o kage-koe (estado de 2026-12-07)
 
 Há três níveis de teste. Os níveis 1 e 3 rodam em qualquer lugar; o nível 2 usa o microfone e o áudio do Mac, então **precisa rodar no seu terminal** (dispara pedidos de permissão do macOS na primeira vez e não funciona dentro de um agente).
 
@@ -112,6 +112,24 @@ cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
 A linha inicial mostra `VAD: Silero v5` quando ele está ativo. O teste automático do Silero também passa a rodar:
 `cargo test -p kage-core-vad --features silero -- --ignored`.
 
+### 2f. Sessão de verdade (`kage-core record`)
+O mesmo pipeline do `live_probe`, mas salvando uma sessão no workspace (pasta + índice SQLite). Use um workspace descartável:
+```bash
+export KAGE_KOE_DATA_DIR="$HOME/kage-teste"
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Teste record"
+# Ctrl+C para encerrar. Opções: --duration 60, --mic-only, --mic <auto|default|UID>, --lang en-US,
+# --pid <PID> (só o áudio de um app), --tag <tag>, --no-transcribe, --json
+```
+O binário é `kage-core`: as permissões são pedidas em nome dele (não do `live_probe`), então o macOS pergunta de novo na primeira vez.
+
+**O que conferir:**
+1. As frases aparecem como no `live_probe`, e a linha de status mostra `⏺ mm:ss` e quem está falando.
+2. Depois do Ctrl+C: `… encerrando`, e então `✓ Sessão salva em …/recordings/…` com `audio.flac`, `transcript.txt` e `reconhecidas N de M` (**N = M**).
+3. `cargo run -p kage-core-cli -- sessions` lista a sessão como `completed`, com o número de segmentos; `cargo run -p kage-core-cli -- search <palavra dita>` a encontra, mesmo sem acento.
+4. Sem permissão de fala (ou com `--no-transcribe`), o áudio é gravado do mesmo jeito, com o aviso `transcrição desligada`.
+
+**Crash (DoD do Marco 0):** durante um `record`, em outro terminal, rode `pkill -9 -f "kage-core record"`. Espere 30 s (um `.part` mais novo que isso é tratado como gravação ativa) e rode `cargo run -p kage-core-cli -- doctor`: deve mostrar `Áudios .part reparados: 1` e `Sessões interrompidas fechadas: 1`, e a sessão vira `recovered`, com quase todo o áudio (≥ 90%) e as frases já salvas.
+
 ### Se algo der errado
 
 | Sintoma | O que fazer |
@@ -140,7 +158,7 @@ cargo run -p kage-core-cli -- sessions
 cargo run -p kage-core-cli -- search "termo"
 cargo run -p kage-core-cli -- --json status
 ```
-Hoje o workspace fica vazio: o comando `record` (que cria sessões de verdade) chega na fatia 4. Para apagar o teste: `rm -rf "$HOME/kage-teste"`.
+Sessões aparecem aqui depois de um `kage-core record` (§2f). Sem a feature `macos-live`, o `record` só avisa que o binário foi compilado sem captura. Para apagar o teste: `rm -rf "$HOME/kage-teste"`.
 
 ---
 
@@ -148,6 +166,5 @@ Hoje o workspace fica vazio: o comando `record` (que cria sessões de verdade) c
 
 | Recurso | Por quê | Como está coberto |
 |---|---|---|
-| Conversão FLAC dentro de uma sessão (`finalize`) e recuperação após crash | Ainda não há `kage-core record` | Testes automáticos do storage (nível 1); o `record_probe` usa a mesma rotina de conversão |
 | Modo portátil do `.app` | Ainda não existe `KageKoe.app` (Marco 1) | Testes de `paths.rs` |
 | Circuit breaker / failover | Ainda não há provedores de STT na nuvem | Testes do `kage-core-router` |

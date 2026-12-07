@@ -2,16 +2,21 @@
 //!
 //! Escopo restrito ao Core (RFC 07 §1.2.4): `record`, `transcribe`, `sessions`, `search`, `status`,
 //! `doctor`, `models`. Exportações agendadas, resumos, conversão e MCP pertencem à CLI externa `kage`
-//! (`apps/cli`). `record`/`transcribe`/`models` chegam nas fatias 3–4 do Marco 0.
+//! (`apps/cli`). `transcribe`/`models` chegam na fatia 4 do Marco 0.
 
+use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use kage_core_audio::MicDeviceSelection;
 use kage_core_storage::{
     effective_exe_dir, AppRuntimeDirs, OsBaseDirs, SessionStore, SqliteSessionStore, StorageError,
     WorkspacePaths,
 };
+
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+mod record;
 
 #[derive(Parser)]
 #[command(
@@ -48,6 +53,43 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Grava uma sessão (mic + áudio do sistema) com transcrição ao vivo. Ctrl+C encerra.
+    Record(RecordArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct RecordArgs {
+    /// Título da sessão (nome da pasta e busca).
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Grava só o microfone (sem o áudio do sistema).
+    #[arg(long)]
+    pub mic_only: bool,
+    /// Captura o áudio só destes processos (repetível). Padrão: todo o áudio do sistema.
+    #[arg(long = "pid", value_name = "PID")]
+    pub pids: Vec<u32>,
+    /// Microfone: `auto` (evita Bluetooth/virtuais), `default` (padrão do sistema) ou o UID.
+    #[arg(long, default_value = "auto", value_name = "auto|default|UID")]
+    pub mic: MicDeviceSelection,
+    /// Idioma da transcrição (Apple Speech on-device).
+    #[arg(long, default_value = "pt-BR")]
+    pub lang: String,
+    /// Grava só o áudio, sem transcrever.
+    #[arg(long)]
+    pub no_transcribe: bool,
+    /// Encerra sozinho depois destes segundos.
+    #[arg(long, value_name = "SEGUNDOS")]
+    pub duration: Option<u64>,
+    /// Etiquetas da sessão (repetível).
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+}
+
+impl Command {
+    /// Comandos que pedem permissões do TCC (microfone, áudio do sistema, fala).
+    fn needs_tcc(&self) -> bool {
+        cfg!(all(target_os = "macos", feature = "macos-live")) && matches!(self, Self::Record(_))
+    }
 }
 
 fn resolve_paths() -> WorkspacePaths {
@@ -67,16 +109,29 @@ fn fmt_duration(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-fn print_json(value: &impl serde::Serialize) -> Result<(), StorageError> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+fn print_json(value: &impl serde::Serialize) -> Result<(), Box<dyn Error>> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).map_err(StorageError::from)?
+    );
     Ok(())
 }
 
-async fn run(cli: Cli) -> Result<(), StorageError> {
+async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let paths = resolve_paths();
     let store = SqliteSessionStore::open(paths.clone())?;
 
     match cli.command {
+        #[cfg(all(target_os = "macos", feature = "macos-live"))]
+        Command::Record(args) => record::run(store, args, cli.json).await?,
+        #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+        Command::Record(_) => {
+            return Err(
+                "este kage-core foi compilado sem captura de áudio; no macOS, use \
+                        `cargo build -p kage-core-cli --features macos-live`"
+                    .into(),
+            )
+        }
         Command::Status => {
             let stats = store.stats().await?;
             let runtime =
@@ -184,9 +239,26 @@ async fn run(cli: Cli) -> Result<(), StorageError> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // Antes do runtime: relança o binário como o próprio responsável no TCC (ver src/tcc.rs).
+    if cli.command.needs_tcc()
+        && kage_core_cli::tcc::ensure_responsible_or_exit()
+            == kage_core_cli::tcc::Responsibility::Unavailable
+    {
+        eprintln!("⚠ não foi possível tornar o kage-core o processo responsável no TCC");
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("kage-core: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("kage-core: {err}");

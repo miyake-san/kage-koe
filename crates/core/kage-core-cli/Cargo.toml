@@ -19,27 +19,32 @@ path = "src/main.rs"
 default = []
 # Captura + transcrição ao vivo no macOS (ponte Swift de áudio e de fala, Silero opcional).
 macos-live = [
-    "dep:kage-core-audio",
-    "dep:kage-core-bus",
     "dep:kage-core-router",
-    "dep:kage-core-stt",
-    "dep:kage-core-vad",
     "kage-core-audio/macos-process-tap",
     "kage-core-stt/macos-apple-speech",
     "kage-core-vad/silero",
 ]
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
-kage-core-audio = { path = "../kage-core-audio", optional = true }
-kage-core-bus = { path = "../kage-core-bus", optional = true }
+# Sem features, áudio/STT/VAD são Rust puro: o orquestrador (`recording`) compila e é testado em
+# qualquer SO com o backend mock; a ponte Swift só entra com `macos-live`.
+kage-core-audio = { path = "../kage-core-audio" }
+kage-core-bus = { path = "../kage-core-bus" }
 kage-core-router = { path = "../kage-core-router", optional = true }
 kage-core-storage = { path = "../kage-core-storage" }
-kage-core-stt = { path = "../kage-core-stt", optional = true }
-kage-core-vad = { path = "../kage-core-vad", optional = true }
+kage-core-stt = { path = "../kage-core-stt" }
+kage-core-vad = { path = "../kage-core-vad" }
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+uuid.workspace = true
+
+[dev-dependencies]
+kage-core-router = { path = "../kage-core-router" }
+tempfile.workspace = true
 
 [[example]]
 name = "live_probe"

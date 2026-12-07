@@ -121,7 +121,7 @@ pub fn format_line(ev: &SttStreamEvent) -> String {
 }
 
 pub fn is_error(ev: &SttStreamEvent) -> bool {
-    ev.text.starts_with("[erro")
+    ev.is_error()
 }
 
 /// Grava as frases finais (sem erros nem vazias) em ordem de tempo.

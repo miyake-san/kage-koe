@@ -1,0 +1,302 @@
+//! `kage-core record`: interface de terminal sobre `kage_core_cli::recording` (macOS).
+//!
+//! Captura com o Process Tap, transcreve com Apple Speech (uma fala por vez) e salva a sessão no
+//! workspace. Ctrl+C (ou `--duration`) encerra com limpeza; um segundo Ctrl+C sai na hora, e o
+//! `kage-core doctor` recupera o que ficou para trás.
+
+use std::error::Error;
+use std::io::Write as _;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kage_core_audio::macos::MacProcessTapBackend;
+use kage_core_audio::{BackendEvent, BackendEventSink, CaptureConfig};
+use kage_core_bus::{AudioChannelSource, CaptureMode, CoreEvent, EventBus, SessionMetadata};
+use kage_core_cli::live;
+use kage_core_cli::recording::{self, ActiveRecording, Pumped, RecordingRequest, Transcription};
+use kage_core_storage::{SessionStore, SqliteSessionStore};
+use kage_core_vad::{VadConfig, VoiceActivityDetector};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::broadcast::error::TryRecvError;
+
+use crate::RecordArgs;
+
+/// Monta a transcrição ao vivo, ou explica por que ela ficou desligada (o áudio grava assim mesmo).
+fn transcription(
+    args: &RecordArgs,
+    mode: CaptureMode,
+) -> Result<(Transcription, &'static str), String> {
+    live::ensure_speech_ready(&args.lang)?;
+    let channels = recording::channels_for(mode);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let recognizer = live::apple_sequential(&args.lang, channels, tx)
+        .map_err(|e| format!("Apple Speech: {e}"))?;
+    let vad = VadConfig::meeting_default();
+    let mut vad_name = "";
+    let detectors = channels
+        .iter()
+        .map(|&ch| {
+            let (detector, name) = live::make_vad(&vad);
+            vad_name = name;
+            let detector: Box<dyn VoiceActivityDetector> = Box::new(detector);
+            (ch, detector)
+        })
+        .collect();
+    Ok((
+        Transcription {
+            recognizer,
+            events: rx,
+            vad,
+            detectors,
+        },
+        vad_name,
+    ))
+}
+
+fn clear_line() {
+    print!("\x1b[2K\r");
+}
+
+fn show(p: &Pumped, quiet: bool) {
+    if quiet {
+        return;
+    }
+    for s in &p.segments {
+        clear_line();
+        println!(
+            "[{}] {}: {}",
+            live::clock(s.start_ms),
+            live::label(s.channel),
+            s.text.trim()
+        );
+    }
+    for (channel, text) in &p.provider_errors {
+        clear_line();
+        println!("  ⚠ {} {text}", live::label(*channel));
+    }
+    if let Some(e) = &p.storage_error {
+        clear_line();
+        eprintln!("  ⚠ índice: {e} (as frases serão gravadas de novo)");
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn show_bus(events: &mut tokio::sync::broadcast::Receiver<CoreEvent>, quiet: bool) {
+    loop {
+        match events.try_recv() {
+            Ok(CoreEvent::AudioSilenceWarning { message, .. }) if !quiet => {
+                clear_line();
+                eprintln!("⚠ {message}");
+            }
+            Ok(CoreEvent::AudioDeviceSwitched {
+                channel,
+                device_name,
+                ..
+            }) if !quiet => {
+                clear_line();
+                eprintln!("🎙 {}: {device_name}", live::label(channel));
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn status_line(rec: &ActiveRecording, elapsed: Duration) {
+    let activity = rec.activity();
+    let speaking: Vec<&str> = [
+        AudioChannelSource::LocalMic,
+        AudioChannelSource::SystemAudio,
+    ]
+    .into_iter()
+    .filter(|&c| activity.is_speaking(c))
+    .map(live::label)
+    .collect();
+    clear_line();
+    print!("⏺ {}", live::clock(elapsed.as_millis() as u64));
+    if !speaking.is_empty() {
+        print!("  ● {} falando…", speaking.join(" + "));
+    }
+    let _ = std::io::stdout().flush();
+}
+
+pub async fn run(
+    store: SqliteSessionStore,
+    args: RecordArgs,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mode = if args.mic_only {
+        CaptureMode::MicOnly
+    } else {
+        CaptureMode::MeetingDualTrack
+    };
+    let stt = if args.no_transcribe {
+        None
+    } else {
+        match transcription(&args, mode) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("⚠ transcrição desligada: {e}\n  O áudio será gravado mesmo assim.");
+                None
+            }
+        }
+    };
+    let vad_name = stt.as_ref().map(|(_, name)| *name);
+
+    let backend_events: BackendEventSink = Arc::new(move |ev: BackendEvent| {
+        // Trocas de dispositivo chegam pelo barramento; o resto é diagnóstico.
+        if !json && !matches!(ev, BackendEvent::DeviceSwitched { .. }) {
+            eprint!("\x1b[2K\r");
+            eprintln!("[captura] {ev:?}");
+        }
+    });
+    let request = RecordingRequest {
+        session_id: uuid::Uuid::new_v4(),
+        metadata: SessionMetadata {
+            title: args.title.clone(),
+            tags: args.tags.clone(),
+            language_hint: Some(args.lang.clone()),
+            ..SessionMetadata::default()
+        },
+        capture: CaptureConfig {
+            mode,
+            target_process_pids: args.pids.clone(),
+            mic_device: args.mic.clone(),
+            ..CaptureConfig::default()
+        },
+        backend_events: Some(backend_events),
+    };
+
+    let bus = EventBus::new(256);
+    let mut events = bus.subscribe();
+    let store: Arc<dyn SessionStore> = Arc::new(store);
+    // Sinais antes da captura: um Ctrl+C logo no início também encerra com limpeza.
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut rec = recording::start(
+        store,
+        bus,
+        Box::new(MacProcessTapBackend::new()),
+        request,
+        stt.map(|(t, _)| t),
+    )
+    .await?;
+
+    if !json {
+        let what = match (mode, vad_name) {
+            (_, None) => "só áudio".to_string(),
+            (CaptureMode::MicOnly, Some(vad)) => format!("mic, {}, VAD {vad}", args.lang),
+            (CaptureMode::MeetingDualTrack, Some(vad)) => {
+                format!("Você + Remoto, {}, VAD {vad}", args.lang)
+            }
+        };
+        println!(
+            "Gravando ({what}) em {}\nCtrl+C para encerrar.\n",
+            rec.session_dir.display()
+        );
+    }
+
+    let started = Instant::now();
+    let deadline = args.duration.map(|s| started + Duration::from_secs(s));
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    loop {
+        tokio::select! {
+            _ = sigint.recv() => break,
+            _ = sigterm.recv() => break,
+            _ = tick.tick() => {
+                let p = rec.pump().await;
+                show(&p, json);
+                show_bus(&mut events, json);
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+                if !json {
+                    status_line(&rec, started.elapsed());
+                }
+            }
+        }
+    }
+
+    // Segundo Ctrl+C: sai na hora. O áudio já está em disco; o doctor fecha a sessão.
+    tokio::spawn(async move {
+        sigint.recv().await;
+        eprintln!("\n✗ interrompido. Rode `kage-core doctor` para fechar a sessão.");
+        std::process::exit(130);
+    });
+    if !json {
+        clear_line();
+        print!("  … encerrando: fechando o áudio e terminando as últimas frases");
+        let _ = std::io::stdout().flush();
+    }
+    let outcome = rec.stop(|p| show(p, json)).await?;
+    show_bus(&mut events, json);
+
+    let f = &outcome.finalized;
+    let audio_secs = outcome
+        .ingest
+        .as_ref()
+        .map(|i| i.recording.duration_ms() as f64 / 1000.0);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "session_id": f.session_id,
+                "session_dir": f.session_dir,
+                "status": f.status.as_str(),
+                "audio_path": f.audio_path,
+                "audio_seconds": audio_secs,
+                "transcript_txt_path": f.transcript_txt_path,
+                "transcript_json_path": f.transcript_json_path,
+                "segments": outcome.segments_saved,
+                "stt": outcome.stt.map(|s| serde_json::json!({
+                    "submitted": s.submitted,
+                    "finals": s.finals,
+                    "timeouts": s.timeouts,
+                    "provider_errors": s.provider_errors,
+                })),
+                "dropped_frames": outcome.ingest.as_ref().map(|i| i.dropped_frames),
+                "warnings": outcome.warnings,
+            }))?
+        );
+        return Ok(());
+    }
+
+    clear_line();
+    println!("\n✓ Sessão salva em {}", f.session_dir.display());
+    if let Some(audio) = &f.audio_path {
+        println!(
+            "  áudio: {} ({:.1}s)",
+            audio.display(),
+            audio_secs.unwrap_or_default()
+        );
+    }
+    if let Some(stats) = outcome.stt {
+        let activity = outcome
+            .utterances
+            .iter()
+            .map(|(c, n)| format!("{} {n}", live::label(*c)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        println!(
+            "  transcrição: {} ({} frases) | falas {activity} | reconhecidas {} de {} (sem resultado no prazo: {}, erros: {})",
+            f.transcript_txt_path.display(),
+            outcome.segments_saved,
+            stats.finals,
+            stats.submitted,
+            stats.timeouts,
+            stats.provider_errors
+        );
+    }
+    if let Some(i) = &outcome.ingest {
+        if i.dropped_frames > 0 || i.gap_filled_ms > 0 {
+            println!(
+                "  captura: {} frames descartados, {} ms de lacunas preenchidas com silêncio",
+                i.dropped_frames, i.gap_filled_ms
+            );
+        }
+    }
+    for w in &outcome.warnings {
+        println!("  ⚠ {w}");
+    }
+    Ok(())
+}
