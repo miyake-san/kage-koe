@@ -230,7 +230,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     h.started_at.format("%Y-%m-%d %H:%M"),
                     h.title,
                     at,
-                    h.snippet,
+                    // O trecho pode atravessar linhas da transcrição; numa linha só, fica alinhado.
+                    h.snippet.split_whitespace().collect::<Vec<_>>().join(" "),
                     h.dir_path.display()
                 );
             }
