@@ -69,7 +69,11 @@ pub struct VadConfig {
 pub type SileroVadConfig = VadConfig;
 
 impl VadConfig {
-    /// Reuniões: tolera pausas de respiração e frases longas (RFC 07 §1.2.3).
+    /// Reuniões: tolera pausas de respiração (RFC 07 §1.2.3).
+    ///
+    /// `max_segment_ms` de 10 s (era 25 s, decisão de 2026-12-10): a transcrição ao vivo só sai no
+    /// fim de cada segmento, e fala contínua (alguém explicando, um vídeo) demorava até ~25 s para
+    /// aparecer. O corte não perde áudio; no pior caso parte uma frase longa em duas.
     pub fn meeting_default() -> Self {
         Self {
             sample_rate_hz: 16_000,
@@ -78,7 +82,7 @@ impl VadConfig {
             pre_roll_ms: 300,
             min_speech_ms: 250,
             min_silence_ms: 700,
-            max_segment_ms: 25_000,
+            max_segment_ms: 10_000,
         }
     }
 
@@ -528,7 +532,7 @@ mod tests {
                 m.min_silence_ms,
                 m.max_segment_ms
             ),
-            (300, 250, 700, 25_000)
+            (300, 250, 700, 10_000)
         );
         let d = VadConfig::dictation_default();
         assert_eq!(

@@ -3,7 +3,7 @@
 //! O VAD (`kage-core-vad`) decide quando uma fala começa e termina; o [`LiveTranscriber`] abre uma
 //! "utterance" no reconhecedor ao confirmar a fala, envia o áudio ao vivo (legendas parciais) e a
 //! fecha no hangover de silêncio (texto final). Isso:
-//! - respeita o limite de ~60 s do `SFSpeechRecognizer` (o segmento máximo é 25 s);
+//! - respeita o limite de ~60 s do `SFSpeechRecognizer` (o segmento máximo de reunião é 10 s);
 //! - alinha o texto final às frases, com timestamps da trilha da sessão;
 //! - serve igual para provedores de nuvem (Deepgram, OpenAI Realtime, Gemini Live), que só
 //!   precisam implementar [`StreamingSttSession`].
