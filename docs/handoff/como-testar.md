@@ -113,13 +113,15 @@ A linha inicial mostra `VAD: Silero v5` quando ele está ativo. O teste automát
 `cargo test -p kage-core-vad --features silero -- --ignored`.
 
 ### 2f. Sessão de verdade (`kage-core record`)
-O mesmo pipeline do `live_probe`, mas salvando uma sessão no workspace (pasta + índice SQLite). Use um workspace descartável:
+O mesmo pipeline do `live_probe`, mas salvando uma sessão no workspace (pasta + índice SQLite). Use um workspace descartável e rode os outros comandos (`sessions`, `search`, `doctor`) **no mesmo terminal**, para o `export` valer:
 ```bash
 export KAGE_KOE_DATA_DIR="$HOME/kage-teste"
 cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Teste record"
-# Ctrl+C para encerrar. Opções: --duration 60, --mic-only, --mic <auto|default|UID>, --lang en-US,
-# --pid <PID> (só o áudio de um app), --tag <tag>, --no-transcribe, --json
 ```
+Ctrl+C encerra. Opções: `--duration 60`, `--mic-only`, `--mic <auto|default|UID>`, `--lang en-US`, `--pid <PID>` (só o áudio de um app), `--tag <tag>`, `--no-transcribe`, `--json`.
+
+> Os blocos deste guia não têm comentários `#` porque o zsh interativo, por padrão, não os aceita (`parse error near ')'`). Para aceitar: `setopt interactivecomments` (ou no `~/.zshrc`).
+
 O binário é `kage-core`: as permissões são pedidas em nome dele (não do `live_probe`), então o macOS pergunta de novo na primeira vez.
 
 **O que conferir:**

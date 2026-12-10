@@ -19,21 +19,23 @@ O último problema encontrado: com os dois canais falando juntos, o Apple Speech
 
 **Novo nesta sessão:** o `kage-core record` existe (orquestrador `kage_core_cli::recording` + subcomando). Passa em 4 testes sem hardware (backend mock + STT falso), mas **ainda não rodou em hardware**. Ele usa a mesma fila do `live_probe`, então os testes abaixo valem para os dois.
 
-**1º passo: pedir ao mantenedor estes testes** (no terminal dele; eles disparam prompts de permissão do macOS, então um agente não deve rodá-los). Detalhes em [`como-testar.md`](como-testar.md) §2d/§2e/§2f.
+**1º passo: pedir ao mantenedor os testes do `record`** (no terminal dele; eles disparam prompts de permissão do macOS, então um agente não deve rodá-los). O `live_probe` com dois canais já passou (rodada 9). Detalhes em [`como-testar.md`](como-testar.md) §2f.
+
+**(c) Sessão de verdade.** Fale e toque um vídeo; Ctrl+C encerra. Depois, no mesmo terminal, rode `sessions` e `search` com uma palavra dita:
 ```bash
-# a) Lote, sobre a gravação da rodada em que falas se perderam (rodada 8):
-cargo run -p kage-core-cli --features macos-live --example batch_transcribe -- /var/folders/m0/wrtgh8vj6r91k_rbfq8_2h8h0000gp/T/kage-live-probe-1796664009/audio.wav pt-BR
-# b) Ao vivo, de preferência com fone, falando com um vídeo tocando:
-cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
-```
-```bash
-# c) A sessão de verdade, num workspace descartável (Ctrl+C encerra):
 export KAGE_KOE_DATA_DIR="$HOME/kage-teste"
 cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Teste record"
 cargo run -p kage-core-cli -- sessions
-# d) Crash (DoD): durante um record, `pkill -9 -f "kage-core record"`; após 30 s, `kage-core doctor`.
+cargo run -p kage-core-cli -- search palavra
 ```
-Critério: em (b), `reconhecidas N de M` com **N = M**, 0 sem resultado no prazo e 0 erros; linhas `Remoto:` com a fala do vídeo. Em (a), bem mais que as 9 frases da rodada 8, separadas em Você/Remoto. A pasta em `/var/folders/…/T/` é temporária: se sumiu, rode (b) e use o comando de lote que ele imprime no fim. Em (c), o mesmo critério de (b), mais `✓ Sessão salva` com `audio.flac` e a sessão `completed` em `sessions`. Em (d), `doctor` repara 1 `.part` e fecha 1 sessão como `recovered`.
+**(d) Crash (DoD).** Inicie outro `record` (mesmo `export`), fale ~20 s e, em outro terminal, mate o processo. Espere 30 s e rode `doctor` e `sessions` no primeiro:
+```bash
+pkill -9 -f "kage-core record"
+cargo run -p kage-core-cli -- doctor
+```
+Critério: em (c), `reconhecidas N de M` com **N = M**, 0 sem resultado no prazo e 0 erros, `✓ Sessão salva` com `audio.flac`, a sessão `completed` em `sessions` e encontrada pelo `search`. Em (d), `doctor` repara 1 `.part` e fecha 1 sessão como `recovered`.
+
+> **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
 
 **2º passo, se os testes passarem: `kage-core transcribe <arquivo>`** (a partir do `batch_transcribe`), depois `kage-core models`. Com isso, o DoD do Marco 0 está a um passo (falta validar a troca de saída durante a captura, §4.0).
 - **Como o `record` foi montado** (para reaproveitar no `transcribe` e no app do Marco 1):
@@ -65,20 +67,24 @@ Critério: em (b), `reconhecidas N de M` com **N = M**, 0 sem resultado no prazo
 
 > Guia completo de testes (automáticos, em hardware e CLI), com o que conferir em cada um: **[`como-testar.md`](como-testar.md)**.
 
+Automáticos, sem prompt de permissão. Todos devem ficar verdes; o `verify-boundaries` termina em `verify-boundaries: OK`, e o teste de áudio lista os microfones:
 ```bash
-git switch miyake-san/chore-rust-workspace-setup && git pull
-cargo test --workspace                      # deve ficar verde
-./scripts/verify-boundaries.sh              # deve terminar em "verify-boundaries: OK"
+git switch miyake-san/chore-rust-workspace-setup
+git pull
+cargo test --workspace
+./scripts/verify-boundaries.sh
 swift build --package-path native/macos-bridge
-cargo test -p kage-core-audio --features macos-process-tap   # só macOS (lista os microfones, sem TCC)
+cargo test -p kage-core-audio --features macos-process-tap
+cargo test -p kage-core-stt --features macos-apple-speech
+cargo run -p kage-core-cli --example tcc_check
+```
 
-cargo test -p kage-core-stt --features macos-apple-speech  # ponte de fala (sem prompt)
-cargo run -p kage-core-cli --example tcc_check               # identidade TCC (sem prompt)
-
-# Testes manuais em hardware (disparam TCC; rodam no terminal do mantenedor, não em agente):
-cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 15 [auto|default|<UID>]
-cargo run -p kage-core-cli --features macos-live --example live_probe -- 60 [pt-BR] [auto|default|<UID>]
-cargo run -p kage-core-cli --features macos-live --example batch_transcribe -- <audio.wav> [pt-BR]
+Manuais em hardware (disparam TCC; rodam no terminal do mantenedor, não em agente). Argumentos opcionais: microfone `auto|default|<UID>` e idioma `pt-BR`:
+```bash
+cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 15
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
+cargo run -p kage-core-cli --features macos-live --example batch_transcribe -- <audio.wav> pt-BR
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Teste"
 ```
 
 Leitura mínima, nesta ordem:
