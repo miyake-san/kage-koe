@@ -29,7 +29,7 @@ fn transcription(
     live::ensure_speech_ready(&args.lang)?;
     let channels = recording::channels_for(mode);
     let (tx, rx) = std::sync::mpsc::channel();
-    let recognizer = live::apple_sequential(&args.lang, channels, tx)
+    let recognizer = live::apple_sequential(&args.lang, channels, true, tx)
         .map_err(|e| format!("Apple Speech: {e}"))?;
     let vad = VadConfig::meeting_default();
     let mut vad_name = "";
@@ -60,11 +60,21 @@ fn clear_line() {
     let _ = std::io::stdout().flush();
 }
 
-fn show(p: &Pumped, quiet: bool) {
+/// Legenda parcial da fala em andamento (canal, texto), mostrada na linha de status.
+type Caption = Option<(AudioChannelSource, String)>;
+
+fn show(p: &Pumped, quiet: bool, caption: &mut Caption) {
     if quiet {
         return;
     }
+    if let Some((channel, text)) = p.partials.last() {
+        *caption = Some((*channel, text.clone()));
+    }
     for s in &p.segments {
+        // A frase final substitui a legenda parcial do mesmo canal.
+        if caption.as_ref().is_some_and(|(c, _)| *c == s.channel) {
+            *caption = None;
+        }
         clear_line();
         println!(
             "[{}] {}: {}",
@@ -105,7 +115,16 @@ fn show_bus(events: &mut tokio::sync::broadcast::Receiver<CoreEvent>, quiet: boo
     }
 }
 
-fn status_line(rec: &ActiveRecording, elapsed: Duration) {
+fn status_line(rec: &ActiveRecording, elapsed: Duration, caption: &Caption) {
+    let clock = format!("⏺ {}", live::clock(elapsed.as_millis() as u64));
+    if let Some((channel, text)) = caption {
+        let prefix = format!("{clock}  {}: ", live::label(*channel));
+        let room = live::terminal_width().saturating_sub(prefix.chars().count() + 1);
+        clear_line();
+        print!("{prefix}{}", live::tail(text, room));
+        let _ = std::io::stdout().flush();
+        return;
+    }
     let activity = rec.activity();
     let speaking: Vec<&str> = [
         AudioChannelSource::LocalMic,
@@ -116,7 +135,7 @@ fn status_line(rec: &ActiveRecording, elapsed: Duration) {
     .map(live::label)
     .collect();
     clear_line();
-    print!("⏺ {}", live::clock(elapsed.as_millis() as u64));
+    print!("{clock}");
     if !speaking.is_empty() {
         print!("  ● {} falando…", speaking.join(" + "));
     }
@@ -201,20 +220,21 @@ pub async fn run(
 
     let started = Instant::now();
     let deadline = args.duration.map(|s| started + Duration::from_secs(s));
-    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut caption: Caption = None;
     loop {
         tokio::select! {
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
             _ = tick.tick() => {
                 let p = rec.pump().await;
-                show(&p, json);
+                show(&p, json, &mut caption);
                 show_bus(&mut events, json);
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
                 }
                 if !json {
-                    status_line(&rec, started.elapsed());
+                    status_line(&rec, started.elapsed(), &caption);
                 }
             }
         }
@@ -231,7 +251,7 @@ pub async fn run(
         print!("  … encerrando: fechando o áudio e terminando as últimas frases");
         let _ = std::io::stdout().flush();
     }
-    let outcome = rec.stop(|p| show(p, json)).await?;
+    let outcome = rec.stop(|p| show(p, json, &mut caption)).await?;
     show_bus(&mut events, json);
 
     let f = &outcome.finalized;
@@ -254,6 +274,7 @@ pub async fn run(
                 "stt": outcome.stt.map(|s| serde_json::json!({
                     "submitted": s.submitted,
                     "finals": s.finals,
+                    "live": s.live,
                     "timeouts": s.timeouts,
                     "provider_errors": s.provider_errors,
                 })),
@@ -281,11 +302,12 @@ pub async fn run(
             .collect::<Vec<_>>()
             .join(" · ");
         println!(
-            "  transcrição: {} ({} frases) | falas {activity} | reconhecidas {} de {} (sem resultado no prazo: {}, erros: {})",
+            "  transcrição: {} ({} frases) | falas {activity} | reconhecidas {} de {}, {} ao vivo (sem resultado no prazo: {}, erros: {})",
             f.transcript_txt_path.display(),
             outcome.segments_saved,
             stats.finals,
             stats.submitted,
+            stats.live,
             stats.timeouts,
             stats.provider_errors
         );

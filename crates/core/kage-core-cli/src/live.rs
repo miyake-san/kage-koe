@@ -84,18 +84,21 @@ pub fn ensure_speech_ready(locale: &str) -> Result<(), String> {
 
 /// Fila única de reconhecimento Apple Speech para os canais pedidos (uma fala por vez: o
 /// `SFSpeechRecognizer` cancela tarefas concorrentes no mesmo processo).
+///
+/// `partials`: legendas parciais enquanto a pessoa fala (útil ao vivo, com `begin`/`push`/`end`);
+/// em lote (`submit`), só o final importa.
 pub fn apple_sequential(
     locale: &str,
     channels: &[AudioChannelSource],
+    partials: bool,
     output: Sender<SttStreamEvent>,
 ) -> Result<SequentialRecognizer, ProviderFailure> {
     let (results_tx, results_rx) = channel();
     let mut sessions = HashMap::new();
     for &ch in channels {
-        // Sem parciais: cada fala chega inteira, então só o resultado final importa.
         sessions.insert(
             ch,
-            AppleSpeechSession::new(locale, ch, &[], false, results_tx.clone())?,
+            AppleSpeechSession::new(locale, ch, &[], partials, results_tx.clone())?,
         );
     }
     Ok(SequentialRecognizer::spawn(sessions, results_rx, output))
@@ -122,6 +125,30 @@ pub fn format_line(ev: &SttStreamEvent) -> String {
         label(ev.channel),
         ev.text.trim()
     )
+}
+
+/// Largura do terminal. Uma linha de status que quebra não é apagada pelo `\r`.
+pub fn terminal_width() -> usize {
+    // SAFETY: TIOCGWINSZ só preenche a struct `winsize` passada.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    if ok && ws.ws_col > 0 {
+        usize::from(ws.ws_col)
+    } else {
+        100
+    }
+}
+
+/// Os últimos `max` caracteres de `text` (o fim da legenda é o que importa), com `…` se cortou.
+pub fn tail(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.trim().chars().collect();
+    if chars.len() <= max {
+        return chars.into_iter().collect();
+    }
+    let keep = max.saturating_sub(1);
+    std::iter::once('…')
+        .chain(chars[chars.len() - keep..].iter().copied())
+        .collect()
 }
 
 pub fn is_error(ev: &SttStreamEvent) -> bool {

@@ -119,14 +119,17 @@ impl SegmentingSink {
         let (speaking, utterances) = self.activity.slots(channel);
         for event in events {
             match event {
-                SegmentEvent::Started { .. } => {
+                // Ao vivo quando o reconhecedor está livre (parciais enquanto a pessoa fala);
+                // senão a fila guarda o áudio até chegar a vez.
+                SegmentEvent::Started { start_ms, samples } => {
                     speaking.store(true, Ordering::Relaxed);
                     utterances.fetch_add(1, Ordering::Relaxed);
+                    self.recognizer.begin(channel, start_ms, samples);
                 }
-                SegmentEvent::Continued { .. } => {}
+                SegmentEvent::Continued { samples } => self.recognizer.push(channel, samples),
                 SegmentEvent::Ended { chunk } => {
                     speaking.store(false, Ordering::Relaxed);
-                    self.recognizer.submit(chunk);
+                    self.recognizer.end(chunk);
                 }
             }
         }
@@ -166,6 +169,8 @@ impl Drop for SegmentingSink {
 pub struct Pumped {
     /// Frases finais novas (já gravadas no índice, salvo `storage_error`).
     pub segments: Vec<TranscriptSegment>,
+    /// Legendas parciais (hipóteses da fala em andamento), na ordem de chegada; não são gravadas.
+    pub partials: Vec<(AudioChannelSource, String)>,
     /// Erros devolvidos pelo provedor (`[erro …]`), por canal.
     pub provider_errors: Vec<(AudioChannelSource, String)>,
     /// Falha ao gravar no índice; os segmentos ficam pendentes e são tentados de novo.
@@ -324,6 +329,9 @@ impl ActiveRecording {
         if let Some(rx) = &self.stt_events {
             while let Ok(ev) = rx.try_recv() {
                 if !ev.is_final {
+                    if !ev.text.trim().is_empty() {
+                        out.partials.push((ev.channel, ev.text));
+                    }
                     continue;
                 }
                 if ev.is_error() {
@@ -658,6 +666,7 @@ mod tests {
         assert_eq!(outcome.finalized.segment_count, 2);
         let stt = outcome.stt.unwrap();
         assert_eq!((stt.submitted, stt.finals, stt.timeouts), (2, 2, 0));
+        assert!(stt.live >= 1, "a primeira fala sai ao vivo: {stt:?}");
         assert_eq!(
             outcome.utterances,
             [
@@ -758,12 +767,15 @@ mod tests {
             .await
             .unwrap();
 
+        // A fala ao vivo falha e é refeita inteira uma vez; as duas tentativas falham.
         assert_eq!(outcome.segments_saved, 0);
-        assert_eq!(outcome.stt.unwrap().provider_errors, 1);
+        let stt = outcome.stt.unwrap();
+        assert_eq!((stt.submitted, stt.live, stt.provider_errors), (2, 1, 2));
         let errors = errors.into_inner().unwrap();
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].0, AudioChannelSource::LocalMic);
-        assert!(errors[0].1.contains("301"));
+        assert_eq!(errors.len(), 2);
+        assert!(errors
+            .iter()
+            .all(|(ch, text)| *ch == AudioChannelSource::LocalMic && text.contains("301")));
     }
 
     #[tokio::test]

@@ -3,11 +3,11 @@
 //! ```bash
 //! cargo run -p kage-core-cli --features macos-live --example live_probe -- 60 [pt-BR] [auto|default|<UID>]
 //! ```
-//! - Mostra `● Você falando…` / `● Remoto falando…` enquanto o VAD detecta fala e imprime cada
-//!   frase como `[mm:ss] Você: …` (microfone) ou `[mm:ss] Remoto: …` (áudio do sistema) ~1–2 s
+//! - Mostra a legenda parcial (`  Você: …`) enquanto a pessoa fala, quando o reconhecedor está livre,
+//!   e imprime cada frase como `[mm:ss] Você: …` (microfone) ou `[mm:ss] Remoto: …` (sistema) logo
 //!   depois do fim dela.
-//! - Uma fala por vez no reconhecedor (`SequentialRecognizer`): o SFSpeechRecognizer on-device
-//!   cancelava tarefas concorrentes (erro 301) quando os dois canais falavam juntos.
+//! - Uma tarefa por vez no reconhecedor (`SequentialRecognizer`, "ao vivo quando livre"): o
+//!   SFSpeechRecognizer cancelava tarefas concorrentes (erro 301); a fala sobreposta espera a vez.
 //! - Grava `audio.wav` (esquerda = mic, direita = sistema) e `transcript.txt` numa pasta
 //!   temporária. Para comparar, rode depois o `batch_transcribe` sobre esse `audio.wav`.
 
@@ -61,7 +61,7 @@ impl LiveSink {
     fn handle(&self, events: Vec<SegmentEvent>, channel: AudioChannelSource) {
         for event in events {
             match event {
-                SegmentEvent::Started { .. } => {
+                SegmentEvent::Started { start_ms, samples } => {
                     if let Ok(mut l) = self.levels.lock() {
                         if channel == AudioChannelSource::LocalMic {
                             l.mic_utterances += 1;
@@ -71,9 +71,10 @@ impl LiveSink {
                     }
                     print!("\x1b[2K\r  ● {} falando…", live::label(channel));
                     let _ = std::io::stdout().flush();
+                    self.recognizer.begin(channel, start_ms, samples);
                 }
-                SegmentEvent::Continued { .. } => {}
-                SegmentEvent::Ended { chunk } => self.recognizer.submit(chunk),
+                SegmentEvent::Continued { samples } => self.recognizer.push(channel, samples),
+                SegmentEvent::Ended { chunk } => self.recognizer.end(chunk),
             }
         }
     }
@@ -114,6 +115,11 @@ impl Drop for LiveSink {
 fn drain(rx: &Receiver<SttStreamEvent>, finals: &mut Vec<SttStreamEvent>, errors: &mut u64) {
     while let Ok(ev) = rx.try_recv() {
         if !ev.is_final {
+            // Legenda parcial da fala em andamento, reescrita no lugar.
+            let prefix = format!("  {}: ", live::label(ev.channel));
+            let room = live::terminal_width().saturating_sub(prefix.chars().count() + 1);
+            print!("\x1b[2K\r{prefix}{}", live::tail(&ev.text, room));
+            let _ = std::io::stdout().flush();
             continue;
         }
         if live::is_error(&ev) {
@@ -156,7 +162,7 @@ fn main() {
         AudioChannelSource::SystemAudio,
     ];
     let recognizer = Arc::new(
-        live::apple_sequential(&locale, &channels, tx)
+        live::apple_sequential(&locale, &channels, true, tx)
             .unwrap_or_else(|e| panic!("Apple Speech: {e}")),
     );
     let (mic_vad, vad_name) = live::make_vad(&config);
@@ -212,7 +218,7 @@ fn main() {
         )
         .expect("falha ao iniciar a captura");
 
-    println!("Transcrevendo ao vivo por {secs}s ({locale}, VAD: {vad_name}, uma fala por vez). Fale e toque algum áudio…\n");
+    println!("Transcrevendo ao vivo por {secs}s ({locale}, VAD: {vad_name}, ao vivo quando livre). Fale e toque algum áudio…\n");
     let (mut finals, mut errors) = (Vec::new(), 0u64);
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
@@ -237,12 +243,13 @@ fn main() {
     }
     let l = levels.lock().unwrap();
     println!(
-        "\n✓ {} frases | falas detectadas: Você {} · Remoto {} | reconhecidas {} de {} (sem resultado no prazo: {}, erros: {})",
+        "\n✓ {} frases | falas detectadas: Você {} · Remoto {} | reconhecidas {} de {}, {} ao vivo (sem resultado no prazo: {}, erros: {})",
         finals.len(),
         l.mic_utterances,
         l.system_utterances,
         stats.finals,
         stats.submitted,
+        stats.live,
         stats.timeouts,
         stats.provider_errors.max(errors)
     );

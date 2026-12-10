@@ -1,4 +1,4 @@
-# Como testar o kage-koe (estado de 2026-12-07)
+# Como testar o kage-koe (estado de 2026-12-10)
 
 Há três níveis de teste. Os níveis 1 e 3 rodam em qualquer lugar; o nível 2 usa o microfone e o áudio do Mac, então **precisa rodar no seu terminal** (dispara pedidos de permissão do macOS na primeira vez e não funciona dentro de um agente).
 
@@ -91,9 +91,9 @@ Argumentos opcionais: idioma (padrão `pt-BR`) e microfone (como no `record_prob
 **Na primeira vez:** o macOS pede as permissões de **Reconhecimento de Fala**, **Microfone** e **Gravação de Áudio do Sistema** em nome de `live_probe` (não do terminal); aceite as três. Enquanto não houver assinatura persistente (ADR-0003), cada recompilação pode pedir de novo. Se o idioma não tiver o modelo on-device, o probe avisa: instale em *Ajustes › Teclado › Ditado* (ative o Ditado e adicione o idioma).
 
 **O que conferir:**
-1. Enquanto alguém fala, aparece `● Você falando…` ou `● Remoto falando…`. Não há legenda parcial: o reconhecedor processa uma fala por vez, porque com dois canais simultâneos o macOS cancelava frases.
-2. ~1–2 s depois do fim de cada frase, aparece `[mm:ss] Você: …` (sua voz) ou `[mm:ss] Remoto: …` (áudio do sistema; um vídeo do YouTube serve para testar).
-3. No fim: `reconhecidas N de M` deve ter **N = M**, com 0 sem resultado no prazo e 0 erros, mais os níveis de cada canal e os caminhos de `audio.wav` e `transcript.txt`.
+1. Enquanto alguém fala e o reconhecedor está livre ("ao vivo quando livre"), aparece a legenda parcial ao vivo (`Você: …` / `Remoto: …`); se outro canal já estiver sendo reconhecido, a fala aguarda na fila (`● … falando…`) porque o macOS cancela tarefas concorrentes.
+2. Logo depois do fim de cada frase (ou a cada 10 s em fala contínua, `aa924ce`), aparece `[mm:ss] Você: …` (sua voz) ou `[mm:ss] Remoto: …` (áudio do sistema; um vídeo do YouTube serve para testar).
+3. No fim: `reconhecidas N de M, K ao vivo` deve ter **N = M**, com 0 sem resultado no prazo e 0 erros (em conversa por turnos, K perto de M), mais os níveis de cada canal e os caminhos de `audio.wav` e `transcript.txt`.
 4. Com fone, sua voz fica só em "Você"; sem fone, o microfone também capta o vídeo pelos alto-falantes e parte dele aparece como "Você".
 
 ### 2e. Transcrição em lote por canal (`batch_transcribe`)
@@ -125,7 +125,7 @@ Ctrl+C encerra. Opções: `--duration 60`, `--mic-only`, `--mic <auto|default|UI
 O binário é `kage-core`: as permissões são pedidas em nome dele (não do `live_probe`), então o macOS pergunta de novo na primeira vez.
 
 **O que conferir:**
-1. As frases aparecem como no `live_probe`, e a linha de status mostra `⏺ mm:ss` e quem está falando.
+1. As frases aparecem como no `live_probe`, e a linha de status mostra `⏺ mm:ss` com a legenda parcial ao vivo (`Você: …` / `Remoto: …`) quando o reconhecedor está livre, ou `● … falando…`.
 2. Depois do Ctrl+C: `… encerrando`, e então `✓ Sessão salva em …/recordings/…` com `audio.flac`, `transcript.txt` e `reconhecidas N de M` (**N = M**).
 3. `cargo run -p kage-core-cli -- sessions` lista a sessão como `completed`, com o número de segmentos; `cargo run -p kage-core-cli -- search <palavra dita>` a encontra, mesmo sem acento.
 4. Sem permissão de fala (ou com `--no-transcribe`), o áudio é gravado do mesmo jeito, com o aviso `transcrição desligada`.

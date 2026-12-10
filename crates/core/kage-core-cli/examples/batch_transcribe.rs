@@ -83,7 +83,7 @@ fn main() {
         .collect();
 
     let (tx, rx) = channel::<SttStreamEvent>();
-    let recognizer = live::apple_sequential(&locale, &channels, tx)
+    let recognizer = live::apple_sequential(&locale, &channels, false, tx)
         .unwrap_or_else(|e| panic!("Apple Speech: {e}"));
     let audio_secs = format.frames() as f64 / f64::from(format.sample_rate_hz);
     println!(

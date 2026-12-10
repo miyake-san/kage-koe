@@ -3,43 +3,38 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-07 · **Branch:** `miyake-san/chore-rust-workspace-setup` (publicada em `origin`, último commit de código `8946d31`)
+> - **Atualizado em:** 2026-12-10 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit `aa924ce`; `origin` em `58405b8`)
 
 ---
 
 ## ▶ Comece aqui (nova sessão)
 
-**Onde estamos (2026-12-07):** Marco 0, fatia 4. Já funcionam em hardware real (MacBook Pro, macOS 26.6):
+**Onde estamos (2026-12-10):** Marco 0, fatia 4. Já funcionam em hardware real (MacBook Pro, macOS 26.6):
 - captura dual-track (mic + áudio do sistema via Process Tap), inclusive com fone Bluetooth;
 - gravação à prova de crash, convertida para FLAC verificado;
-- VAD por canal;
-- transcrição on-device com Apple Speech em pt-BR.
+- VAD por canal (**Silero v5** e energia, com `max_segment_ms = 10 s` em reunião desde `aa924ce`);
+- transcrição on-device com Apple Speech em pt-BR (`SequentialRecognizer`);
+- `kage-core record` + `status` / `sessions` / `search` / `doctor` sobre sessões reais.
 
 O último problema encontrado: com os dois canais falando juntos, o Apple Speech cancelava falas (`erro 301`). Ele foi corrigido com uma **fila sequencial** (`2e1aca3`), **validada em hardware em 2026-12-10** (rodada 9: 5 de 5 reconhecidas, 0 erros, com voz e vídeo).
 
 **Novo nesta sessão:** o `kage-core record` existe (orquestrador `kage_core_cli::recording` + subcomando) e **gravou uma sessão real em 2026-12-10** (rodada 10: 44,6 s em FLAC, 2 de 2 reconhecidas, 0 erros). `status`/`sessions`/`search`/`doctor` conferidos sobre as sessões reais (`search voce` acha `[você]`, com o instante da frase). Falta o teste de crash (d). O Silero não carregava porque o `fetch-vad-assets.sh` copiava o arquivo de símbolos (dSYM) em vez da dylib; com o script corrigido, ele foi **validado em hardware** (rodada 11).
 
-**Latência (requisito do mantenedor, 2026-12-10):** a transcrição precisa ser rápida o bastante para responder perguntas ao vivo (ex.: entrevista). Hoje o texto só sai depois que a fala termina (fila sequencial, sem parciais), e fala contínua só fecha em 25 s. Decisão: **(A) feita** (`max_segment_ms` de reunião 25 s → 10 s); **(B) é a próxima fatia**: "ao vivo quando livre": a fala começa a ser reconhecida em streaming, com parciais, assim que o VAD a confirma, se o reconhecedor estiver livre; só a fala do outro canal, se houver sobreposição, espera na fila. Como numa conversa as pessoas costumam falar em turnos, quase toda fala teria legenda parcial.
+**Latência (requisito do mantenedor, 2026-12-10):** a transcrição precisa ser rápida o bastante para responder perguntas ao vivo (ex.: entrevista). Decisão: **(A) feita** (`max_segment_ms` de reunião 25 s → 10 s em `aa924ce`); **(B) implementada na árvore de trabalho** ("ao vivo quando livre": `SequentialRecognizer::begin`/`push`/`end`, parciais ao vivo em `live_probe` e `kage-core record` quando o reconhecedor está livre; só o outro canal, se houver sobreposição, espera na fila — se uma fala ao vivo falhar, é refeita inteira na fila). Falta validar em hardware junto com o teste de crash (d).
 
-**1º passo: pedir ao mantenedor os testes que faltam** (no terminal dele; eles disparam prompts de permissão do macOS, então um agente não deve rodá-los). Detalhes em [`como-testar.md`](como-testar.md) §2e/§2f.
-
-**(c) Sessão de verdade.** Fale e toque um vídeo; Ctrl+C encerra. Depois, no mesmo terminal, rode `sessions` e `search` com uma palavra dita:
-```bash
-export KAGE_KOE_DATA_DIR="$HOME/kage-teste"
-cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Teste record"
-cargo run -p kage-core-cli -- sessions
-cargo run -p kage-core-cli -- search palavra
-```
-**(d) Crash (DoD).** Inicie outro `record` (mesmo `export`), fale ~20 s e, em outro terminal, mate o processo. Espere 30 s e rode `doctor` e `sessions` no primeiro:
+**1º passo: pedir ao mantenedor os testes que faltam** (no terminal dele; disparam prompts de permissão do macOS, então um agente não deve rodá-los). Detalhes em [`como-testar.md`](como-testar.md) §2f:
+- **(c) Sessão de verdade (`kage-core record` + `sessions`/`search`):** ✅ validado no fluxo de fila (rodada 10/10a, `audio.flac` + `completed` + busca FTS5). Vale rodar 1 sessão rápida com fala contínua + alternância para confirmar **em hardware** as **parciais ao vivo** (decisão B) e o **corte de 10 s** (`aa924ce`).
+- **(d) Crash (DoD):** inicie um `record` (com `export KAGE_KOE_DATA_DIR="$HOME/kage-teste"`), fale ~20 s e, em outro terminal, mate o processo. Espere 30 s e rode `doctor` e `sessions` no primeiro:
 ```bash
 pkill -9 -f "kage-core record"
 cargo run -p kage-core-cli -- doctor
+cargo run -p kage-core-cli -- sessions
 ```
-Critério: em (c), `reconhecidas N de M` com **N = M**, 0 sem resultado no prazo e 0 erros, `✓ Sessão salva` com `audio.flac`, a sessão `completed` em `sessions` e encontrada pelo `search`. Em (d), `doctor` repara 1 `.part` e fecha 1 sessão como `recovered`.
+Critério em (d): `doctor` repara 1 `.part` e fecha 1 sessão como `recovered` com `>= 90%` do áudio.
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
 
-**2º passo, se os testes passarem: `kage-core transcribe <arquivo>`** (a partir do `batch_transcribe`), depois `kage-core models`. Com isso, o DoD do Marco 0 está a um passo (falta validar a troca de saída durante a captura, §4.0).
+**2º passo, após validar (B) e (d): `kage-core transcribe <arquivo>`** (a partir do `batch_transcribe`) e `kage-core models`. Com isso + troca de saída em §4.0, fecha o DoD do Marco 0.
 - **Como o `record` foi montado** (para reaproveitar no `transcribe` e no app do Marco 1):
   - `kage_core_cli::recording` (lib, sem dependência de SO): `start(store, bus, backend, request, Option<Transcription>)` → `ActiveRecording` com `pump()` (finais → `append_segments` → `TranscriptSegmentReady`) e `stop(on_progress)` (backend → ingestão → `finish()` da fila → `finalize_session` → `SessionCompleted`). Falha do STT nunca para o áudio; sem permissão de fala, grava só o áudio. O `Drop` para a captura se o `stop` não for chamado.
   - `src/record.rs` (só `macos-live`): interface de terminal. `tcc::ensure_responsible_or_exit()` roda no `main` antes do runtime tokio, só para comandos que pedem TCC; SIGINT/SIGTERM encerram com limpeza e um 2º Ctrl+C sai na hora.
@@ -49,7 +44,6 @@ Critério: em (c), `reconhecidas N de M` com **N = M**, 0 sem resultado no prazo
 **Decisões em aberto do mantenedor** (não decida sozinho):
 - **Decisão 4 — identidade TCC das CLIs:** hoje o `Info.plist` usa o `CFBundleIdentifier` provisório `dev.miyake.kagekoe.core`.
 - **Decisões 1–3 da auditoria** (`validation-and-improvements.md` §5): `hud`, diarização, G2P.
-- **Silero:** só roda depois que o mantenedor executar `scripts/fetch-vad-assets.sh`, porque downloads pelo agente foram negados.
 - **Codesign:** a assinatura persistente (`scripts/setup-macos-codesign.sh`, ADR-0003) acabaria com os prompts repetidos a cada rebuild.
 
 **Como trabalhar neste repositório (aprendido nas sessões anteriores):**
@@ -102,7 +96,7 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **Fatias 1–3 concluídas; 4 em andamento** | Captura dual-track, FLAC e Apple Speech (canal do mic) validados em hardware; VAD pronto (Silero aguarda os arquivos); fila sequencial e `kage-core record` implementados e aguardando teste em hardware; faltam `transcribe`/`models` na CLI |
+| **0** — Core headless | 🟡 **Fatias 1–3 concluídas; 4 em andamento** | Captura dual-track, FLAC, Silero v5, `SequentialRecognizer` (Apple Speech pt-BR), `kage-core record` e `status`/`sessions`/`search`/`doctor` validados em hardware (`max_segment_ms = 10 s` em `aa924ce`); faltam teste de crash (d), streaming "ao vivo quando livre", `transcribe`/`models` na CLI e troca de saída (§4.0) |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
 | **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
@@ -137,6 +131,13 @@ Leitura mínima, nesta ordem:
 | `e431e5c` | `live_probe` mostra o nível máximo de cada canal |
 | `2e1aca3` | `SequentialRecognizer` (uma fala por vez), módulo `kage_core_cli::live`, `live_probe` sobre a fila, exemplo `batch_transcribe` |
 | `8946d31` | `kage-core record`: orquestrador `kage_core_cli::recording` (testado com mock), subcomando com Ctrl+C/`--duration`/`--json`, `SttStreamEvent::is_error`, `Box<dyn VoiceActivityDetector>` |
+| `9814754`, `58405b8` | Registro do hash do `record` e seção "Comece aqui" no handoff |
+| `0f4cab8` | Validação da fila sequencial em hardware (rodada 9) |
+| `66ab282` | Blocos de comando sem `#` no handoff (compatível com zsh interativo) |
+| `da22b8b` | Correção em `scripts/fetch-vad-assets.sh`: baixar a `libonnxruntime.dylib` real ignorando `*.dSYM/*` |
+| `abfee12` | `kage-core search`: juntar snippet FTS5 numa única linha; `status`/`sessions`/`search`/`doctor` validados em sessões reais |
+| `9ed9c75` | Silero v5 validado em hardware (rodada 11) + requisito de baixa latência ao vivo |
+| `aa924ce` | `VadConfig::meeting_default().max_segment_ms` reduzido de 25 s para 10 s (decisão de 2026-12-10) + atualização da RFC 07 §1.2.3/§6.1.1 |
 
 ### Histórico da validação em hardware (MacBook Pro, macOS 26.6, Sony WH-1000XM5)
 
@@ -153,7 +154,7 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | 7 · `live_probe` 60 s, só voz | ✅ 11 de 11 frases pt-BR corretas, com parciais ao vivo | — | — |
 | 8 · `live_probe` 60 s, voz + YouTube, sem fone | ✗ VAD com 12 + 8 falas, só 9 frases; `erro 301: Recognition request was canceled` | O SFSpeechRecognizer on-device cancela uma tarefa quando outra abre no mesmo processo | `2e1aca3`: `SequentialRecognizer` (uma fala por vez) + `batch_transcribe` |
 | 9 · `live_probe` 60 s, voz + vídeo (2026-12-10) | ✅ **5 de 5 reconhecidas**, 0 sem resultado no prazo, 0 erros; VAD com 3 + 2 falas; frases `Remoto:` com a fala do vídeo; níveis -17/-10 dBFS. 4 frases impressas (uma fala do mic voltou com texto vazio, descartada) | — | Fila sequencial validada. Observação: fala contínua do vídeo vira poucas falas longas (até 25 s, `max_segment_ms`) |
-| 10 · `kage-core record` 45 s, voz + vídeo (2026-12-10) | ✅ Sessão salva com `audio.flac` (44,6 s), `transcript.txt`, 2 de 2 reconhecidas, 0 erros. ⚠ aviso de 2 s de silêncio no sistema no início (nada tocava ainda); texto do vídeo chegou como **uma** frase longa no fim (~25 s de fala contínua) | Silêncio: o Process Tap entrega zeros quando nada toca, indistinguível de TCC bloqueado. Latência: o segmento só fecha no `max_segment_ms` | Esperado. **Proposta em aberto:** reduzir `max_segment_ms` de reunião (25 s → ~10–12 s) para o texto remoto chegar mais rápido; é preset da RFC 07 §1.2.3, decisão do mantenedor |
+| 10 · `kage-core record` 45 s, voz + vídeo (2026-12-10) | ✅ Sessão salva com `audio.flac` (44,6 s), `transcript.txt`, 2 de 2 reconhecidas, 0 erros. ⚠ aviso de 2 s de silêncio no sistema no início (nada tocava ainda); texto do vídeo chegou como **uma** frase longa no fim (~25 s de fala contínua) | Silêncio: o Process Tap entrega zeros quando nada toca, indistinguível de TCC bloqueado. Latência: o segmento só fecha no `max_segment_ms` | Esperado. ✅ **Resolvido em `aa924ce`:** `max_segment_ms` de reunião reduzido de 25 s para **10 s** (próxima etapa: streaming parcial "ao vivo quando livre") |
 | 10a · `status`/`sessions`/`search`/`doctor` sobre 2 sessões reais (2026-12-10) | ✅ 2 sessões `completed` (9 segmentos); `search vamos` e `search voce` (sem acento) acham a frase com o instante; `doctor` sem nada a reparar. O trecho da busca atravessava linhas da transcrição e quebrava a indentação | O `snippet()` do FTS5 inclui as quebras de linha do texto | A CLI junta o trecho numa linha |
 | 10b · Silero via `fetch-vad-assets.sh` | ✗ `dlopen failed` | O `.tgz` da ONNX Runtime traz `lib/libonnxruntime.1.20.1.dylib` **e** `…dylib.dSYM/Contents/Resources/DWARF/libonnxruntime.1.20.1.dylib` (mesmo nome); o `find` pegou o dSYM (`file`: "dSYM companion file") | Script ignora `*.dSYM/*`, confere com `file` e rebaixa (apagando o `.sha256` errado) quando encontra o dSYM |
 | 11 · `live_probe` 60 s com **Silero v5** (2026-12-10) | ✅ script se corrigiu sozinho (rebaixou a dylib); `VAD: Silero v5`; 6 de 6 reconhecidas, 0 erros, nenhuma fala vazia; teste `--ignored` do Silero verde. ⚠ O mantenedor pediu, falando na gravação: **"preciso dessa transcrição rápida… para responder as perguntas do recrutador"**. A fala remota contínua chegou num bloco só (~25 s) | Sem parciais (fila sequencial) + `max_segment_ms` de 25 s | Ver "Latência" no topo do handoff |
@@ -206,7 +207,7 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | **Não use `AVAudioEngine` para o mic** | Só acessar `engine.inputNode` já abre o mic **padrão** (o HFP do fone) antes de qualquer troca de dispositivo. Além disso, cada engine novo dispara `AVAudioEngineConfigurationChange`; reiniciar nessa notificação gerou um loop de ~7 reinícios/s e 0 frames. O mic agora é um IOProc HAL direto no dispositivo escolhido, o mesmo caminho do tap. | `b33a27e` → correção seguinte |
 | **Relógio do Aggregate Device** | Ancorar o aggregate na saída **padrão** faz a taxa cair para 16 kHz quando o fone entra em HFP (o áudio era rotulado como 48 kHz) e força uma reconstrução, com quebra audível, a cada troca de saída. O aggregate agora é ancorado nos **alto-falantes embutidos** (relógio estável), a taxa é lida do próprio aggregate e o watchdog reconstrói quando a taxa muda. | idem |
 | **TCC não roda em agente** | Executar captura de áudio, Speech, Calendar ou Accessibility dispara prompts na tela do usuário. Agentes devem escrever testes que **não toquem o hardware** e deixar um probe manual (veja `tap_probe.rs`). | — |
-| **Apple Speech não aceita tarefas paralelas** | O `SFSpeechRecognizer` on-device cancela a tarefa em andamento (`erro 301: Recognition request was canceled`) quando outra é aberta no mesmo processo, mesmo em instâncias e canais diferentes. Rodada 8: 20 falas detectadas, só 9 frases. **Use `SequentialRecognizer`** (uma fala por vez); não rode dois `LiveTranscriber` com Apple Speech ao mesmo tempo. Callbacks: o `recognizer.queue` padrão é a main queue, que não roda numa CLI; a ponte usa uma `OperationQueue` própria. | `2e1aca3`, `8f295bc` |
+| **Apple Speech não aceita tarefas paralelas** | O `SFSpeechRecognizer` on-device cancela a tarefa em andamento (`erro 301: Recognition request was canceled`) quando outra é aberta no mesmo processo, mesmo em instâncias e canais diferentes. Rodada 8: 20 falas detectadas, só 9 frases. **Use `SequentialRecognizer`** (uma tarefa por vez; ao vivo com `begin`/`push`/`end`, em lote com `submit`); não rode dois `LiveTranscriber` com Apple Speech ao mesmo tempo. Callbacks: o `recognizer.queue` padrão é a main queue, que não roda numa CLI; a ponte usa uma `OperationQueue` própria. | `2e1aca3`, `8f295bc` |
 | **Vazamento acústico sem fone** | Sem fone, o mic capta o áudio do sistema pelos alto-falantes e a fala remota também aparece como "Você". Correção futura: "bleed gate" da RFC 02 (comparar a energia do mic com a do sistema). | RFC 02 |
 | **Ponte Swift opcional** | `kage-core-audio` (`macos-process-tap`) e `kage-core-stt` (`macos-apple-speech`) só linkam Swift com a feature (o `build.rs` roda `swift build` em `OUT_DIR`). O padrão sem feature mantém `cargo test -p 'kage-core-*'` funcionando em qualquer SO e no CI Linux. As duas bibliotecas estáticas linkam juntas sem conflito de símbolos. | ADR-0004, RFC 07 §6.1.1 |
 | **`KageMacFFI` é C** | Os tipos do ABI ficam em `Sources/KageMacFFI/include/kage_ffi.h`; os protótipos ficam em `native/macos-bridge/include/*.h`. Não declare o protótipo de uma função `@_cdecl` dentro do módulo que o Swift importa (gera conflito de símbolo). Ao mudar o ABI, incremente `KAGE_FFI_ABI_VERSION` **e** `EXPECTED_ABI_VERSION` no Rust. | — |
@@ -237,7 +238,7 @@ O tap entrega frames continuamente (inclusive em silêncio) e o mic está a 48 k
 **Ainda não testado:** a troca de saída durante a captura (alto-falante ↔ AirPods), que deve gerar `evento kind=1`. Repita o probe trocando a saída antes de fechar o Marco 0.
 Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOProc, −6 microfone negado. Se o sistema vier só com silêncio, libere em *Ajustes › Privacidade e Segurança › Gravação de Áudio do Sistema*.
 
-### 4.1 Fatia 3: pipeline lock-free + gravador + VAD (🟡 áudio concluído; falta o VAD)
+### 4.1 Fatia 3: pipeline lock-free + gravador + VAD (✅ concluída e validada em hardware)
 | Item | Status | Arquivos | Notas |
 |---|---|---|---|
 | Anel SPSC | ✅ | `kage-core-audio/src/ring.rs` | `PcmPacket` de 1024 amostras com formato em banda, drop counter atômico e `push_interleaved` RT-safe. |
@@ -252,9 +253,9 @@ Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOPro
 | Auto-recuperação dos streams | ✅ | `KageMacAudio` + `src/ingest.rs` | Watchdog a cada 500 ms: um stream mais de 1,5 s sem frames é reconstruído, com evento `StreamRestarted` (ABI v2). Saltos de mais de 100 ms no relógio do host viram silêncio (`IngestReport.gap_filled_ms`). |
 | Conversão para FLAC | ✅ (`4afe27c`) | `kage-core-storage/src/audio_codec.rs` + `session_store.rs` (`ensure_flac`) | Ao finalizar (e na recuperação, depois do reparo do `.wav.part`): `audio.wav` → `audio.flac` em streaming (`flacenc`), verificado amostra a amostra com `claxon`, e só então o WAV é apagado. É seguro contra crash em qualquer ponto (os dois arquivos presentes, FLAC que não confere). Falha na conversão não é fatal: mantém o WAV e preenche `FinalizedSession.audio_conversion_error`. Ficou no storage, e não no audio: ver RFC 07 §6.1.1. **Validado em hardware (2026-12-07):** gravação real de 31 s, verificada amostra a amostra, com o FLAC em 42% do tamanho do WAV. Desempenho: 0,14 s em release (cerca de 16 s por hora de reunião); em debug, as crates de codec/DSP são compiladas com `opt-level = 3` (`[profile.dev.package.*]` no `Cargo.toml`), o que reduziu de 8,3 s para 0,48 s. |
 | VAD + segmentador | ✅ (2026-12-07) | `crates/core/kage-core-vad` | `SpeechSegmenter` (pré-roll, fala mínima, hangover, corte em `max_segment_ms` sem perder áudio, `push_events` com `Started`/`Continued`/`Ended`), presets da RFC 07 §1.2.3, `EnergyVad` (sem modelo) e `SileroOnnxVad` (feature `silero`, `ort = "=2.0.0-rc.15"` com `load-dynamic` e API 17: qualquer ONNX Runtime ≥ 1.17). |
-| Silero em hardware | ⏳ manual | `scripts/fetch-vad-assets.sh` | O download foi negado ao agente: rode o script (modelo + ONNX Runtime 1.20.1 em `<workspace>/_system/`, SHA-256 fixado na primeira vez) e depois `cargo test -p kage-core-vad --features silero -- --ignored`. **Hardened Runtime:** no app, a dylib vai assinada em `Contents/Frameworks/` (RFC 07 §1.2.1). |
+| Silero em hardware | ✅ validado (2026-12-10, rodada 11) | `scripts/fetch-vad-assets.sh` (`da22b8b`) | Script corrigido para ignorar `*.dSYM/*` e validar a dylib com `file`; `live_probe` com `VAD: Silero v5` (6/6 reconhecidas, 0 erros) e `cargo test -p kage-core-vad --features silero -- --ignored` verde. **Hardened Runtime:** no app, a dylib vai assinada em `Contents/Frameworks/` (RFC 07 §1.2.1). |
 
-**Desvios registrados (RFC 07 §6.1.1):** trait de backend síncrona com `CaptureSinks`, formato em banda nos pacotes e WAV 16-bit estéreo antes do Opus.
+**Desvios registrados (RFC 07 §6.1.1):** trait de backend síncrona com `CaptureSinks`, formato em banda nos pacotes, WAV 16-bit estéreo convertido para FLAC no storage (`§6.1.2`) e `meeting_default().max_segment_ms = 10 s` (`aa924ce`).
 
 **Pronto quando:** o VAD segmenta a fala nos testes com mock e o `record_probe` gera um WAV audível nos dois canais; `clippy`, `verify-boundaries` e `cargo test` (com e sem a feature) estão verdes.
 
@@ -263,14 +264,14 @@ Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOPro
 > **Decisão (RFC 07 §6.1.2):** transcrição em tempo real **por canal** a partir do `AnalysisSink`. A ordem é Apple Speech (on-device) primeiro, depois os provedores de nuvem em streaming: Deepgram/AssemblyAI, OpenAI Realtime e Gemini Live. O disco continua gravando primeiro. Defina já agora a trait de streaming (`StreamingSttSession`: `push_audio` → hipóteses parciais/finais → `TranscriptSegmentReady`), para que os adaptadores de nuvem do Marco 2 só a implementem.
 | Item | Status | Arquivos | Notas |
 |---|---|---|---|
-| Interface de streaming | ✅ | `kage-core-stt/src/streaming.rs` | `StreamingSttSession` (`begin_utterance`/`push_audio`/`end_utterance`), `SttStreamEvent` → `TranscriptSegment`, `LiveTranscriber` (VAD + sessão por canal; falha do provedor nunca para a segmentação). **Uma tarefa por fala**, guiada pelo VAD: legenda parcial ao vivo, texto final no hangover, nunca perto do limite de ~60 s do SFSpeechRecognizer (segmento máximo de 25 s). Os provedores de nuvem do Marco 2 só implementam essa trait. **Atenção:** com Apple Speech, use a `SequentialRecognizer` em vez do `LiveTranscriber` quando houver mais de um canal (ver "Fila sequencial"). O `LiveTranscriber` continua valendo para provedores que aceitam sessões paralelas. |
+| Interface de streaming | ✅ | `kage-core-stt/src/streaming.rs` | `StreamingSttSession` (`begin_utterance`/`push_audio`/`end_utterance`), `SttStreamEvent` → `TranscriptSegment`, `LiveTranscriber` (VAD + sessão por canal; falha do provedor nunca para a segmentação). **Uma tarefa por fala**, guiada pelo VAD: legenda parcial ao vivo, texto final no hangover, nunca perto do limite de ~60 s do SFSpeechRecognizer (segmento máximo de reunião = **10 s** em `aa924ce`). Os provedores de nuvem do Marco 2 só implementam essa trait. **Atenção:** com Apple Speech, use a `SequentialRecognizer` em vez do `LiveTranscriber` quando houver mais de um canal (ver "Fila sequencial"). O `LiveTranscriber` continua valendo para provedores que aceitam sessões paralelas. |
 | `KageMacSpeech` | ✅ validado no canal do mic | `Sources/KageMacSpeech/AppleSpeechEngine.swift`, `include/kage_mac_speech.h`, `KageMacFFI/include/kage_speech_types.h` | `SFSpeechRecognizer` on-device (`requiresOnDeviceRecognition`), callbacks numa `OperationQueue` própria (a main queue não roda numa CLI), nenhum callback após `destroy`. ABI de fala v1, separado do ABI de áudio v3. `.notDetermined` → `NEEDS_AUTHORIZATION` (correção da auditoria). **Falta:** backend `SpeechAnalyzer` (macOS 26, sem limite de duração; exige `AssetInventory`). |
 | Adaptador Rust | ✅ | `kage-core-stt/src/apple.rs` (feature `macos-apple-speech`) | `AppleSpeechSession: StreamingSttSession`, `authorization_status`/`request_authorization`/`check_locale`. Testes sem TCC: ABI, status sem prompt, sessão sem permissão devolve `Auth`. |
 | `__TEXT,__info_plist` | ✅ | `kage-core-cli/build.rs` + `kage-core-cli/macos/Info.plist` | Embutido no `kage-core` e nos exemplos (`launchctl plist __TEXT,__info_plist <bin>` para conferir). `CFBundleIdentifier` **provisório** `dev.miyake.kagekoe.core` até a decisão 4. |
 | Probe ao vivo | ✅ validado com dois canais (2026-12-10) | `kage-core-cli/examples/live_probe.rs` (feature `macos-live`) | Ver `como-testar.md` §2d. **Rodada 3 (fila sequencial, voz + vídeo):** 5 de 5 reconhecidas, 0 erros, `Remoto:` com a fala do vídeo. **Rodada 1 (só mic):** 11 de 11 frases corretas, inclusive nomes próprios, com parciais ao vivo. **Rodada 2 (mic + vídeo do YouTube, sem fone):** o VAD detectou 12 falas no mic e 8 no sistema (níveis -18/-9 dBFS), mas só 9 frases saíram, com um `erro 301: Recognition request was canceled`. **Causa:** o `SFSpeechRecognizer` on-device cancela a tarefa em andamento quando outra é aberta no mesmo processo, então dois canais falando juntos perdem falas. **Correção:** `SequentialRecognizer` (uma fala por vez, finais em ~1–2 s, sem parciais) + `batch_transcribe` para comparar com o lote por canal. Sem fone, o mic também capta o vídeo pelos alto-falantes (vazamento; "bleed gate" da RFC 02 fica para depois). Pausas de ~0,7 s partem frases longas. |
-| Fila sequencial | ✅ (validada em hardware, 2026-12-10) | `kage-core-stt/src/sequential.rs` | `SequentialRecognizer::{spawn, submit, finish}`: uma fala por vez em todos os canais, espera o final (duração + 10 s) e segue mesmo se ele não vier. Teste com uma sessão falsa que cancela como o SFSpeechRecognizer: 0 cancelamentos e 10/10 finais com falas sobrepostas. |
-| Lote por canal | ✅ compila / ⏳ hardware | `kage-core-cli/examples/batch_transcribe.rs` | Lê o WAV em blocos de 1 s, separa os canais (esquerda = Você, direita = Remoto), reamostra para 16 kHz, VAD por canal e a mesma fila. Grava `transcript-batch.txt`. **Base do `kage-core transcribe`.** |
-| Orquestrador + `record` | ✅ gravação real (rodada 10) / ⏳ crash | `kage-core-cli/src/{recording,record}.rs` | `create_session` → ingestão em `<sessão>/audio.wav.part` → VAD por canal → `SequentialRecognizer` → `append_segments` + `TranscriptSegmentReady`; stop → `finalize_session` (FLAC) → `SessionCompleted`. Testes com `MockAudioBackend` + STT falso: dual-track com 2 frases salvas e eventos na ordem certa, mic-only sem STT, erros do provedor fora da transcrição e falha de captura sem deixar sessão "gravando". **Desvio:** a CLI chama o orquestrador direto, sem `CommandBus` (o ator de comandos fica para o Marco 1). |
+| Fila sequencial | ✅ (fila validada; "ao vivo quando livre" em validação) | `kage-core-stt/src/sequential.rs` | `SequentialRecognizer::{spawn, begin, push, end, submit, finish}`: uma fala por vez em todos os canais, em streaming com parciais quando o reconhecedor está livre (`live` em `SequentialStats`), acumulando na fila se outro canal estiver falando; espera o final (duração + 10 s), refaz inteira se falhar ao vivo e segue mesmo se o final não vier. Testes cobrem fila sobreposta, streaming com parciais e retry após falha ao vivo. |
+| Lote por canal | ✅ compila / ⏳ hardware | `kage-core-cli/examples/batch_transcribe.rs` | Lê o WAV em blocos de 1 s, separa os canais (esquerda = Você, direita = Remoto), reamostra para 16 kHz, VAD por canal e a mesma fila (`partials = false`). Grava `transcript-batch.txt`. **Base do `kage-core transcribe`.** |
+| Orquestrador + `record` | ✅ gravação real (rodada 10) / ⏳ crash & parciais | `kage-core-cli/src/{recording,record}.rs` | `create_session` → ingestão em `<sessão>/audio.wav.part` → VAD por canal → `SequentialRecognizer` (`begin`/`push`/`end` com `partials = true`) → `Pumped` (parciais na barra de status, finais em `append_segments` + `TranscriptSegmentReady`); stop → `finalize_session` (FLAC) → `SessionCompleted`. Testes com `MockAudioBackend` + STT falso: dual-track com 2 frases salvas e eventos na ordem certa, mic-only sem STT, erros do provedor fora da transcrição e falha de captura sem deixar sessão "gravando". **Desvio:** a CLI chama o orquestrador direto, sem `CommandBus` (o ator de comandos fica para o Marco 1). |
 | CLI | 🟡 | `kage-core-cli/src/main.rs` | ✅ `record` (Ctrl+C/SIGTERM = stop, `--title`, `--mic-only`, `--pid`, `--mic`, `--lang`, `--tag`, `--duration`, `--no-transcribe`, `--json`). ⬜ `transcribe <arquivo>` (VAD + STT em lote) e `models {list,download,verify}`. |
 
 **DoD do Marco 0 (RFC 07 §5):**
