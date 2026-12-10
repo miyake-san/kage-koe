@@ -31,6 +31,10 @@ fi
 
 sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 
+# O pacote traz também os símbolos de depuração (`*.dylib.dSYM/.../libonnxruntime.X.dylib`, um
+# "dSYM companion file" com o mesmo nome): só a biblioteca de verdade serve para o dlopen.
+is_real_dylib() { file -b "$1" | grep -q "dynamically linked shared library"; }
+
 # verify FILE [EXPECTED]: confere contra EXPECTED, ou contra FILE.sha256, ou grava FILE.sha256.
 verify() {
     local file="$1" expected="${2:-}" actual
@@ -56,6 +60,12 @@ else
 fi
 verify "$MODEL" "${SILERO_SHA256:-}"
 
+if [[ -f "$DYLIB" ]] && ! is_real_dylib "$DYLIB"; then
+    # Versões antigas deste script copiavam o arquivo de símbolos (dSYM); o SHA-256 gravado era o dele.
+    echo "• $DYLIB não é uma biblioteca (provavelmente o dSYM); baixando de novo…"
+    rm -f "$DYLIB" "$DYLIB.sha256"
+fi
+
 if [[ -f "$DYLIB" ]]; then
     echo "• ONNX Runtime já presente: $DYLIB"
 else
@@ -65,8 +75,9 @@ else
     curl -fsSL --retry 3 -o "$TMP/ort.tgz" "$ORT_URL"
     verify "$TMP/ort.tgz" "${ORT_SHA256:-}"
     tar -xzf "$TMP/ort.tgz" -C "$TMP"
-    SRC="$(find "$TMP" -name "libonnxruntime.${ORT_VERSION}.dylib" -type f | head -n 1)"
+    SRC="$(find "$TMP" -name "libonnxruntime.${ORT_VERSION}.dylib" -type f -not -path "*.dSYM/*" | head -n 1)"
     [[ -n "$SRC" ]] || { echo "✗ dylib não encontrada no pacote" >&2; exit 1; }
+    is_real_dylib "$SRC" || { echo "✗ $SRC não é uma biblioteca dinâmica: $(file -b "$SRC")" >&2; exit 1; }
     cp "$SRC" "$DYLIB.download"
     mv "$DYLIB.download" "$DYLIB"
 fi

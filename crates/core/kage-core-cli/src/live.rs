@@ -34,6 +34,8 @@ impl VoiceActivityDetector for AnyVad {
     }
 }
 
+static SILERO_WARNING: std::sync::Once = std::sync::Once::new();
+
 /// Silero v5 se `KAGE_SILERO_MODEL` e `ORT_DYLIB_PATH` estiverem definidos; senão, energia.
 pub fn make_vad(config: &VadConfig) -> (AnyVad, &'static str) {
     let model = std::env::var_os("KAGE_SILERO_MODEL").map(PathBuf::from);
@@ -43,7 +45,9 @@ pub fn make_vad(config: &VadConfig) -> (AnyVad, &'static str) {
             .and_then(|_| SileroOnnxVad::open(&model, config.speech_threshold))
         {
             Ok(v) => return (AnyVad::Silero(Box::new(v)), "Silero v5"),
-            Err(e) => eprintln!("⚠ Silero indisponível ({e}); usando VAD de energia"),
+            // Um detector por canal: avisa uma vez só.
+            Err(e) => SILERO_WARNING
+                .call_once(|| eprintln!("⚠ Silero indisponível ({e}); usando VAD de energia")),
         }
     }
     (

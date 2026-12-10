@@ -53,8 +53,11 @@ fn transcription(
     ))
 }
 
+/// Apaga a linha de status. O flush importa: avisos vão para o stderr, que não tem buffer, e
+/// sairiam grudados na linha de status ainda pendente no stdout.
 fn clear_line() {
     print!("\x1b[2K\r");
+    let _ = std::io::stdout().flush();
 }
 
 fn show(p: &Pumped, quiet: bool) {
