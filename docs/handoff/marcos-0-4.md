@@ -3,7 +3,8 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-11 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit `31a75b0`; `origin` em `58405b8`)
+> - **Atualizado em:** 2026-12-11 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit de código `30b151c`; `origin` em `58405b8`)
+> - **Estado vivo e por onde começar:** [`MEMORY.md`](../../MEMORY.md). **Quando está pronto / quando parar:** [`definition-of-done.md`](definition-of-done.md). **Tarefas com critérios de aceite:** [`tarefas.md`](tarefas.md). **Vários agentes em paralelo:** [`prompt-paralelo.md`](prompt-paralelo.md).
 
 ---
 
@@ -20,9 +21,10 @@
 - **Rodada 12 (`Teste ao vivo`, `115,2 s` FLAC):** Silero v5 + corte de `10 s` (`aa924ce`) + parciais **"ao vivo quando livre"** (`571f040`) com voz + vídeo → **14 de 14 reconhecidas, 14 ao vivo, 0 erros, 0 timeouts** (`13` frases não-vazias salvas). *Nota:* quando o áudio está em inglês com `locale = pt-BR`, o `SFSpeechRecognizer` faz aproximação fonética em português (esperado até o roteamento por idioma / Whisper nos Marcos 1–2).
 - **Rodada 13 (`Teste do pkill` + `doctor`, `49,184 s`):** processo morto com `pkill -9` aos `00:49` → `kage-core doctor` reparou `1` `.part`, converteu `audio.wav` → `audio.flac` (`2.360.832` frames @ `48 kHz` = `49,184 s`, ~100% preservado) e fechou a sessão como `recovered` com os `8` segmentos já gravados. *Bug encontrado e corrigido na hora:* `recover_on_startup` lia `last_activity` **depois** de `repair`/`write_metadata`, registrando `duration_ms` até a hora do `doctor` (`00:01:48` em vez de `00:00:49`); corrigido em `recovery.rs`/`session_store.rs` para usar a duração real do áudio recuperado (ou `mtime` pré-reparo).
 
-**1º passo (próximos itens para fechar o Marco 0):**
-1. **`kage-core transcribe <arquivo>`** (a partir do `batch_transcribe.rs`), seguido de **`kage-core models {list,download,verify}`**.
-2. **Troca de saída em hardware (§4.0):** validar em 1 execução de `tap_probe` ou `record_probe` alternando alto-falante ↔ fone durante a captura (`🔁 saída do sistema`).
+**1º passo (próximos itens para fechar o Marco 0):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status) e as tarefas T01, T02 e T06 em [`tarefas.md`](tarefas.md).
+1. **`kage-core transcribe <arquivo>`** (T01, a partir do `batch_transcribe.rs`) e **`kage-core models {list,download,verify}`** (T02).
+2. **Medir a busca em < 1 ms** (T06, item 3 do DoD do Marco 0).
+3. **Troca de saída em hardware (§4.0):** validar em 1 execução de `record` alternando alto-falante ↔ fone durante a captura (`🔁 saída do sistema`).
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
 - **Como o `record` foi montado** (para reaproveitar no `transcribe` e no app do Marco 1):
@@ -130,6 +132,7 @@ Leitura mínima, nesta ordem:
 | `aa924ce` | `VadConfig::meeting_default().max_segment_ms` reduzido de 25 s para 10 s (decisão de 2026-12-10) + atualização da RFC 07 §1.2.3/§6.1.1 |
 | `571f040` | "Ao vivo quando livre": `SequentialRecognizer::{begin,push,end}`, legendas parciais em `live_probe` e `kage-core record`, retry automático se falhar ao vivo |
 | `31a75b0` | Sincronização de documentação (`marcos-0-4`, `RFC 07`, `validation-and-improvements`) |
+| `30b151c` | `recover_on_startup`: a sessão recuperada de crash usa a duração do áudio reparado (não a hora do `doctor`); rodadas 12–13 |
 
 ### Histórico da validação em hardware (MacBook Pro, macOS 26.6, Sony WH-1000XM5)
 
@@ -393,7 +396,9 @@ launchctl print "gui/$(id -u)/dev.miyake.kagekoe.exporter"
 
 ## 10. Ao terminar uma fatia
 
-1. `cargo fmt --all && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && ./scripts/verify-boundaries.sh` (e `swift build` se mexeu na ponte).
+O checklist completo e o critério de parada estão em [`definition-of-done.md`](definition-of-done.md). Resumo:
+
+1. Rode `cargo fmt --all --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` e `./scripts/verify-boundaries.sh`, **um por vez** (sem `&&`). Se mexeu na ponte, rode também `swift build --package-path native/macos-bridge`.
 2. Registre desvios da RFC em **RFC 07 §6.1.1** e no ADR afetado.
-3. Atualize as tabelas das seções 1 e 3 deste documento.
+3. Atualize as tabelas das seções 1 e 3 deste documento, o status em [`tarefas.md`](tarefas.md) e o [`MEMORY.md`](../../MEMORY.md) (estado + diário).
 4. Faça um commit Conventional por fatia (`feat(core): …`, `feat(macos-bridge): …`).

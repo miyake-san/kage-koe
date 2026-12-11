@@ -45,3 +45,9 @@ Consulte [.agents/README.md](.agents/README.md) para o inventário de agentes, s
 - Relatório Mestre de Arquitetura: `docs/architecture/00-master-architecture-report.md`
 - ADRs: `docs/adrs/`
 - Prompts de RFCs Modulares (Fase 2): `docs/rfcs/`
+
+## 6. Protocolo de Iteração (todo agente)
+1. **Comece** lendo [`MEMORY.md`](MEMORY.md) (estado vivo, o que está em andamento, armadilhas) e pegue uma tarefa em [`docs/handoff/tarefas.md`](docs/handoff/tarefas.md).
+2. **Termine** quando a tarefa cumprir o [DoD](docs/handoff/definition-of-done.md) (critérios de aceite + checagens verdes + commit local). **Pare** nas condições de bloqueio do DoD §3 (hardware/TCC, decisão do mantenedor, segredo, arquivo fora da área, mesmo erro após 3 tentativas).
+3. **Atualize `MEMORY.md` ao fim de cada iteração** (estado, em andamento, diário). Em execução paralela, só o orquestrador edita `MEMORY.md` e os documentos compartilhados; subagentes devolvem as informações no relatório do DoD §4.
+4. Push, PR e testes que pedem permissões do macOS são sempre do mantenedor.
