@@ -19,6 +19,7 @@ mod paths;
 pub mod pipeline_jobs;
 pub mod recovery;
 mod session_store;
+pub mod vault;
 
 use std::path::PathBuf;
 
