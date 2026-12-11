@@ -6,6 +6,7 @@
 
 pub mod ir;
 pub mod markdown;
+pub mod pdf;
 pub mod render;
 pub mod subtitles;
 pub mod transcript;

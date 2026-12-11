@@ -10,6 +10,10 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yml = "0.0.12"
 thiserror.workspace = true
+# Motor PDF (T04). Versões fixadas com `=`: o Typst muda a API de `World` entre minors.
+# 0.15.1 publicada em 2026-07-17 (Apache-2.0, rust-version 1.92).
+typst = "=0.15.1"
+typst-pdf = "=0.15.1"
 
 [dev-dependencies]
 tempfile.workspace = true
