@@ -99,16 +99,26 @@ impl ModelManager for HttpModelManager {
                         actual,
                     });
                 }
-            } else if !verify_tou_shasum(&final_path).await {
-                // Sem SHA no catálogo (TOFU do silero): a verificação fica por conta do
-                // scripts/fetch-vad-assets.sh (`<arquivo>.sha256`); nesse modo NÃO gravamos o
-                // marcador `.verified.json` para não reportar como verificado um modelo sem
-                // digest conferido aqui.
-                let _ = tokio::fs::remove_dir_all(&staging).await;
-                return Err(ModelManagerError::Download(format!(
-                    "{} sem SHA-256 fixado no catálogo (TOFU do silero); pin o digest via env/fetch script",
-                    artifact.filename
-                )));
+            } else {
+                // Sem SHA no catálogo (silero, TOFU igual ao scripts/fetch-vad-assets.sh):
+                // confere contra o `<arquivo>.sha256` já gravado na primeira execução, e, se
+                // ainda não existir, GRAVA o digest do arquivo baixado (trust-on-first-use).
+                if !verify_tou_shasum(&final_path).await {
+                    let digest = sha256_file_streaming(&final_path).await?;
+                    tokio::fs::write(
+                        staging.join(format!("{}.sha256", artifact.filename)),
+                        digest,
+                    )
+                    .await?;
+                    // Reconferência imediata para garantir consistência.
+                    if !verify_tou_shasum(&final_path).await {
+                        let _ = tokio::fs::remove_dir_all(&staging).await;
+                        return Err(ModelManagerError::Download(format!(
+                            "{}: falha ao conferir o TOFU sha256",
+                            artifact.filename
+                        )));
+                    }
+                }
             }
             if artifact.unpack_zip {
                 return Err(ModelManagerError::UnsafeArchive(
@@ -239,7 +249,9 @@ impl HttpModelManager {
 
 /// Contern o `.sha256` que o `scripts/fetch-vad-assets.sh` grava ao lado do arquivo (TOFU).
 async fn verify_tou_shasum(path: &Path) -> bool {
-    let shasum = path.with_extension("sha256");
+    // `<arquivo>.sha256` = acrescenta a extensão (ex.: `silero_vad.onnx.sha256`), como o
+    // scripts/fetch-vad-assets.sh faz — não `with_extension` (que substituiria o `.onnx`).
+    let shasum = filename_with_suffix(path, "sha256");
     if !shasum.is_file() {
         return false;
     }
@@ -248,6 +260,15 @@ async fn verify_tou_shasum(path: &Path) -> bool {
         (Some(e), Ok(actual)) => e.trim().eq_ignore_ascii_case(actual.trim()),
         _ => false,
     }
+}
+
+/// Constrói `<filename>.<suffix>` mantendo a extensão original (ex.: `x.onnx.sha256`).
+fn filename_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.{suffix}"))
 }
 
 async fn sha256_file_streaming(path: &Path) -> Result<String, ModelManagerError> {
@@ -427,5 +448,20 @@ mod tests {
         assert!(mgr.is_model_verified("rm").await);
         mgr.remove_model("rm").await.unwrap();
         assert!(!mgr.is_model_verified("rm").await);
+    }
+
+    #[tokio::test]
+    async fn tofu_first_download_records_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = HttpModelManager::new(dir.path().to_path_buf());
+        let body = vec![0x5a; 512];
+        let url = spawn_server(body.clone(), true);
+        // sha None = silero-style (TOFU): deve baixar, gravar .sha256 e marcar instalado.
+        let entry = build_entry("tofu", url, &body, None);
+        let dir_final = mgr.ensure_model_ready(&entry, None).await.unwrap();
+        assert!(mgr.is_model_verified("tofu").await);
+        let sha = std::fs::read_to_string(dir_final.join("model.onnx.sha256")).unwrap();
+        assert!(!sha.trim().is_empty(), "TOFU deve gravar o digest .sha256");
+        assert_eq!(std::fs::read(dir_final.join("model.onnx")).unwrap(), body);
     }
 }
