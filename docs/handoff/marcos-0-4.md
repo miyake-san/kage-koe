@@ -3,7 +3,7 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-10 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit `aa924ce`; `origin` em `58405b8`)
+> - **Atualizado em:** 2026-12-10 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit `571f040`; `origin` em `58405b8`)
 
 ---
 
@@ -20,7 +20,7 @@ O último problema encontrado: com os dois canais falando juntos, o Apple Speech
 
 **Novo nesta sessão:** o `kage-core record` existe (orquestrador `kage_core_cli::recording` + subcomando) e **gravou uma sessão real em 2026-12-10** (rodada 10: 44,6 s em FLAC, 2 de 2 reconhecidas, 0 erros). `status`/`sessions`/`search`/`doctor` conferidos sobre as sessões reais (`search voce` acha `[você]`, com o instante da frase). Falta o teste de crash (d). O Silero não carregava porque o `fetch-vad-assets.sh` copiava o arquivo de símbolos (dSYM) em vez da dylib; com o script corrigido, ele foi **validado em hardware** (rodada 11).
 
-**Latência (requisito do mantenedor, 2026-12-10):** a transcrição precisa ser rápida o bastante para responder perguntas ao vivo (ex.: entrevista). Decisão: **(A) feita** (`max_segment_ms` de reunião 25 s → 10 s em `aa924ce`); **(B) implementada na árvore de trabalho** ("ao vivo quando livre": `SequentialRecognizer::begin`/`push`/`end`, parciais ao vivo em `live_probe` e `kage-core record` quando o reconhecedor está livre; só o outro canal, se houver sobreposição, espera na fila — se uma fala ao vivo falhar, é refeita inteira na fila). Falta validar em hardware junto com o teste de crash (d).
+**Latência (requisito do mantenedor, 2026-12-10):** a transcrição precisa ser rápida o bastante para responder perguntas ao vivo (ex.: entrevista). Decisão: **(A) feita** (`max_segment_ms` de reunião 25 s → 10 s em `aa924ce`); **(B) implementada em `571f040`** ("ao vivo quando livre": `SequentialRecognizer::begin`/`push`/`end`, parciais ao vivo em `live_probe` e `kage-core record` quando o reconhecedor está livre; só o outro canal, se houver sobreposição, espera na fila — se uma fala ao vivo falhar, é refeita inteira na fila). Falta validar em hardware junto com o teste de crash (d).
 
 **1º passo: pedir ao mantenedor os testes que faltam** (no terminal dele; disparam prompts de permissão do macOS, então um agente não deve rodá-los). Detalhes em [`como-testar.md`](como-testar.md) §2f:
 - **(c) Sessão de verdade (`kage-core record` + `sessions`/`search`):** ✅ validado no fluxo de fila (rodada 10/10a, `audio.flac` + `completed` + busca FTS5). Vale rodar 1 sessão rápida com fala contínua + alternância para confirmar **em hardware** as **parciais ao vivo** (decisão B) e o **corte de 10 s** (`aa924ce`).
@@ -138,6 +138,7 @@ Leitura mínima, nesta ordem:
 | `abfee12` | `kage-core search`: juntar snippet FTS5 numa única linha; `status`/`sessions`/`search`/`doctor` validados em sessões reais |
 | `9ed9c75` | Silero v5 validado em hardware (rodada 11) + requisito de baixa latência ao vivo |
 | `aa924ce` | `VadConfig::meeting_default().max_segment_ms` reduzido de 25 s para 10 s (decisão de 2026-12-10) + atualização da RFC 07 §1.2.3/§6.1.1 |
+| `571f040` | "Ao vivo quando livre": `SequentialRecognizer::{begin,push,end}`, legendas parciais em `live_probe` e `kage-core record`, retry automático se falhar ao vivo |
 
 ### Histórico da validação em hardware (MacBook Pro, macOS 26.6, Sony WH-1000XM5)
 
