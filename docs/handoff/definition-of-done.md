@@ -37,7 +37,7 @@ Uma tarefa só está **pronta** quando **todos** os itens abaixo são verdadeiro
 5. **Persistência anti-perda intacta:** nenhuma mudança faz o áudio passar por STT ou rede antes de estar em disco.
 6. **Desvios registrados:** se o código diverge da RFC, o relatório diz qual seção e por quê. Quem registra na [RFC 07 §6.1.1](../rfcs/07-master-blueprint.md) é o orquestrador; em modo solo, você mesmo.
 7. **Hardware separado:** o que depende de mic, áudio do sistema, fala ou Keychain fica marcado **"⏳ hardware"**, com um roteiro de teste pronto para o mantenedor colar (sem comentários `#`). A tarefa termina como "pronta para validação", nunca como "validada".
-8. **Commit local:** um commit [Conventional](https://www.conventionalcommits.org/) por tarefa (`feat(converter): …`, `fix(storage): …`), terminando com `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. **Nunca faça push.**
+8. **Commit local:** um commit [Conventional](https://www.conventionalcommits.org/) por tarefa (`feat(converter): …`, `fix(storage): …`), terminando com a linha `Co-Authored-By` que o seu ambiente indicar. **Nunca faça push.**
 9. **Estado atualizado:**
    - em **modo solo**, atualize [`MEMORY.md`](../../MEMORY.md) (estado, em andamento, diário), o status da tarefa em [`tarefas.md`](tarefas.md) e as tabelas do [handoff](marcos-0-4.md);
    - em **modo paralelo**, não edite esses arquivos compartilhados. Mande as informações no relatório (§4) e o orquestrador consolida.

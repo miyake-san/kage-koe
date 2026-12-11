@@ -19,10 +19,18 @@
 
 ---
 
-## Onda 1 (12 tarefas, todas em paralelo)
+## Onda 1 (12 tarefas, em 3 lotes de 4 agentes em paralelo)
+
+Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes rodam **em sequência**: cada um parte do resultado integrado do anterior. Prompts e protocolo em [`prompt-paralelo.md`](prompt-paralelo.md).
+
+| Lote | Tarefas | Observação |
+|---|---|---|
+| **1** | T01, T06, T05, T12 | T12 (RFC 08) vem antes da T08, que lê o formato de workflows |
+| **2** | T02, T03, T07, T11 | T02 parte da T01 (`main.rs`); T03 antes da T04 (conversor); T11 depois da T06 (storage) |
+| **3** | T04, T08, T09, T10 | T04 parte da T03; T08 lê a RFC 08; T10 parte da T02 (`kage-core-stt`) |
 
 ### T01: `kage-core transcribe <arquivo>` · Marco 0, fatia 4
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 1** · **Depende de:** nada.
 - **Área:**
   - `crates/core/kage-core-cli/src/transcription.rs` (novo, lógica sem SO);
   - `crates/core/kage-core-cli/src/transcribe.rs` (novo, interface `macos-live`);
@@ -51,7 +59,7 @@
 - **Fora do escopo:** retranscrever uma sessão existente (`--session`), que precisa de uma API nova no storage; vai para a onda 2.
 
 ### T02: `ModelManager` + `kage-core models` · Marco 0, fatia 4 / Marco 1, fatia 3
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 2** · **Depende de:** T01 integrada (compartilham o `Command` em `main.rs`).
 - **Área:**
   - `crates/core/kage-core-stt/src/models/` (novo);
   - `crates/core/kage-core-stt/Cargo.toml` e `src/lib.rs` (`pub mod`);
@@ -89,7 +97,7 @@
   - o evento `ModelAssetUpdated` no bus (onda 2).
 
 ### T03: Conversor, parte 1: IR + HTML/TXT + SRT/VTT · Marco 2, fatia 3
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 2** · **Depende de:** nada.
 - **Área:** `crates/modules/kage-mod-converter/**`, exceto `src/pdf/**` (T04).
 - **Exceções:** nenhuma.
 - **Ler:** RFC 04 §3.3.1, §3.3.3, §3.3.4, §3.1.2 (formato do `transcript.json`) e §3.5.3; ADR-0007.
@@ -110,7 +118,7 @@
 - **Fora do escopo:** PDF (T04), DOCX e o emissor IR → Typst (onda 2).
 
 ### T04: Conversor, parte 2: motor PDF Typst isolado · Marco 2, fatia 3
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 3** · **Depende de:** T03 integrada (compartilham `Cargo.toml` e `lib.rs` do conversor).
 - **Área:** `crates/modules/kage-mod-converter/src/pdf/**`, `crates/modules/kage-mod-converter/fonts/**` (novo) e `crates/modules/kage-mod-converter/tests/pdf_*.rs`.
 - **Exceções:** no `Cargo.toml` e no `src/lib.rs` da crate, só as dependências e o `pub mod pdf;`.
 - **Ler:** RFC 04 §3.3.2 e §3.5.2-B (`executive-clean.typ`); RFC 07, risco #7 (injeção); `templates/pdf/executive-clean.typ`.
@@ -128,7 +136,7 @@
 - **Fora do escopo:** converter `DocumentIr` → Typst (onda 2, depende de T03) e DOCX.
 
 ### T05: Router: `ResilientRouter::execute` + AirGapped + `DurableJobQueue` · Marco 2, fatia 1
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 1** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-router/**`.
 - **Exceções:** nenhuma.
 - **Ler:**
@@ -155,7 +163,7 @@
 - **Fora do escopo:** clientes HTTP BYOK (Deepgram e outros), que entram na onda 2 em outra crate.
 
 ### T06: Storage v2: filas, `summaries`, `update_summary` + busca < 1 ms · Marco 0 (DoD) / Marco 2, fatia 1
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 1** · **Depende de:** nada. Se precisar da trait `DurableJobQueue` (que a T05 cria), pare: ela só prepara as colunas de `router_jobs`.
 - **Área:** `crates/core/kage-core-storage/**`, exceto `src/vault/**` (T11).
 - **Exceções:** em `kage-core-bus`, só se a RFC exigir um campo novo em `RecoveryReport`/`SessionStore`. Nesse caso, avise no relatório.
 - **Ler:**
@@ -179,7 +187,7 @@
 - **Fora do escopo:** `impl DurableJobQueue for SqliteRouterJobQueue` (onda 2, depende de T05). As colunas de `router_jobs` já ficam prontas.
 
 ### T07: Summarizer: fusão + MiniJinja + Map-Reduce · Marco 2, fatia 2
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 2** · **Depende de:** nada.
 - **Área:** `crates/modules/kage-mod-summarizer/**`.
 - **Exceções:** pode ler `templates/summaries/*.md`, mas não editar.
 - **Ler:** RFC 04 §3.2.1–§3.2.3 e §3.5.2-A; RFC 02 §7.4.
@@ -195,7 +203,7 @@
 - **Fora do escopo:** clientes LLM reais e persistência via `update_summary` (onda 2).
 
 ### T08: Scheduler: cron, catch-up, lock e exportação incremental · Marco 2, fatia 4
-- **Status:** ⬜ · **Depende de:** nada. A RFC 08 (T12) pode remodelar a camada de workflows, mas estas primitivas valem nos dois casos.
+- **Status:** ⬜ · **Lote 3** · **Depende de:** T12 integrada (leia `docs/rfcs/08-workflows.md`). A RFC pode remodelar a camada de workflows, mas estas primitivas valem nos dois casos; se houver contradição, registre como desvio em vez de forçar.
 - **Área:** `crates/modules/kage-mod-scheduler/**`.
 - **Exceções:** nenhuma.
 - **Ler:** RFC 04 §3.4.1–§3.4.4; RFC 07 §6.1.2 (decisão de workflows).
@@ -216,7 +224,7 @@
   - binário `kage`.
 
 ### T09: Calendário: RRULE, fusos, links e deduplicação (sem OAuth) · Marco 3, fatia 1
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 3** · **Depende de:** nada.
 - **Área:** `crates/modules/kage-mod-calendar/**`.
 - **Exceções:** nenhuma.
 - **Ler:** RFC 05 §3.1–§3.5, §4.5, §9.1; ADR-0008.
@@ -243,7 +251,7 @@
   - `MeetingAutomationEngine`.
 
 ### T10: `SpeechAnalyzer` (macOS 26) como backend do Apple Speech · Marco 1, fatia 3
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 3** · **Depende de:** T02 integrada (compartilham `kage-core-stt`).
 - **Área:**
   - `native/macos-bridge/Sources/KageMacSpeech/**`;
   - `native/macos-bridge/include/kage_mac_speech.h` e `native/macos-bridge/Sources/KageMacFFI/include/kage_speech_types.h`;
@@ -264,7 +272,7 @@
 - **Fora do escopo:** permitir sessões paralelas no `SequentialRecognizer`, que depende do resultado em hardware.
 
 ### T11: `SecretVault`: `PortableAgeVault` + `OsKeyringVault` · Marco 2, fatia 1
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 2** · **Depende de:** T06 integrada (compartilham `Cargo.toml` e `lib.rs` do storage).
 - **Área:** `crates/core/kage-core-storage/src/vault/**` (novo).
 - **Exceções:** no `Cargo.toml` e no `src/lib.rs` do storage, só as dependências (`age`, `keyring`, `zeroize`) e o `pub mod vault;`.
 - **Ler:** RFC 06 §6 (modos Installed/Portable, `secrets.vault.age`); a trait `SecretVault` em `kage-core-bus/src/lib.rs`; RFC 05 §5.
@@ -280,7 +288,7 @@
 - **Fora do escopo:** usar o cofre nos clientes BYOK (onda 2).
 
 ### T12: RFC 08: Workflows (somente documento) · Marco 2, fatia 4
-- **Status:** ⬜ · **Depende de:** nada.
+- **Status:** ⬜ · **Lote 1** · **Depende de:** nada. A T08 (lote 3) depende desta.
 - **Área:** `docs/rfcs/08-workflows.md` (novo).
 - **Exceções:** nenhuma. O link a partir da RFC 07 e do `docs/rfcs/README.md` fica com o orquestrador.
 - **Ler:**

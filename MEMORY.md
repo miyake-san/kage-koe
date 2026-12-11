@@ -29,13 +29,13 @@
 2. Pegue uma tarefa ⬜ em [`docs/handoff/tarefas.md`](docs/handoff/tarefas.md). Cada uma tem área de arquivos, leitura obrigatória e critérios de aceite.
 3. Para o contexto completo: [`docs/handoff/marcos-0-4.md`](docs/handoff/marcos-0-4.md) (handoff: regras, armadilhas, histórico de hardware) e [RFC 07 §5](docs/rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4) (roadmap canônico).
 4. Rodar em hardware: [`docs/handoff/como-testar.md`](docs/handoff/como-testar.md).
-5. Para rodar vários agentes em paralelo: [`docs/handoff/prompt-paralelo.md`](docs/handoff/prompt-paralelo.md).
+5. Para rodar vários agentes em paralelo: [`docs/handoff/prompt-paralelo.md`](docs/handoff/prompt-paralelo.md) (3 lotes de 4, em sequência; cada lote parte do anterior já integrado).
 
 ## Em andamento
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | A onda 1 (T01–T12) está pronta para começar. |
+| (nenhuma) | | | Onda 1 pronta para começar pelo **lote 1** (T01, T06, T05, T12). Lotes 2 e 3 só depois do anterior integrado. |
 
 ## Aguardando o mantenedor (agentes não fazem)
 
