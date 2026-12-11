@@ -6,6 +6,15 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 kage-core-bus = { path = "../../core/kage-core-bus" }
 kage-core-router = { path = "../../core/kage-core-router" }
+minijinja = { version = "2", features = ["serde"] }
 serde.workspace = true
+serde_json.workspace = true
+serde_yml = "0.0.12"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

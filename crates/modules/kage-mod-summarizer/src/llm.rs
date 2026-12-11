@@ -1,0 +1,49 @@
+//! Porta `LlmClient` (async) + mock para testes. O `kage-mod-summarizer` não faz rede: quem
+//! implementar a porta é o consumidor (CLI/app) usando `kage-core-router` / clientes BYOK.
+
+use async_trait::async_trait;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum LlmError {
+    #[error("erro do provedor LLM: {0}")]
+    Provider(String),
+}
+
+/// Cliente LLM genérico (injetado, mock nos testes).
+#[async_trait]
+pub trait LlmClient: Send + Sync {
+    /// Devolve o texto de resposta para `system_prompt` + `user_prompt`.
+    async fn complete(&self, system_prompt: &str, user_prompt: &str) -> Result<String, LlmError>;
+}
+
+/// Mock determinístico que devolve um JSON pré-definido.
+pub struct MockLlm {
+    pub reply: String,
+}
+
+impl Default for MockLlm {
+    fn default() -> Self {
+        Self {
+            reply: SAMPLE_JSON.to_string(),
+        }
+    }
+}
+
+pub const SAMPLE_JSON: &str = r#"{
+  "overview": "Reunião para alinhar o plano de contingência e o orçamento trimestral.",
+  "decisions": ["Adotar auditoria fiscal", "Revisar ação corretiva"],
+  "action_items": [
+    {"owner": "Ana", "task": "Contratar auditoria", "due": "A definir"},
+    {"owner": "Maria", "task": "Enviar plano", "due": "Sexta-feira"}
+  ],
+  "topics": "Orçamento, contingência",
+  "blockers": "Nenhum em aberto"
+}"#;
+
+#[async_trait]
+impl LlmClient for MockLlm {
+    async fn complete(&self, _system_prompt: &str, _user_prompt: &str) -> Result<String, LlmError> {
+        Ok(self.reply.clone())
+    }
+}
