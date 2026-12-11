@@ -38,12 +38,12 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T04 | 🔵 subagente (branch/worktree a registrar) | 2026-12-11 | Lote 3 (último da onda 1). Âncora: tag `onda1-lote3-base` = `dfbe24e`. Sandbox do Typst é crítica (revisor antes de integrar). |
-| T08 | 🔵 subagente (branch/worktree a registrar) | 2026-12-11 | Lê `docs/rfcs/08-workflows.md`; divergência com a RFC vira "Desvios da RFC". |
-| T09 | 🔵 subagente (branch/worktree a registrar) | 2026-12-11 | Sem OAuth; só `.ics` local. |
-| T10 | 🔵 subagente (branch/worktree a registrar) | 2026-12-11 | Única que mexe na ponte Swift; não muda `StreamingSttSession`. Crítica (revisor: ABI e fallback). |
+| T04 | 🔵 branch `worktree-agent-ad126690e6a1b9133` · `/Volumes/miyake-san-data/projects/kage-koe/.claude/worktrees/agent-ad126690e6a1b9133` | 2026-12-11 | Relançada (1ª tentativa ficou na base errada e foi descartada, sem trabalho perdido). Sandbox do Typst é crítica (revisor antes de integrar). |
+| T08 | ✅ integrada `d8aa0a7` · branch `worktree-agent-a0eb46fb153b92ad1` (commit `ebae29c`) | 2026-12-11 | Sem divergência com a RFC 08; ver desvio da RFC 04 §3.4.2 (`grace`). |
+| T09 | ✅ integrada `6730118` · branch `worktree-agent-a75a234272e616b06` (commit `0393d28`) | 2026-12-11 | Dependências `regex`/`url` fora da tabela da RFC 07 §1 (estão na RFC 05 §8): desvio a registrar. |
+| T10 | 🔵 branch `worktree-agent-a7e2193df94ee7779` · `/Volumes/miyake-san-data/projects/kage-koe/.claude/worktrees/agent-a7e2193df94ee7779` | 2026-12-11 | Relançada (idem T04). Única que mexe na ponte Swift. Crítica (revisor: ABI e fallback). |
 
-Ordem de integração do lote 3: T04, T08, T09, T10. Os `target/` dos subagentes ficam no disco do sistema (77 GiB livres no início).
+Ordem de integração do lote 3: T04, T08, T09, T10 (T08 e T09 já entraram, por serem independentes). Âncora: tag `onda1-lote3-base` = `dfbe24e`. **Atenção:** o Agent tool cria worktrees a partir da `main` do checkout principal (`e11ad09`), não da branch do lote; cada subagente precisa de `git merge --ff-only miyake-san/chore-rust-workspace-setup` antes de editar. Os `target/` ficam em `/Volumes/miyake-san-data` (801 GiB livres).
 
 ## Pendências registradas no lote 2
 - **T02 (catálogo):** `silero-vad-v5` entra com SHA por trust-on-first-use (igual ao `scripts/fetch-vad-assets.sh`); **Whisper fica FORA** do catálogo até haver uma SHA-256 de fonte oficial verificável (o mantenedor decide/fixa).
