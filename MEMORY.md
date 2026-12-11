@@ -12,7 +12,7 @@
 
 - **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `6880c3a` (T01); HEAD `a8d15d4` com a consolidação do lote 1 · **`origin`:** `58405b8` (o push só acontece com aprovação explícita do mantenedor).
 - **Lote 1 da onda 1 concluído (T01, T06, T05, T12), todos integrados com checagens verdes.** O que mudou desde o estado anterior:
-  - **T01 `kage-core transcribe`** — `transcribe.rs`/`transcription.rs` OS-independente (decode .wav/.flac, split de canais, VAD/STT injetado). Cria sessão `completed` (FLAC + transcripts). **Aguardando Apple Speech real em hardware** (§2g).
+  - **T01 `kage-core transcribe`** — `transcribe.rs`/`transcription.rs` OS-independente (decode .wav/.flac, split de canais, VAD/STT injetado). Cria sessão `completed` (FLAC + transcripts). **✅ Validada em hardware 2026-12-11** (§2g: retranscrição do `audio.flac` 18:19 → sessão `18-24_ret2`, 18 segmentos, teor coincidente).
   - **T06 storage v2** — migração `core_storage` v2 (router_jobs/pipeline_jobs/summaries), `PipelineJobQueue`, outbox `summarize_session` em `finalize_session`, `update_summary`, requeue de stale jobs, e **benchmark da busca**: mediana `37,4 µs` em --release (1.000 sessões × 50 segmentos) — fecha o item "busca < 1 ms" do Marco 0.
   - **T05 router** — `RoutedProvider` + `ResilientRouter::execute` (retry/backoff+jitter, `Retry-After`, failover), `AirGappedLocalOnly` estrutural, `DurableJobQueue` + `InMemoryJobQueue`, `select_streaming`.
   - **T12 RFC 08 — Workflows** — `docs/rfcs/08-workflows.md` (gatilhos + passos encadeados via `pipeline_jobs`), lida pela T08 (lote 3).
@@ -58,7 +58,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
-| 2026-12-11 | T01 `74402e0`, T06 `41cc8c9`, T05 `b09dccf`, T12 `762fbba` (lote 1 integrado e consolidado) | **Lote 1 da onda 1** concluído: `kage-core transcribe` (aguarda Apple Speech real em hardware), storage v2 (filas/outbox/`update_summary` + busca **37,4 µs**), router resiliente (AirGapped estrutural + fila durável) e RFC 08 Workflows. Fecha o item "busca < 1 ms" do Marco 0. | Claude (orquestrador) |
+| 2026-12-11 | T01 `74402e0`, T06 `41cc8c9`, T05 `b09dccf`, T12 `762fbba` (lote 1 integrado e consolidado) | **Lote 1 da onda 1** concluído e **T01 validada em hardware**: `kage-core transcribe` retranscreveu o `audio.flac` de uma sessão real (18:19) numa sessão nova `completed` de 18 segmentos achável por `search` — teor coincide com o `transcript.txt` original. storage v2 (busca 37,4 µs, fecha item do Marco 0), router resiliente e RFC 08. | Claude (orquestrador) |
 | 2026-12-11 | (docs) | Criados `MEMORY.md`, `definition-of-done.md`, `tarefas.md` (onda 1: T01–T12) e `prompt-paralelo.md`; protocolo de iteração no `AGENTS.md` | Claude |
 | 2026-12-11 | `30b151c` | Sessão recuperada de crash passa a ter a duração do áudio salvo, não a hora do `doctor`. Hardware: rodada 12 (legenda ao vivo, 14 de 14) e rodada 13 (`SIGKILL` + `doctor`, 49,184 s) | Antigravity + Claude |
 | 2026-12-10 | `31a75b0` | Docs sincronizados (handoff, RFC 07, auditoria) | Antigravity |

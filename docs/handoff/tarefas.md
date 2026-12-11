@@ -30,7 +30,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 | **3** | T04, T08, T09, T10 | T04 parte da T03; T08 lê a RFC 08; T10 parte da T02 (`kage-core-stt`) |
 
 ### T01: `kage-core transcribe <arquivo>` · Marco 0, fatia 4
-- **Status:** ⏳ pronta, aguardando validação em hardware (Apple Speech real) · **Lote 1** · **Depende de:** nada. · **Commit:** `74402e0` (integrado em `6880c3a`). · Roteiro: [`como-testar.md` §2g](como-testar.md)
+- **Status:** ✅ concluída · **Lote 1** · **Depende de:** nada. · **Commit:** `74402e0` (integrado em `6880c3a`). · **Validada em hardware 2026-12-11:** o `audio.flac` da sessão 18:19 foi retranscrito (sessão `18-24_ret2`, 18 segmentos, `completed`, encontrada por `search`) — teor coincide com o `transcript.txt` original. Roteiro: [`como-testar.md` §2g](como-testar.md)
 - **Área:**
   - `crates/core/kage-core-cli/src/transcription.rs` (novo, lógica sem SO);
   - `crates/core/kage-core-cli/src/transcribe.rs` (novo, interface `macos-live`);

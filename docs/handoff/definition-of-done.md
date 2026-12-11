@@ -97,7 +97,7 @@ Bloqueio / próximo passo sugerido: <texto>
 | `kage-core record` grava mic + áudio do sistema em dual-track (FLAC + `transcript.txt`/`.json` + `metadata.json`), sem o indicador de *Screen Recording* | ✅ | Rodadas 10 e 12 do [handoff](marcos-0-4.md) |
 | `SIGKILL` + `kage-core doctor` recupera ≥ 90% do áudio e conclui o FLAC | ✅ | Rodada 13: 49,184 s recuperados de 00:49 (~100%); duração corrigida em `30b151c` |
 | `kage-core search` responde em < 1 ms, ignorando acentos | ✅ | Benchmark da T06 (lote 1): 1.000 sessões × 50 segmentos, mediana do `search` em --release = **37,4 µs** (< 1 ms) |
-| Fatia 4: `transcribe` e `models` na CLI | 🟡 | **T01** integrada (`74402e0`): `kage-core transcribe` cria sessão `completed` (FLAC + transcripts) com lógica OS-independente e STT injetado; **falta validar Apple Speech real em hardware** (§2g) + **T02** (`models`, lote 2) |
+| Fatia 4: `transcribe` e `models` na CLI | 🟡 | **T01** ✅ (`74402e0`): `kage-core transcribe` cria sessão `completed` (FLAC + transcripts); **validada em hardware** (§2g, 2026-12-11). **Falta T02** (`models`, lote 2) |
 | §4.0: trocar a saída de áudio durante a captura | ⏳ hardware | O mantenedor roda `record` e troca alto-falante ↔ fone no meio |
 
 O Marco 0 fecha quando esta tabela estiver toda ✅. Não depende do `SpeechAnalyzer`, que foi movido para o Marco 1 e é a tarefa T10.
