@@ -10,17 +10,16 @@
 
 ## Estado atual (2026-12-11)
 
-- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `30b151c` · **`origin`:** `58405b8` (o push só acontece com aprovação explícita do mantenedor).
-- **Marco 0, fatia 4, quase pronta.** O que está validado em hardware (MacBook Pro, macOS 26.6):
-  - captura dual-track (mic + Process Tap), também com fone Bluetooth;
-  - gravação à prova de crash, que vira FLAC verificado; `SIGKILL` + `doctor` recuperou ~100% do áudio;
-  - VAD Silero v5 com corte de 10 s;
-  - Apple Speech pt-BR "ao vivo quando livre": 14 de 14 falas ao vivo, 0 erros;
-  - `kage-core record` / `status` / `sessions` / `search` / `doctor`.
+- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `6880c3a` (T01); HEAD `a8d15d4` com a consolidação do lote 1 · **`origin`:** `58405b8` (o push só acontece com aprovação explícita do mantenedor).
+- **Lote 1 da onda 1 concluído (T01, T06, T05, T12), todos integrados com checagens verdes.** O que mudou desde o estado anterior:
+  - **T01 `kage-core transcribe`** — `transcribe.rs`/`transcription.rs` OS-independente (decode .wav/.flac, split de canais, VAD/STT injetado). Cria sessão `completed` (FLAC + transcripts). **Aguardando Apple Speech real em hardware** (§2g).
+  - **T06 storage v2** — migração `core_storage` v2 (router_jobs/pipeline_jobs/summaries), `PipelineJobQueue`, outbox `summarize_session` em `finalize_session`, `update_summary`, requeue de stale jobs, e **benchmark da busca**: mediana `37,4 µs` em --release (1.000 sessões × 50 segmentos) — fecha o item "busca < 1 ms" do Marco 0.
+  - **T05 router** — `RoutedProvider` + `ResilientRouter::execute` (retry/backoff+jitter, `Retry-After`, failover), `AirGappedLocalOnly` estrutural, `DurableJobQueue` + `InMemoryJobQueue`, `select_streaming`.
+  - **T12 RFC 08 — Workflows** — `docs/rfcs/08-workflows.md` (gatilhos + passos encadeados via `pipeline_jobs`), lida pela T08 (lote 3).
+- **Marco 0, fatia 4, quase pronta.** (O que já estava validado em hardware: captura dual-track à prova de crash → FLAC, Silero v5, Apple Speech ao vivo 14/14, `record`/`doctor`).
 - **O que falta para fechar o Marco 0** (critérios em [DoD §5](docs/handoff/definition-of-done.md#5-dod-do-marco-0-status)):
-  - `kage-core transcribe` (T01);
-  - `kage-core models` (T02);
-  - medir a busca em menos de 1 ms (T06);
+  - validar **Apple Speech real do `transcribe`** em hardware (§2g; a T01 está pronta);
+  - `kage-core models` (T02, lote 2);
   - troca de saída de áudio durante a captura (§4.0, em hardware, feita pelo mantenedor).
 
 ## Por onde começar
@@ -35,11 +34,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T01 (transcribe) | orquestrador / `t01-transcribe` | 2026-12-11 | Worktree: `../kage-koe/wt-t01-transcribe`. Área: `crates/core/kage-core-cli` (transcription.rs, transcribe.rs, batch_transcribe.rs, lib.rs, main.rs). Skill: lang-rust. |
-| T06 (storage v2 + busca) | orquestrador / `t06-storage-v2` | 2026-12-11 | Worktree: `../kage-koe/wt-t06-storage`. Área: `crates/core/kage-core-storage` (migrações v2, filas, summaries, update_summary, busca < 1 ms). Crítica: revisor antes de integrar. Skill: lang-rust. |
-| T05 (router) | orquestrador / `t05-router` | 2026-12-11 | Worktree: `../kage-koe/wt-t05-router`. Área: `crates/core/kage-core-router` (ResilientRouter, AirGapped, DurableJobQueue). Skill: lang-rust. |
-| T12 (RFC 08 Workflows) | orquestrador / `t12-rfc-08-workflows` | 2026-12-11 | Worktree: `../kage-koe/wt-t12-rfc08`. Área: `docs/rfcs/08-workflows.md`. Skill: create-rfc. Depende de: nada; é lida pela T08 (lote 3). |
-| Ordem de integração | T06 → T05 → T01 → T12 | | Tarefas críticas com revisor: T06 e T01. Disco: apenas 14 GiB livres; todos os worktrees compartilham o `target/` da raiz, builds um por vez. |
+| (nenhuma) | | | Lote 1 concluído e integrado. Onda 1 pronta para o **lote 2** (T02, T03, T07, T11) — só depois de o lote 1 ser validado/preparado. |
 
 ## Aguardando o mantenedor (agentes não fazem)
 
@@ -63,6 +58,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-11 | T01 `74402e0`, T06 `41cc8c9`, T05 `b09dccf`, T12 `762fbba` (lote 1 integrado e consolidado) | **Lote 1 da onda 1** concluído: `kage-core transcribe` (aguarda Apple Speech real em hardware), storage v2 (filas/outbox/`update_summary` + busca **37,4 µs**), router resiliente (AirGapped estrutural + fila durável) e RFC 08 Workflows. Fecha o item "busca < 1 ms" do Marco 0. | Claude (orquestrador) |
 | 2026-12-11 | (docs) | Criados `MEMORY.md`, `definition-of-done.md`, `tarefas.md` (onda 1: T01–T12) e `prompt-paralelo.md`; protocolo de iteração no `AGENTS.md` | Claude |
 | 2026-12-11 | `30b151c` | Sessão recuperada de crash passa a ter a duração do áudio salvo, não a hora do `doctor`. Hardware: rodada 12 (legenda ao vivo, 14 de 14) e rodada 13 (`SIGKILL` + `doctor`, 49,184 s) | Antigravity + Claude |
 | 2026-12-10 | `31a75b0` | Docs sincronizados (handoff, RFC 07, auditoria) | Antigravity |

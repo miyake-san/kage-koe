@@ -3,7 +3,7 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-11 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit de código `30b151c`; `origin` em `58405b8`)
+> - **Atualizado em:** 2026-12-11 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit de código `6880c3a`; HEAD de consolidação `a8d15d4`; `origin` em `58405b8`)
 > - **Estado vivo e por onde começar:** [`MEMORY.md`](../../MEMORY.md). **Quando está pronto / quando parar:** [`definition-of-done.md`](definition-of-done.md). **Tarefas com critérios de aceite:** [`tarefas.md`](tarefas.md). **Vários agentes em paralelo:** [`prompt-paralelo.md`](prompt-paralelo.md).
 
 ---
@@ -88,7 +88,7 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **Fatias 1–3 concluídas; 4 quase pronta** | Captura dual-track, FLAC, Silero v5, `SequentialRecognizer` "ao vivo quando livre" (14/14 ao vivo), `kage-core record`, `status`/`sessions`/`search`/`doctor` e recuperação pós-`SIGKILL` (`49,184 s` FLAC + 8 seg `recovered`) validados em hardware; faltam `transcribe`/`models` na CLI e troca de saída (§4.0) |
+| **0** — Core headless | 🟡 **fatia 4 quase pronta** | Captura dual-track, FLAC, Silero v5, `SequentialRecognizer` ao vivo (14/14), `record`/`doctor` validados; lote 1 integrou `transcribe` (pronto p/ hardware), storage v2 (busca 37 µs) e a RFC 08; faltam validar Apple Speech real do `transcribe` (§2g), `models` (T02) e troca de saída (§4.0) |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
 | **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
@@ -98,6 +98,9 @@ Leitura mínima, nesta ordem:
 
 | Commit | Conteúdo |
 |---|---|
+| `742c8c6`, `4a2018a` | `SequentialRecognizer` one-shot + orquestrador `recording` (fatia 4); Apple Speech "ao vivo quando livre" (parciais + fila) |
+| `30b151c` | Sessão recuperada de crash passa a usar a duração do áudio salvo (não a hora do `doctor`) |
+| **Lote 1 (onda 1)** | **T06** `41cc8c9` (storage v2 + filas + busca 37 µs); **T05** `b09dccf` (router resiliente + fila durável); **T01** `74402e0` (`kage-core transcribe`); **T12** `762fbba` (RFC 08 Workflows) |
 | `0684a8f` | RFCs 01–07, as 4 decisões aceitas, os desvios, ADRs 0004–0008 e a config de exemplo |
 | `232df7c` | Fatia 1: `kage-core-bus`, `kage-core-storage` e CLI `kage-core` (`status`/`doctor`/`sessions`/`search`), mais `verify-boundaries` |
 | `d178f57` | Fatia 2: SwiftPM dividido em 5 alvos, Process Tap em `KageMacAudio` e feature `macos-process-tap` |

@@ -124,6 +124,24 @@ Ctrl+C encerra. Opções: `--duration 60`, `--mic-only`, `--mic <auto|default|UI
 
 O binário é `kage-core`: as permissões são pedidas em nome dele (não do `live_probe`), então o macOS pergunta de novo na primeira vez.
 
+### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
+
+Depois de uma sessão real de `record` (que gera `audio.flac` + `transcript.txt`), transcreva o `audio.flac` de novo com o `transcribe` e compare o resultado com o `transcript.txt` original. Use um workspace descartável e rode no **mesmo terminal**:
+```bash
+export KAGE_KOE_DATA_DIR="$HOME/kage-teste"
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- transcribe "<pasta>/audio.flac" --title "Retranscrição"
+```
+Opções: `--lang pt-BR`, `--tag <tag>` (repetível), `--channel mic|system` (para áudio mono; padrão `system`), `--json`.
+
+**O que conferir:**
+1. O comando sai com `✓ Sessão salva em …/recordings/…` e o `metadata.json` da nova sessão tem `"status": "completed"`.
+2. A pasta da nova sessão tem `audio.flac` (FLAC verificado), `transcript.txt`, `transcript.json` e `metadata.json`.
+3. `cargo run -p kage-core-cli -- sessions` lista as duas sessões (a original e a retranscrição) como `completed`; `cargo run -p kage-core-cli -- search "<palavra-dita>"` acha a retranscrição, mesmo sem acento.
+4. Compare os `transcript.txt` (ex.: `diff`): num áudio limpo, o teor das falas **coincide**, embora a segmentação/timing possa diferir um pouco. Reporte se alguma fala sumiu ou errou por completo.
+5. Com áudio estéreo (mic + sistema), as linhas aparecem com `Você:` e `Remoto:` na mesma convenção do `record`.
+
+> Se a retranscrição não pedir/falhar em permissão de Reconhecimento de Fala, libere em Ajustes › Privacidade e Segurança › Reconhecimento de Fala e rode de novo.
+
 **O que conferir:**
 1. As frases aparecem como no `live_probe`, e a linha de status mostra `⏺ mm:ss` com a legenda parcial ao vivo (`Você: …` / `Remoto: …`) quando o reconhecedor está livre, ou `● … falando…`.
 2. Depois do Ctrl+C: `… encerrando`, e então `✓ Sessão salva em …/recordings/…` com `audio.flac`, `transcript.txt` e `reconhecidas N de M` (**N = M**).
