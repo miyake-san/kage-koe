@@ -142,6 +142,46 @@ cargo test -p kage-core-storage --lib vault::keyring_vault -- --ignored
 ```
 Confira: a saída `test result: ok` com o teste `os_keyring_roundtrip_on_real_keystore`; o teste grava, lê e apaga a credencial `dev.miyake.kagekoe` (`llm.teste-mantenedor.api_key`). Se o macOS pedir permissão do Keychain, aceite.
 
+### 2j. Backend `SpeechAnalyzer` (macOS 26) × `SFSpeechRecognizer` (T10)
+
+A T10 adiciona o `SpeechAnalyzer` como segundo motor do Apple Speech. A política `Auto` (padrão) usa o analyzer quando o macOS é 26 ou mais e o asset do idioma está instalado; senão cai para o `SFSpeechRecognizer`, **sem baixar nada**. A variável `KAGE_APPLE_SPEECH_BACKEND` força um motor: `auto`, `analyzer` ou `legacy` (valor inválido é erro).
+
+Rode cada bloco no **mesmo terminal**, na raiz do repositório (o `export` só vale nele).
+
+**1. ABI e sondagem, sem pedir permissão:**
+```bash
+cargo test -p kage-core-stt --features macos-apple-speech --lib apple -- --nocapture
+```
+Esperado: 15 testes `ok` e a linha `Speech TCC: ... | analyzer disponível: true` neste macOS 26.
+
+**2. `live_probe` com o analyzer forçado.** Fale frases curtas e longas, com o mic e o áudio do sistema (um vídeo) ao mesmo tempo, como na rodada 12:
+```bash
+export KAGE_APPLE_SPEECH_BACKEND=analyzer
+```
+```bash
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
+```
+Se aparecer erro de assets, a mensagem diz como instalar. O único passo que baixa é `apple::install_locale_assets("pt-BR")`, que ainda não tem comando de CLI: peça ao orquestrador um mini-exemplo, ou ative o idioma em *Ajustes › Teclado › Ditado*.
+
+**3. `live_probe` com o legado**, mesma fala e mesmo áudio:
+```bash
+export KAGE_APPLE_SPEECH_BACKEND=legacy
+```
+```bash
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
+```
+
+**4. `Auto`.** Abra um terminal novo (sem a variável) e rode o mesmo `live_probe`. Com o idioma instalado, deve escolher o analyzer; com um idioma ainda não instalado para o analyzer, deve usar o legado.
+
+**O que anotar e colar de volta:**
+1. Falas reconhecidas × falas detectadas (esperado `N = M`, como a rodada 12: 14 de 14), erros e `timeouts`.
+2. Latência: do fim da fala até o texto final, e o tempo da 1ª fala (carga do modelo; `.lingering` deve segurar o modelo entre falas).
+3. Precisão: nomes próprios, números e pontuação, analyzer × legado.
+4. Fala simultânea no mic e no sistema: aparece `[erro 301: ...]` ou fala perdida no analyzer? Mesmo que ele aceite concorrência, o `SequentialRecognizer` continua serializando. O resultado decide se ele pode virar paralelo (fora do escopo da T10).
+5. Fala vazia ou ruído: sai um final vazio, ou um `[erro N: ...]` (o legado trata 1110/203 como final vazio)?
+6. O analyzer exige a permissão de Reconhecimento de Fala? Hoje o código exige o mesmo status do legado, por conservadorismo.
+7. O processo termina sem travar ao fim do `live_probe`.
+
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 
 Depois de uma sessão real de `record` (que gera `audio.flac` + `transcript.txt`), transcreva o `audio.flac` de novo com o `transcribe` e compare o resultado com o `transcript.txt` original. Use um workspace descartável e rode no **mesmo terminal**:

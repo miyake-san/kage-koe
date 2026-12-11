@@ -21,10 +21,12 @@
 - **Rodada 12 (`Teste ao vivo`, `115,2 s` FLAC):** Silero v5 + corte de `10 s` (`aa924ce`) + parciais **"ao vivo quando livre"** (`571f040`) com voz + vídeo → **14 de 14 reconhecidas, 14 ao vivo, 0 erros, 0 timeouts** (`13` frases não-vazias salvas). *Nota:* quando o áudio está em inglês com `locale = pt-BR`, o `SFSpeechRecognizer` faz aproximação fonética em português (esperado até o roteamento por idioma / Whisper nos Marcos 1–2).
 - **Rodada 13 (`Teste do pkill` + `doctor`, `49,184 s`):** processo morto com `pkill -9` aos `00:49` → `kage-core doctor` reparou `1` `.part`, converteu `audio.wav` → `audio.flac` (`2.360.832` frames @ `48 kHz` = `49,184 s`, ~100% preservado) e fechou a sessão como `recovered` com os `8` segmentos já gravados. *Bug encontrado e corrigido na hora:* `recover_on_startup` lia `last_activity` **depois** de `repair`/`write_metadata`, registrando `duration_ms` até a hora do `doctor` (`00:01:48` em vez de `00:00:49`); corrigido em `recovery.rs`/`session_store.rs` para usar a duração real do áudio recuperado (ou `mtime` pré-reparo).
 
-**1º passo (próximos itens para fechar o Marco 0):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status) e as tarefas T01, T02 e T06 em [`tarefas.md`](tarefas.md).
-1. **`kage-core transcribe <arquivo>`** (T01, a partir do `batch_transcribe.rs`) e **`kage-core models {list,download,verify}`** (T02).
-2. **Medir a busca em < 1 ms** (T06, item 3 do DoD do Marco 0).
-3. **Troca de saída em hardware (§4.0):** validar em 1 execução de `record` alternando alto-falante ↔ fone durante a captura (`🔁 saída do sistema`).
+**Onda 1 concluída (2026-12-11):** as 12 tarefas T01–T12 estão integradas (ver [`tarefas.md`](tarefas.md)). `transcribe` (T01) e `models` (T02) existem e foram validados em hardware, a busca foi medida em 37 µs (T06).
+
+**1º passo (o que falta):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status).
+1. **Troca de saída em hardware (§4.0):** validar em 1 execução de `record` alternando alto-falante ↔ fone durante a captura (`🔁 saída do sistema`). **É o único item que falta para fechar o Marco 0.**
+2. **T10 em hardware:** comparar o `SpeechAnalyzer` com o `SFSpeechRecognizer` no `live_probe` ([`como-testar.md` §2j](como-testar.md)).
+3. **Onda 2:** o mantenedor aprova a divisão em lotes e as decisões em aberto (seção "Próximo: onda 2" de [`tarefas.md`](tarefas.md)); os critérios de aceite de cada tarefa ainda precisam ser escritos.
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
 - **Como o `record` foi montado** (para reaproveitar no `transcribe` e no app do Marco 1):
@@ -90,8 +92,8 @@ Leitura mínima, nesta ordem:
 |---|---|---|
 | **0** — Core headless | 🟡 **fatia 4 quase pronta** | `transcribe` (T01) validado em hardware, busca medida (37 µs) e `models` (T02) integrado; **só falta a troca de saída de áudio (§4.0)** para fechar o Marco 0 |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
-| **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
-| **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
+| **2** — Router + Summarizer + Conversor + Scheduler + `kage` | 🟡 **blocos de base prontos** | Onda 1 integrou: router resiliente (T05), storage v2 + filas (T06), cofre (T11), summarizer (T07), conversor HTML/TXT/SRT/VTT/PDF (T03/T04), scheduler (T08). Faltam as ligações da onda 2 (emissor IR → Typst, DOCX, `kage`, filas em SQLite, clientes LLM) |
+| **3** — Calendários + Windows/Linux + Diarização | 🟡 **fatia 1 parcial** | T09 trouxe RRULE/fusos/links/dedup/`.ics` local; faltam OAuth, CalDAV, EventKit, cache SQLite e `MeetingAutomationEngine` |
 | **4** — Voice Studio + Ditado + MCP + Criptografia | ⚪ Não iniciado | Depende dos Marcos 2–3 |
 
 ### Commits já feitos
@@ -102,6 +104,7 @@ Leitura mínima, nesta ordem:
 | `30b151c` | Sessão recuperada de crash passa a usar a duração do áudio salvo (não a hora do `doctor`) |
 | **Lote 1 (onda 1)** | **T06** `41cc8c9` (storage v2 + filas + busca 37 µs); **T05** `b09dccf` (router resiliente + fila durável); **T01** `74402e0` (`kage-core transcribe`); **T12** `762fbba` (RFC 08 Workflows) |
 | **Lote 2 (onda 1)** | **T02** `7589539` (`models`/ModelManager com SHA-256); **T03** `7698236` (conversor HTML/TXT/SRT/VTT); **T07** `c3af296` (summarizer fusão+MiniJinja); **T11** `cf35352` (SecretVault) |
+| **Lote 3 (onda 1)** | **T08** `ebae29c` → `d8aa0a7` (scheduler: cron, catch-up, lock, plano incremental, `LocalFolder`); **T09** `0393d28` → `6730118` (calendário: RRULE, fusos, links, dedup, `.ics` local); **T10** `b87b6a8` → `ec695f4` (`SpeechAnalyzer` + fallback legado, ABI do Speech v2; ⏳ hardware); `21d2aa3` (fontes Inter/JetBrains Mono, OFL); **T04** `ede15fa` → `7558884` (motor PDF Typst isolado) e `293a78a` (limites documentados) |
 | `0684a8f` | RFCs 01–07, as 4 decisões aceitas, os desvios, ADRs 0004–0008 e a config de exemplo |
 | `232df7c` | Fatia 1: `kage-core-bus`, `kage-core-storage` e CLI `kage-core` (`status`/`doctor`/`sessions`/`search`), mais `verify-boundaries` |
 | `d178f57` | Fatia 2: SwiftPM dividido em 5 alvos, Process Tap em `KageMacAudio` e feature `macos-process-tap` |
@@ -178,7 +181,10 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | WAV → FLAC | `kage-core-storage/src/audio_codec.rs` | `convert_wav_to_flac` (streaming, memória constante), `verify_flac_matches_wav` (amostra a amostra), `read_wav_format`/`read_flac_format`. Chamado por `finalize_session`; `FinalAudioFormat::{Flac,Wav}` |
 | Circuit breaker | `kage-core-router/src/lib.rs` | `CircuitBreaker::try_acquire() -> Permit` (sonda única RAII), `ProviderFailure::from_http_status`, `parse_retry_after`. **Base do failover do STT ao vivo** |
 | VAD | `kage-core-vad` | `SpeechSegmenter::{push, push_events, flush}`, `EnergyVad`, `SileroOnnxVad` + `init_runtime` (feature `silero`), `VadConfig::{meeting_default, dictation_default}` |
-| STT | `kage-core-stt` | `SequentialRecognizer` (**use esta com Apple Speech**), `StreamingSttSession`, `SttStreamEvent::to_segment`, `LiveTranscriber` (para provedores que aceitam paralelismo); `apple::AppleSpeechSession` + `authorization_status`/`request_authorization`/`check_locale` (feature `macos-apple-speech`) |
+| STT | `kage-core-stt` | `SequentialRecognizer` (**use esta com Apple Speech**), `StreamingSttSession`, `SttStreamEvent::to_segment`, `LiveTranscriber` (para provedores que aceitam paralelismo); `apple::AppleSpeechSession` + `authorization_status`/`request_authorization`/`check_locale` (feature `macos-apple-speech`); **backend `SpeechAnalyzer` (macOS 26) ou legado**: `AppleSpeechBackend::{Auto, Analyzer, Legacy}`, env `KAGE_APPLE_SPEECH_BACKEND`, `install_locale_assets` (download só explícito), ABI do Speech **v2** (T10, ⏳ hardware) |
+| Conversor PDF | `kage-mod-converter/src/pdf/` | `render_pdf`, `render_pdf_with_files`, `KageTypstWorld` (FS virtual em memória, sem rede), `compose`, `EXECUTIVE_CLEAN_TEMPLATE`. Fontes embutidas em `fonts/`. **Rode em worker com timeout** (limites do Typst na RFC 07 §6.1.1) |
+| Scheduler | `kage-mod-scheduler/src/` | `cron` (croner + chrono-tz), `catchup` (coalescido), `lock` (fs2), `plan` + `ArtifactHashStore` (em memória), `destination` (`LocalFolder` atômico), `naming` (`{date}_{title}` sanitizado). Sem loop nem SQLite ainda |
+| Calendário | `kage-mod-calendar/src/` | `recurrence` (RRULE/RDATE/EXDATE/RECURRENCE-ID), `timezone` (Windows → IANA), `links`, `dedup`, `ical::ICalFeedProvider` (`.ics` local) |
 | Orquestrador de sessão | `kage-core-cli/src/recording.rs` | `recording::{start, ActiveRecording::{pump, stop}, channels_for}`: cria a sessão, grava (disco primeiro), transcreve opcionalmente e finaliza. Independente de SO; base do `record` e do app do Marco 1 |
 | Peças da CLI | `kage-core-cli/src/{tcc,live}.rs` | `tcc::ensure_responsible_or_exit` (sempre no início do `main` de binários que pedem TCC); `live::{make_vad, ensure_speech_ready, apple_sequential, format_line, write_transcript}` (feature `macos-live`) |
 | Exemplos de orquestração | `kage-core-cli/examples/{live_probe,batch_transcribe}.rs` | Ao vivo: captura → ingestão → `AnalysisSink` com segmentador por canal → fila. Lote: WAV → canais → 16 kHz → VAD → fila. **Pontos de partida do `kage-core record` e do `transcribe`** |

@@ -100,4 +100,4 @@ Bloqueio / próximo passo sugerido: <texto>
 | Fatia 4: `transcribe` e `models` na CLI | ✅ | **T01** `kage-core transcribe` validada em hardware (§2g) e **T02** `kage-core models` (`b09413f`) integrada (catálogo + download com SHA-256). Com a busca medida (37 µs) e T01/T02 na CLI, **só falta a troca de saída de áudio (§4.0)** para fechar o Marco 0 |
 | §4.0: trocar a saída de áudio durante a captura | ⏳ hardware | O mantenedor roda `record` e troca alto-falante ↔ fone no meio |
 
-O Marco 0 fecha quando esta tabela estiver toda ✅. Não depende do `SpeechAnalyzer`, que foi movido para o Marco 1 e é a tarefa T10.
+O Marco 0 fecha quando esta tabela estiver toda ✅. Não depende do `SpeechAnalyzer`, que foi movido para o Marco 1: a T10 está integrada (`ec695f4`) e aguarda só a comparação em hardware ([`como-testar.md` §2j](como-testar.md)).

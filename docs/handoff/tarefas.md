@@ -19,7 +19,9 @@
 
 ---
 
-## Onda 1 (12 tarefas, em 3 lotes de 4 agentes em paralelo)
+## Onda 1 (12 tarefas, em 3 lotes de 4 agentes em paralelo): ✅ concluída em 2026-12-11
+
+Resta uma validação em hardware: a T10 (`SpeechAnalyzer`), no roteiro [`como-testar.md` §2j](como-testar.md). Todas as outras estão ✅.
 
 Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes rodam **em sequência**: cada um parte do resultado integrado do anterior. Prompts e protocolo em [`prompt-paralelo.md`](prompt-paralelo.md).
 
@@ -118,7 +120,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** PDF (T04), DOCX e o emissor IR → Typst (onda 2).
 
 ### T04: Conversor, parte 2: motor PDF Typst isolado · Marco 2, fatia 3
-- **Status:** 🔵 em andamento · **Lote 3** · **Depende de:** T03 integrada (compartilham `Cargo.toml` e `lib.rs` do conversor).
+- **Status:** ✅ concluída · **Lote 3** · **Depende de:** T03 integrada (compartilham `Cargo.toml` e `lib.rs` do conversor). · **Commit:** `ede15fa` (integrado em `7558884`; nota dos limites em `293a78a`). `typst =0.15.1`; fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1, baixadas pelo mantenedor, commit `21d2aa3`; origem e SHA-256 em `fonts/README.md`). Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms (< 100 ms). Sandbox auditada por revisor independente: 37 documentos hostis, nenhum escapa para disco ou rede. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de `FileId`, cache do `comemo`) documentados em `src/pdf/mod.rs` e na RFC 07 §6.1.1.
 - **Área:** `crates/modules/kage-mod-converter/src/pdf/**`, `crates/modules/kage-mod-converter/fonts/**` (novo) e `crates/modules/kage-mod-converter/tests/pdf_*.rs`.
 - **Exceções:** no `Cargo.toml` e no `src/lib.rs` da crate, só as dependências e o `pub mod pdf;`.
 - **Ler:** RFC 04 §3.3.2 e §3.5.2-B (`executive-clean.typ`); RFC 07, risco #7 (injeção); `templates/pdf/executive-clean.typ`.
@@ -203,7 +205,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** clientes LLM reais e persistência via `update_summary` (onda 2).
 
 ### T08: Scheduler: cron, catch-up, lock e exportação incremental · Marco 2, fatia 4
-- **Status:** 🔵 em andamento · **Lote 3** · **Depende de:** T12 integrada (leia `docs/rfcs/08-workflows.md`). A RFC pode remodelar a camada de workflows, mas estas primitivas valem nos dois casos; se houver contradição, registre como desvio em vez de forçar.
+- **Status:** ✅ concluída · **Lote 3** · **Commit:** `ebae29c` (integrado em `d8aa0a7`). 49 testes no scheduler; sem divergência com a RFC 08. · **Depende de:** T12 integrada (leia `docs/rfcs/08-workflows.md`). A RFC pode remodelar a camada de workflows, mas estas primitivas valem nos dois casos; se houver contradição, registre como desvio em vez de forçar.
 - **Área:** `crates/modules/kage-mod-scheduler/**`.
 - **Exceções:** nenhuma.
 - **Ler:** RFC 04 §3.4.1–§3.4.4; RFC 07 §6.1.2 (decisão de workflows).
@@ -224,7 +226,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
   - binário `kage`.
 
 ### T09: Calendário: RRULE, fusos, links e deduplicação (sem OAuth) · Marco 3, fatia 1
-- **Status:** 🔵 em andamento · **Lote 3** · **Depende de:** nada.
+- **Status:** ✅ concluída · **Lote 3** · **Commit:** `0393d28` (integrado em `6730118`). 57 testes no calendar. Dependências `regex`/`url` fora da tabela da RFC 07 §1 (estão na RFC 05 §8): desvio registrado. · **Depende de:** nada.
 - **Área:** `crates/modules/kage-mod-calendar/**`.
 - **Exceções:** nenhuma.
 - **Ler:** RFC 05 §3.1–§3.5, §4.5, §9.1; ADR-0008.
@@ -251,7 +253,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
   - `MeetingAutomationEngine`.
 
 ### T10: `SpeechAnalyzer` (macOS 26) como backend do Apple Speech · Marco 1, fatia 3
-- **Status:** 🔵 em andamento · **Lote 3** · **Depende de:** T02 integrada (compartilham `kage-core-stt`).
+- **Status:** ⏳ pronta, aguardando hardware · **Lote 3** · **Commit:** `b87b6a8` (integrado em `ec695f4`). ABI do Speech sobe para v2; revisor independente sem achados bloqueantes. Roteiro: [`como-testar.md` §2j](como-testar.md). · **Depende de:** T02 integrada (compartilham `kage-core-stt`).
 - **Área:**
   - `native/macos-bridge/Sources/KageMacSpeech/**`;
   - `native/macos-bridge/include/kage_mac_speech.h` e `native/macos-bridge/Sources/KageMacFFI/include/kage_speech_types.h`;
@@ -311,7 +313,9 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 
 ---
 
-## Onda 2 (depois do merge da onda 1; detalhar critérios antes de abrir)
+## Próximo: onda 2 (critérios de aceite AINDA POR DETALHAR; não abrir antes)
+
+Antes de despachar qualquer uma, o orquestrador (ou o mantenedor) escreve para cada tarefa a mesma ficha da onda 1: área de arquivos, exceções, "Ler", critérios de aceite e fora do escopo. Sem essa ficha, o subagente não tem critério de parada.
 
 | ID | Tarefa | Depende de |
 |---|---|---|
@@ -323,6 +327,25 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 | T18 | `kage-core transcribe --session <id>` (retranscrever) | T01, T06 |
 | T19 | Logs estruturados (`tracing`) com redação de segredos em `AppRuntimeDirs.logs_dir` | — |
 | T20 | CI mínimo (Linux: test + boundaries sem Swift) e diagramas em `docs/architecture/diagrams/` | — |
+| T21 | Isolar o motor PDF num worker/sidecar com timeout, limite de memória e `comemo::evict` (limites do Typst registrados na T04; RFC 07 risco #7) | T04, T13 |
+| T22 | Follow-ups da T10: subcomando para `install_locale_assets`, mostrar o backend em uso no `live_probe`/`record`, mensagem de `ensure_speech_ready` que cite o analyzer, corrigir o vazamento de `SpeechAnalyzer` quando a finalização falha, e tratar fala vazia como final vazio | T10 validada em hardware |
+
+### Proposta de divisão em lotes de 4 (para o mantenedor aprovar; **não executada**)
+
+O critério é o mesmo da onda 1: nenhuma tarefa de um lote edita o mesmo arquivo que outra.
+
+| Lote | Tarefas | Por quê |
+|---|---|---|
+| **4** | T13, T14, T17, T20 | Áreas disjuntas: conversor + `apps/cli` (T13); storage e filas (T14); crate nova do worker STT (T17); CI e docs (T20) |
+| **5** | T15, T16, T21 | T15 mexe no summarizer e usa o cofre (só leitura do storage); T16 na CLI (`record`); T21 no conversor (depois da T13) |
+| **6** | T18, T19, T22 | As três mexem na `kage-core-cli` (`main.rs`, `live.rs`) e T18 também no storage: ficam juntas só se o orquestrador isolar cada área, senão viram 3 lotes de 1 ou 2 |
+
+Pontos que pedem decisão do mantenedor **antes** do lote 4:
+- **T14 e a fronteira do core:** o `ArtifactHashStore` é uma trait do `kage-mod-scheduler` (anel externo). Uma implementação em SQLite dentro de `kage-core-storage` faria o core depender de um módulo, o que é proibido. Opções: (a) mover a trait para o core (`kage-core-bus`); (b) o storage expõe só as tabelas e a implementação mora no módulo, sem `rusqlite`; (c) deixar o `ArtifactHashStore` em SQLite fora da T14.
+- **T15 e os clientes LLM BYOK:** a T05 definiu que eles ficam "em outra crate"; falta decidir o nome e o lugar dela (por exemplo, `kage-mod-llm`).
+- **T10:** o resultado do hardware decide se o `SequentialRecognizer` pode virar paralelo (fora do escopo da T10).
+- **Whisper:** fixar uma SHA-256 oficial, se quiser incluí-lo no catálogo da T02 (pendência do lote 2); a T17 depende disso.
+- **Perguntas em aberto da RFC 08 §6:** escopo da 1ª implementação, schema separado e HMAC de webhook (decide a T14 e a camada de workflows).
 
 ## Concluídas
 
