@@ -15,6 +15,7 @@ use kage_core_bus::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::atomic::{atomic_write_bytes, sha256_file, sha256_hex, TEMP_MARKER};
 use crate::audio_codec;
@@ -184,7 +185,8 @@ pub struct RecoveryReport {
     pub audio_headers_repaired: usize,
     pub orphaned_sessions_reindexed: usize,
     pub interrupted_sessions_recovered: usize,
-    /// Sempre 0 até as filas duráveis (`router_jobs`/`pipeline_jobs`) chegarem no Marco 2.
+    /// Jobs de fila durável (`router_jobs`/`pipeline_jobs`) encontrados em `running` com o
+    /// lease vencido e devolvidos para a fila como `pending` no startup.
     pub stale_jobs_requeued: usize,
     /// `.part` que não puderam ser reparados (deixados intactos para inspeção manual).
     pub unrecoverable_parts: Vec<PathBuf>,
@@ -221,6 +223,14 @@ pub trait SessionStore: Send + Sync {
         session_id: SessionId,
         markdown: &str,
         expected_sha256: Option<&str>,
+    ) -> Result<String, StorageError>;
+    /// Gravador outbox de resumo: `summary.md` atômico em disco, linha em `summaries` e FTS
+    /// atualizados numa única transação do índice. Devolve o SHA-256 do arquivo gravado.
+    async fn update_summary(
+        &self,
+        session_id: SessionId,
+        markdown: &str,
+        template_id: &str,
     ) -> Result<String, StorageError>;
     async fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StorageError>;
     async fn list_sessions(
@@ -268,6 +278,31 @@ impl SqliteSessionStore {
 
     pub fn database(&self) -> &Database {
         &self.db
+    }
+
+    /// Devolve à fila, como `pending`, os jobs de `router_jobs` e `pipeline_jobs` que ficaram em
+    /// `running` com o lease vencido (o processo morreu no meio de um job). Retorna quantos.
+    async fn requeue_stale_jobs(&self) -> Result<usize, StorageError> {
+        let now = Utc::now().timestamp_millis();
+        self.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                // `router_jobs` usa `lease_until_ms` + `updated_at_ms`; `pipeline_jobs` usa
+                // `locked_until_ms` + `updated_at_ms`. `status` vira `pending` para re-claim.
+                let router = tx.execute(
+                    "UPDATE router_jobs SET status = 'pending', lease_until_ms = NULL, updated_at_ms = ?2
+                     WHERE status = 'in_progress' AND lease_until_ms <= ?1",
+                    params![now, now],
+                )?;
+                let pipeline = tx.execute(
+                    "UPDATE pipeline_jobs SET status = 'pending', locked_until_ms = NULL, updated_at_ms = ?2
+                     WHERE status = 'running' AND locked_until_ms <= ?1",
+                    params![now, now],
+                )?;
+                tx.commit()?;
+                Ok(router + pipeline)
+            })
+            .await
     }
 
     pub async fn stats(&self) -> Result<IndexStats, StorageError> {
@@ -376,13 +411,21 @@ impl SqliteSessionStore {
             .to_string_lossy()
             .into_owned();
         let meta_for_db = meta.clone();
+        let session_id_text = session_id.to_string();
         self.db
             .write(move |c| {
-                upsert_session_row(c, &meta_for_db, &rel)?;
-                c.execute(
+                let tx = c.transaction()?;
+                upsert_session_row(&tx, &meta_for_db, &rel)?;
+                tx.execute(
                     "UPDATE sessions SET transcript_text = ?2 WHERE id = ?1",
                     params![meta_for_db.session_id.to_string(), transcript_text],
                 )?;
+                // Outbox (RFC 07 §1.2.2, §3.3): agenda o resumo na MESMA transação da
+                // finalização, antes de qualquer `SessionCompleted` ser publicado.
+                if meta_for_db.status == SessionStatus::Completed {
+                    enqueue_summarize_outbox(&tx, &session_id_text)?;
+                }
+                tx.commit()?;
                 Ok(())
             })
             .await?;
@@ -559,6 +602,10 @@ impl SessionStore for SqliteSessionStore {
                 report.interrupted_sessions_recovered += 1;
             }
         }
+        // Requeue de jobs `running` com lease vencido (de `router_jobs` e `pipeline_jobs`).
+        let stale = self.requeue_stale_jobs().await?;
+        report.stale_jobs_requeued += stale;
+
         Ok(report)
     }
 
@@ -665,6 +712,57 @@ impl SessionStore for SqliteSessionStore {
             })
             .await?;
         Ok(sha)
+    }
+
+    async fn update_summary(
+        &self,
+        session_id: SessionId,
+        markdown: &str,
+        template_id: &str,
+    ) -> Result<String, StorageError> {
+        let dir = self.session_dir_of(session_id).await?;
+        // 1. Disco primeiro (anti-perda): `summary.md` atômico.
+        let summary_path = dir.join(SUMMARY_FILE);
+        let sha = atomic_write_bytes(&summary_path, markdown.as_bytes())?;
+
+        // 2. Índice: linha em `summaries` + coluna `summary_md` + FTS numa única transação.
+        let (id, md, sha_db, now) = (
+            session_id.to_string(),
+            markdown.to_string(),
+            sha.clone(),
+            now_rfc3339(),
+        );
+        let template = template_id.to_string();
+        let rel = self
+            .paths
+            .relative_to_root(&dir)
+            .to_string_lossy()
+            .into_owned();
+        self.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                // FTS externo lê `summary_md` da tabela de conteúdo: UPDATE dispara o trigger.
+                tx.execute(
+                    "UPDATE sessions SET summary_md = ?2, summary_sha256 = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![id, md, sha_db, now],
+                )?;
+                // Histórico: sempre marca o anterior como inativo e insere o novo como ativo.
+                tx.execute(
+                    "UPDATE summaries SET is_active = 0 WHERE session_id = ?1",
+                    params![id],
+                )?;
+                let summary_id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO summaries
+                        (id, session_id, template_id, output_language, provider_used, privacy_profile,
+                         source_hash, file_rel_path, is_active, created_at)
+                     VALUES (?1, ?2, ?3, '', '', '', ?4, ?5, 1, ?6)",
+                    params![summary_id, id, template, sha_db, rel, now],
+                )?;
+                tx.commit()?;
+                Ok(sha_db)
+            })
+            .await
     }
 
     async fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StorageError> {
@@ -975,6 +1073,30 @@ fn upsert_session_row(
             meta.privacy_profile,
             meta.status.as_str(),
             now,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Outbox: agenda o job `summarize_session` na fila de pós-processamento. Chamada dentro da
+/// MESMA transação que finaliza a sessão (`finalize_inner`), garantindo que o agendamento
+/// sobrevive até mesmo se o app fechar antes de publicar `SessionCompleted`.
+fn enqueue_summarize_outbox(c: &Connection, session_id: &str) -> Result<(), StorageError> {
+    let now = Utc::now().timestamp_millis();
+    let dedupe_key = format!("summarize:{session_id}");
+    let payload = serde_json::json!({ "session_id": session_id });
+    c.execute(
+        "INSERT INTO pipeline_jobs
+            (id, job_kind, session_id, dedupe_key, payload_json, status, priority,
+             attempts, max_attempts, next_attempt_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'summarize_session', ?2, ?3, ?4, 'pending', 100, 0, 5, ?5, ?5, ?5)
+         ON CONFLICT(dedupe_key) DO NOTHING",
+        params![
+            Uuid::new_v4().to_string(),
+            session_id,
+            dedupe_key,
+            payload.to_string(),
+            now
         ],
     )?;
     Ok(())
@@ -1622,5 +1744,244 @@ mod tests {
         );
         assert_eq!(build_fts_query("a\"b OR").unwrap(), "\"ab\"* \"OR\"*");
         assert!(build_fts_query("* ( )").is_none());
+    }
+
+    // --- T06: outbox, summaries, re-gradação de jobs e benchmark da busca ---
+
+    #[tokio::test]
+    async fn finalize_enqueues_summarize_outbox_on_same_transaction() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let started = Utc::now();
+        store
+            .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Outbox"))
+            .await
+            .unwrap();
+        store
+            .append_segments(&[seg(
+                id,
+                0,
+                AudioChannelSource::LocalMic,
+                "um termo único outbox",
+                true,
+            )])
+            .await
+            .unwrap();
+        store
+            .finalize_session(id, started + chrono::Duration::seconds(10))
+            .await
+            .unwrap();
+
+        // Outbox: existe exatamente um job `summarize_session` para esta sessão.
+        let db = store.database();
+        let rows: i64 = db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM pipeline_jobs WHERE job_kind = 'summarize_session' AND session_id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        // Idempotente por dedupe: finalizar de novo não cria um segundo job.
+        store
+            .finalize_session(id, started + chrono::Duration::seconds(20))
+            .await
+            .unwrap();
+        let rows: i64 = db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM pipeline_jobs WHERE job_kind = 'summarize_session' AND session_id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn update_summary_writes_disk_and_indexes_fts() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let started = Utc::now();
+        let dir = store
+            .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Resumo"))
+            .await
+            .unwrap();
+        let sha = store
+            .update_summary(
+                id,
+                "Decisão rural: contratar auditoria fiscal",
+                "technical-adr",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SUMMARY_FILE)).unwrap(),
+            "Decisão rural: contratar auditoria fiscal"
+        );
+        assert_eq!(sha, sha256_file(&dir.join(SUMMARY_FILE)).unwrap());
+
+        // A busca acha um termo do resumo (FTS reindexado).
+        let hits = store.search_fts("auditoria", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        let db = store.database();
+        let rows: i64 = db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM summaries WHERE session_id = ?1 AND is_active = 1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        // Segunda versão: o anterior vira inativo, o novo fica ativo.
+        store
+            .update_summary(id, "Rascunho novo com outro conteúdo", "one-on-one")
+            .await
+            .unwrap();
+        let hits = store.search_fts("rascunho", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            reads_count(
+                db,
+                "SELECT COUNT(*) FROM summaries WHERE session_id = ?1 AND is_active = 0",
+                &id
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_requeues_jobs_with_expired_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let db = store.database();
+        // Cria uma sessão para a FK e um job `running` com lease vencido em cada fila.
+        let id = Uuid::new_v4();
+        let started = Utc::now();
+        store
+            .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Requeue"))
+            .await
+            .unwrap();
+        let now = Utc::now().timestamp_millis();
+        let (sid, now_ms) = (id.to_string(), now);
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO pipeline_jobs (id, job_kind, session_id, dedupe_key, payload_json, status,
+                    next_attempt_at_ms, locked_until_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'stt_reprocess', ?2, 'k1', '{}', 'running', ?3, ?4, ?3, ?3)",
+                params![Uuid::new_v4().to_string(), sid, now_ms - 100, now_ms - 50],
+            )?;
+            c.execute(
+                "INSERT INTO router_jobs (id, domain, session_id, idempotency_key, privacy_profile, payload_ref_json,
+                    status, next_attempt_at_ms, lease_until_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'stt', ?2, 'k2', 'hybrid_with_local_fallback', '{}', 'in_progress', ?3, ?4, ?3, ?3)",
+                params![Uuid::new_v4().to_string(), id.to_string(), now_ms - 100, now_ms - 50],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(report.stale_jobs_requeued, 2);
+        // Ambos voltaram a `pending` e estão claimáveis.
+        let (a, b): (i64, i64) = db
+            .read(move |c| {
+                Ok((
+                    c.query_row(
+                        "SELECT COUNT(*) FROM pipeline_jobs WHERE status = 'pending' AND job_kind = 'stt_reprocess'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM router_jobs WHERE status = 'pending' AND domain = 'stt'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(a, 1);
+        assert_eq!(b, 1);
+    }
+
+    /// Benchmark do Marco 0 (DoD §5): 1.000 sessões × 50 segmentos. A mediana do `search` em
+    /// `--release` deve ser < 1 ms. Rode com `cargo test -p kage-core-storage --release -- --ignored`.
+    #[tokio::test]
+    #[ignore = "benchmark: roda o cronômetro de 1.000 buscas em --release"]
+    async fn benchmark_search_under_1ms_1000x50() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        const SESSIONS: usize = 1_000;
+        const SEGMENTS: usize = 50;
+        let seq = AtomicU32::new(0);
+        for s in 0..SESSIONS {
+            let id = Uuid::new_v4();
+            let dir = store
+                .create_session(
+                    id,
+                    CaptureMode::MeetingDualTrack,
+                    Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+                    &meta(format!("Sessão {s}").as_str()),
+                )
+                .await
+                .unwrap();
+            let _ = dir;
+            let segments: Vec<TranscriptSegment> = (0..SEGMENTS)
+                .map(|k| {
+                    let n = seq.fetch_add(1, Ordering::Relaxed);
+                    seg(
+                        id,
+                        (k * 1000) as u64,
+                        AudioChannelSource::LocalMic,
+                        &format!("termo comum número {n} para busca"),
+                        true,
+                    )
+                })
+                .collect();
+            store.append_segments(&segments).await.unwrap();
+        }
+        let query = "termo comum número";
+        // Aquece e garante que a consulta tem resultado.
+        assert!(store.search_fts(query, 10).await.unwrap().is_empty());
+        const RUNS: u32 = 1_000;
+        let mut times = Vec::with_capacity(RUNS as usize);
+        for _ in 0..RUNS {
+            let start = std::time::Instant::now();
+            let _ = store.search_fts(query, 10).await.unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        let median = times[RUNS as usize / 2];
+        println!(
+            "[bench] 1.000 sessões × 50 segmentos: mediana = {:?} (< 1 ms esperado)",
+            median
+        );
+        assert!(
+            median < std::time::Duration::from_millis(1),
+            "mediana da busca {median:?} >= 1 ms"
+        );
+    }
+
+    async fn reads_count(db: &Database, sql: &str, session_id: &Uuid) -> i64 {
+        let id = session_id.to_string();
+        let sql_owned = sql.to_string();
+        db.read(move |c| Ok(c.query_row(&sql_owned, params![id], |r| r.get::<_, i64>(0))?))
+            .await
+            .unwrap()
     }
 }

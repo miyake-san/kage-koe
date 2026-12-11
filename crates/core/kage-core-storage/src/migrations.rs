@@ -17,11 +17,18 @@ pub struct Migration {
 
 pub const CORE_COMPONENT: &str = "core_storage";
 
-pub const CORE_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "sessions_transcripts_fts",
-    sql: include_str!("../migrations/core_storage/0001_sessions_transcripts_fts.sql"),
-}];
+pub const CORE_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "sessions_transcripts_fts",
+        sql: include_str!("../migrations/core_storage/0001_sessions_transcripts_fts.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "router_pipeline_summaries",
+        sql: include_str!("../migrations/core_storage/0002_router_pipeline_summaries.sql"),
+    },
+];
 
 const BOOTSTRAP_SQL: &str = "
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -75,7 +82,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         assert_eq!(
             apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
-            1
+            2
         );
         assert_eq!(
             apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
@@ -84,12 +91,68 @@ mod tests {
 
         let tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sessions','transcript_segments','sessions_fts','transcript_fts')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sessions','transcript_segments','sessions_fts','transcript_fts','router_jobs','pipeline_jobs','summaries')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 4);
+        assert_eq!(tables, 7);
+    }
+
+    #[test]
+    fn v2_migration_applies_after_v1_and_is_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Aplica só a v1 e grava dados de sessão (o que existia no Marco 0).
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, &CORE_MIGRATIONS[..1]).unwrap(),
+            1
+        );
+        conn.execute(
+            "INSERT INTO sessions (id, slug, dir_path, title, started_at, capture_mode, audio_format,
+                attendees_json, attendees_text, tags_json, tags_text, privacy_profile, status,
+                metadata_updated_at, created_at, updated_at)
+             VALUES ('s1', 'sess', '/p', 'T', '2026-01-01T00:00:00Z', 'MeetingDualTrack', 'flac', '[]', '', '[]', '',
+                'HybridWithLocalFallback', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        // Aplica a v2 em cima: dados da v1 não podem ser perdidos.
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            1
+        );
+        let preserved: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE id = 's1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            preserved, 1,
+            "dados da v1 preservados na migração para a v2"
+        );
+
+        // Idempotente: rodar de novo não faz nada nem duplica linhas.
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            0
+        );
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE component = ?1 AND name = ?2",
+                params![CORE_COMPONENT, "router_pipeline_summaries"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 2);
+        let jobs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pipeline_jobs WHERE job_kind = 'summarize_session'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(jobs, 0);
     }
 
     #[test]
@@ -106,6 +169,6 @@ mod tests {
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(rows, 2);
+        assert_eq!(rows, 3);
     }
 }

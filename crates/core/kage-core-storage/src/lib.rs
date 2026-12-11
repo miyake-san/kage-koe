@@ -16,6 +16,7 @@ pub mod audio_codec;
 mod db;
 pub mod migrations;
 mod paths;
+pub mod pipeline_jobs;
 pub mod recovery;
 mod session_store;
 
@@ -31,6 +32,7 @@ pub use paths::{
     effective_exe_dir, is_system_dir, sanitize_slug, AppRuntimeDirs, OsBaseDirs, RuntimeMode,
     WorkspacePaths, BUNDLE_ID,
 };
+pub use pipeline_jobs::{JobStatus, PipelineJob, PipelineJobQueue, SqlitePipelineJobQueue};
 pub use session_store::{
     AudioFileInfo, FinalAudioFormat, FinalizedSession, IndexStats, RecoveryReport, SearchHit,
     SessionMetadataFile, SessionStatus, SessionStore, SessionSummary, SqliteSessionStore,
