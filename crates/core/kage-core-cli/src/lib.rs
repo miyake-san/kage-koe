@@ -4,3 +4,6 @@
 pub mod live;
 pub mod recording;
 pub mod tcc;
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+pub mod transcribe;
+pub mod transcription;

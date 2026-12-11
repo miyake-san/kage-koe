@@ -36,6 +36,8 @@ kage-core-router = { path = "../kage-core-router", optional = true }
 kage-core-storage = { path = "../kage-core-storage" }
 kage-core-stt = { path = "../kage-core-stt" }
 kage-core-vad = { path = "../kage-core-vad" }
+# Decodificador FLAC 100% Rust (entrada `--flac` do `transcribe`).
+claxon = "0.4.3"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

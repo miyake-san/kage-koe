@@ -7,9 +7,13 @@
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use kage_core_audio::MicDeviceSelection;
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+use kage_core_bus::AudioChannelSource;
 use kage_core_storage::{
     effective_exe_dir, AppRuntimeDirs, OsBaseDirs, SessionStore, SqliteSessionStore, StorageError,
     WorkspacePaths,
@@ -55,6 +59,28 @@ enum Command {
     },
     /// Grava uma sessão (mic + áudio do sistema) com transcrição ao vivo. Ctrl+C encerra.
     Record(RecordArgs),
+    /// Transcreve um arquivo de áudio (`audio.wav`/`audio.flac`) numa nova sessão `completed`.
+    Transcribe {
+        path: PathBuf,
+        #[command(flatten)]
+        args: TranscribeArgs,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct TranscribeArgs {
+    /// Título da sessão (nome da pasta e busca).
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Idioma da transcrição (Apple Speech on-device).
+    #[arg(long, default_value = "pt-BR")]
+    pub lang: String,
+    /// Etiquetas da sessão (repetível).
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Canal usado quando o áudio é mono: `mic` (Você) ou `system` (Remoto; padrão).
+    #[arg(long, default_value = "system", value_name = "mic|system")]
+    pub channel: String,
 }
 
 #[derive(Args, Debug)]
@@ -88,7 +114,8 @@ pub struct RecordArgs {
 impl Command {
     /// Comandos que pedem permissões do TCC (microfone, áudio do sistema, fala).
     fn needs_tcc(&self) -> bool {
-        cfg!(all(target_os = "macos", feature = "macos-live")) && matches!(self, Self::Record(_))
+        cfg!(all(target_os = "macos", feature = "macos-live"))
+            && matches!(self, Self::Record(_) | Self::Transcribe { .. })
     }
 }
 
@@ -128,6 +155,32 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::Record(_) => {
             return Err(
                 "este kage-core foi compilado sem captura de áudio; no macOS, use \
+                        `cargo build -p kage-core-cli --features macos-live`"
+                    .into(),
+            )
+        }
+        #[cfg(all(target_os = "macos", feature = "macos-live"))]
+        Command::Transcribe { path, args } => {
+            let mono = match args.channel.as_str() {
+                "mic" => AudioChannelSource::LocalMic,
+                "system" => AudioChannelSource::SystemAudio,
+                other => {
+                    return Err(format!("--channel inválido: `{other}` (use mic|system)").into())
+                }
+            };
+            let ta = kage_core_cli::transcribe::TranscribeArgs {
+                input: path,
+                title: args.title,
+                tags: args.tags,
+                lang: args.lang,
+                channel: mono,
+            };
+            kage_core_cli::transcribe::run(Arc::new(store), ta, cli.json).await?;
+        }
+        #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+        Command::Transcribe { .. } => {
+            return Err(
+                "este kage-core foi compilado sem transcrição; compile com Apple Speech no macOS:
                         `cargo build -p kage-core-cli --features macos-live`"
                     .into(),
             )

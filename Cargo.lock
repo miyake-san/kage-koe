@@ -476,6 +476,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "claxon",
  "kage-core-audio",
  "kage-core-bus",
  "kage-core-router",
