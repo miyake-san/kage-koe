@@ -38,7 +38,12 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 2 concluído, integrado e **validado em hardware**: T11 (Keychain) e T02 (`models download/verify silero-vad-v5`) confirmados pelo mantenedor em 2026-12-11. Pronto para o **lote 3** (T04, T08, T09, T10). |
+| T04 | 🔵 subagente (branch/worktree a registrar) | 2026-12-11 | Lote 3 (último da onda 1). Âncora: tag `onda1-lote3-base` = `dfbe24e`. Sandbox do Typst é crítica (revisor antes de integrar). |
+| T08 | 🔵 subagente (branch/worktree a registrar) | 2026-12-11 | Lê `docs/rfcs/08-workflows.md`; divergência com a RFC vira "Desvios da RFC". |
+| T09 | 🔵 subagente (branch/worktree a registrar) | 2026-12-11 | Sem OAuth; só `.ics` local. |
+| T10 | 🔵 subagente (branch/worktree a registrar) | 2026-12-11 | Única que mexe na ponte Swift; não muda `StreamingSttSession`. Crítica (revisor: ABI e fallback). |
+
+Ordem de integração do lote 3: T04, T08, T09, T10. Os `target/` dos subagentes ficam no disco do sistema (77 GiB livres no início).
 
 ## Pendências registradas no lote 2
 - **T02 (catálogo):** `silero-vad-v5` entra com SHA por trust-on-first-use (igual ao `scripts/fetch-vad-assets.sh`); **Whisper fica FORA** do catálogo até haver uma SHA-256 de fonte oficial verificável (o mantenedor decide/fixa).

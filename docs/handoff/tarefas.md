@@ -118,7 +118,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** PDF (T04), DOCX e o emissor IR → Typst (onda 2).
 
 ### T04: Conversor, parte 2: motor PDF Typst isolado · Marco 2, fatia 3
-- **Status:** ⬜ · **Lote 3** · **Depende de:** T03 integrada (compartilham `Cargo.toml` e `lib.rs` do conversor).
+- **Status:** 🔵 em andamento · **Lote 3** · **Depende de:** T03 integrada (compartilham `Cargo.toml` e `lib.rs` do conversor).
 - **Área:** `crates/modules/kage-mod-converter/src/pdf/**`, `crates/modules/kage-mod-converter/fonts/**` (novo) e `crates/modules/kage-mod-converter/tests/pdf_*.rs`.
 - **Exceções:** no `Cargo.toml` e no `src/lib.rs` da crate, só as dependências e o `pub mod pdf;`.
 - **Ler:** RFC 04 §3.3.2 e §3.5.2-B (`executive-clean.typ`); RFC 07, risco #7 (injeção); `templates/pdf/executive-clean.typ`.
@@ -203,7 +203,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** clientes LLM reais e persistência via `update_summary` (onda 2).
 
 ### T08: Scheduler: cron, catch-up, lock e exportação incremental · Marco 2, fatia 4
-- **Status:** ⬜ · **Lote 3** · **Depende de:** T12 integrada (leia `docs/rfcs/08-workflows.md`). A RFC pode remodelar a camada de workflows, mas estas primitivas valem nos dois casos; se houver contradição, registre como desvio em vez de forçar.
+- **Status:** 🔵 em andamento · **Lote 3** · **Depende de:** T12 integrada (leia `docs/rfcs/08-workflows.md`). A RFC pode remodelar a camada de workflows, mas estas primitivas valem nos dois casos; se houver contradição, registre como desvio em vez de forçar.
 - **Área:** `crates/modules/kage-mod-scheduler/**`.
 - **Exceções:** nenhuma.
 - **Ler:** RFC 04 §3.4.1–§3.4.4; RFC 07 §6.1.2 (decisão de workflows).
@@ -224,7 +224,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
   - binário `kage`.
 
 ### T09: Calendário: RRULE, fusos, links e deduplicação (sem OAuth) · Marco 3, fatia 1
-- **Status:** ⬜ · **Lote 3** · **Depende de:** nada.
+- **Status:** 🔵 em andamento · **Lote 3** · **Depende de:** nada.
 - **Área:** `crates/modules/kage-mod-calendar/**`.
 - **Exceções:** nenhuma.
 - **Ler:** RFC 05 §3.1–§3.5, §4.5, §9.1; ADR-0008.
@@ -251,7 +251,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
   - `MeetingAutomationEngine`.
 
 ### T10: `SpeechAnalyzer` (macOS 26) como backend do Apple Speech · Marco 1, fatia 3
-- **Status:** ⬜ · **Lote 3** · **Depende de:** T02 integrada (compartilham `kage-core-stt`).
+- **Status:** 🔵 em andamento · **Lote 3** · **Depende de:** T02 integrada (compartilham `kage-core-stt`).
 - **Área:**
   - `native/macos-bridge/Sources/KageMacSpeech/**`;
   - `native/macos-bridge/include/kage_mac_speech.h` e `native/macos-bridge/Sources/KageMacFFI/include/kage_speech_types.h`;
