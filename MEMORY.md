@@ -38,10 +38,10 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T04 | 🔵 branch `worktree-agent-ad126690e6a1b9133` · `/Volumes/miyake-san-data/projects/kage-koe/.claude/worktrees/agent-ad126690e6a1b9133` | 2026-12-11 | Relançada (1ª tentativa ficou na base errada e foi descartada, sem trabalho perdido). Sandbox do Typst é crítica (revisor antes de integrar). |
+| T04 | 🔵 branch `worktree-agent-a163a15d22bad486c` · `/Volumes/miyake-san-data/projects/kage-koe/.claude/worktrees/agent-a163a15d22bad486c` | 2026-12-11 | 3ª tentativa. 1ª: base errada; 2ª: sem acesso de rede para as fontes (⛔). Fontes baixadas pelo mantenedor e commitadas em `21d2aa3`. `typst =0.15.1`. Sandbox do Typst é crítica (revisor antes de integrar). |
 | T08 | ✅ integrada `d8aa0a7` · branch `worktree-agent-a0eb46fb153b92ad1` (commit `ebae29c`) | 2026-12-11 | Sem divergência com a RFC 08; ver desvio da RFC 04 §3.4.2 (`grace`). |
 | T09 | ✅ integrada `6730118` · branch `worktree-agent-a75a234272e616b06` (commit `0393d28`) | 2026-12-11 | Dependências `regex`/`url` fora da tabela da RFC 07 §1 (estão na RFC 05 §8): desvio a registrar. |
-| T10 | 🔵 branch `worktree-agent-a7e2193df94ee7779` · `/Volumes/miyake-san-data/projects/kage-koe/.claude/worktrees/agent-a7e2193df94ee7779` | 2026-12-11 | Relançada (idem T04). Única que mexe na ponte Swift. Crítica (revisor: ABI e fallback). |
+| T10 | ⏳ integrada `ec695f4` · branch `worktree-agent-a7e2193df94ee7779` (commit `b87b6a8`) | 2026-12-11 | Revisor: sem bloqueantes (ABI v2, fallback, sem download implícito). Pendente: validação em hardware do analyzer. |
 
 Ordem de integração do lote 3: T04, T08, T09, T10 (T08 e T09 já entraram, por serem independentes). Âncora: tag `onda1-lote3-base` = `dfbe24e`. **Atenção:** o Agent tool cria worktrees a partir da `main` do checkout principal (`e11ad09`), não da branch do lote; cada subagente precisa de `git merge --ff-only miyake-san/chore-rust-workspace-setup` antes de editar. Os `target/` ficam em `/Volumes/miyake-san-data` (801 GiB livres).
 
