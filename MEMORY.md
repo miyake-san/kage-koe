@@ -35,11 +35,11 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T01 (transcribe) | orquestrador / `t01-transcribe` | 2026-12-11 | Lote 1, onda 1. Área: `crates/core/kage-core-cli` (transcription.rs, transcribe.rs, batch_transcribe.rs, lib.rs, main.rs). Skill: lang-rust. |
-| T06 (storage v2 + busca) | orquestrador / `t06-storage-v2` | 2026-12-11 | Lote 1, onda 1. Área: `crates/core/kage-core-storage` (migrações v2, filas, summaries, update_summary, busca < 1 ms). Crítica: subagente revisor antes de integrar. Skill: lang-rust. |
-| T05 (router) | orquestrador / `t05-router` | 2026-12-11 | Lote 1, onda 1. Área: `crates/core/kage-core-router` (ResilientRouter, AirGapped, DurableJobQueue). Skill: lang-rust. |
-| T12 (RFC 08 Workflows) | orquestrador / `t12-rfc-08-workflows` | 2026-12-11 | Lote 1, onda 1. Área: `docs/rfcs/08-workflows.md`. Skill: create-rfc. Depende de: nada; é lida pela T08 (lote 3). |
-| Ordem de integração | T06 → T05 → T01 → T12 | | Tarefas críticas com revisor: T06 e T01. |
+| T01 (transcribe) | orquestrador / `t01-transcribe` | 2026-12-11 | Worktree: `../kage-koe/wt-t01-transcribe`. Área: `crates/core/kage-core-cli` (transcription.rs, transcribe.rs, batch_transcribe.rs, lib.rs, main.rs). Skill: lang-rust. |
+| T06 (storage v2 + busca) | orquestrador / `t06-storage-v2` | 2026-12-11 | Worktree: `../kage-koe/wt-t06-storage`. Área: `crates/core/kage-core-storage` (migrações v2, filas, summaries, update_summary, busca < 1 ms). Crítica: revisor antes de integrar. Skill: lang-rust. |
+| T05 (router) | orquestrador / `t05-router` | 2026-12-11 | Worktree: `../kage-koe/wt-t05-router`. Área: `crates/core/kage-core-router` (ResilientRouter, AirGapped, DurableJobQueue). Skill: lang-rust. |
+| T12 (RFC 08 Workflows) | orquestrador / `t12-rfc-08-workflows` | 2026-12-11 | Worktree: `../kage-koe/wt-t12-rfc08`. Área: `docs/rfcs/08-workflows.md`. Skill: create-rfc. Depende de: nada; é lida pela T08 (lote 3). |
+| Ordem de integração | T06 → T05 → T01 → T12 | | Tarefas críticas com revisor: T06 e T01. Disco: apenas 14 GiB livres; todos os worktrees compartilham o `target/` da raiz, builds um por vez. |
 
 ## Aguardando o mantenedor (agentes não fazem)
 
