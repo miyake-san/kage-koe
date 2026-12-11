@@ -2,8 +2,20 @@
 //!
 //! Ponto de entrada: [`render_pdf`]. O `World` ([`KageTypstWorld`]) só enxerga o documento e os
 //! arquivos passados explicitamente, as fontes ficam embutidas no binário e a data vem dos inputs,
-//! então a mesma entrada gera sempre os mesmos bytes. Falhas viram [`PdfError`] (nunca pânico) e
+//! então a mesma entrada gera sempre os mesmos bytes. Falhas de compilação viram [`PdfError`] e
 //! não afetam captura nem transcrição (AGENTS.md §2).
+//!
+//! # Limites conhecidos (o chamador precisa tratá-los; ver RFC 07, risco #7)
+//!
+//! - O Typst não impõe limite de tempo nem de memória: um documento hostil pode travar ou esgotar
+//!   a RAM. Rode `render_pdf` num worker/sidecar encerrável, com timeout.
+//! - `plugin(bytes(...))` executa WASM vindo do próprio documento (sem I/O, mas sem limite de
+//!   combustível). O emissor `DocumentIr` -> Typst da onda 2 não pode gerar código a partir de
+//!   conteúdo de usuário, só texto escapado.
+//! - O interner de `FileId` do Typst é global e tem teto de 65.535 caminhos únicos por processo;
+//!   esgotá-lo causa pânico até reiniciar o processo.
+//! - O cache do `comemo` cresce a cada compilação; processos longos devem chamar
+//!   `typst::comemo::evict`.
 //!
 //! Fora do escopo desta parte: converter `DocumentIr` -> markup Typst (com `escape_typst_text`) e
 //! DOCX. [`compose`] só anexa um corpo já em Typst ao tema.
