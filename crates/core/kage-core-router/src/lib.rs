@@ -10,11 +10,22 @@
 //! - **Cooldown por tipo de falha:** `429` respeita `Retry-After`; credencial (`401/403`) e cota
 //!   (`402`) abrem o circuito na hora, com cooldowns próprios (600 s e 1800 s).
 
+pub mod queue;
+pub mod resilient;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use queue::{
+    DurableJobQueue, InMemoryJobQueue, QueueError, RouteDomain, RouterJob, RouterJobStatus,
+};
+pub use resilient::{
+    ProviderLocality, ResilientRouter, RetryPolicy, RoutePolicy, RoutedProvider,
+    RouterExecutionError,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrivacyProfile {
