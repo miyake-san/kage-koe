@@ -19,6 +19,7 @@ use kage_core_storage::{
     WorkspacePaths,
 };
 
+pub mod models;
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
 mod record;
 
@@ -64,6 +65,35 @@ enum Command {
         path: PathBuf,
         #[command(flatten)]
         args: TranscribeArgs,
+    },
+    /// Gerencia modelos locais (listar, baixar, verificar, remover).
+    Models(ModelsArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ModelsArgs {
+    #[command(subcommand)]
+    pub action: ModelsActionArgs,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ModelsActionArgs {
+    /// Lista os modelos do catálogo embutido e se estão instalados/verificados.
+    List,
+    /// Baixa e verifica um modelo do catálogo (exige `--features model-download`).
+    Download {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Verifica se um modelo (ou todos) está instalado e com SHA-256 conferido.
+    Verify {
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Remove um modelo instalado.
+    Remove {
+        #[arg(value_name = "ID")]
+        id: String,
     },
 }
 
@@ -178,6 +208,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             kage_core_cli::transcribe::run(Arc::new(store), ta, cli.json).await?;
         }
         #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+        Command::Models(args) => {
+            let action = match args.action {
+                ModelsActionArgs::List => models::ModelsAction::List,
+                ModelsActionArgs::Download { id } => models::ModelsAction::Download { id },
+                ModelsActionArgs::Verify { id } => models::ModelsAction::Verify { id },
+                ModelsActionArgs::Remove { id } => models::ModelsAction::Remove { id },
+            };
+            models::run(paths, action, cli.json).await?;
+        }
         Command::Transcribe { .. } => {
             return Err(
                 "este kage-core foi compilado sem transcrição; compile com Apple Speech no macOS:

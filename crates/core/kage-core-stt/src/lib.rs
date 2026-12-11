@@ -7,8 +7,13 @@
 
 #[cfg(all(target_os = "macos", feature = "macos-apple-speech"))]
 pub mod apple;
+pub mod models;
 pub mod sequential;
 pub mod streaming;
+
+#[cfg(feature = "model-download")]
+pub use models::HttpModelManager;
+pub use models::{ModelCatalogEntry, ModelManager, ModelManagerError};
 
 pub use sequential::{SequentialRecognizer, SequentialStats};
 

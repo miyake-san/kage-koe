@@ -24,6 +24,8 @@ macos-live = [
     "kage-core-stt/macos-apple-speech",
     "kage-core-vad/silero",
 ]
+# Download/verificação de modelos (`kage-core models download/verify`).
+model-download = ["kage-core-stt/model-download"]
 
 [dependencies]
 chrono.workspace = true
