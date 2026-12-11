@@ -124,6 +124,24 @@ Ctrl+C encerra. Opções: `--duration 60`, `--mic-only`, `--mic <auto|default|UI
 
 O binário é `kage-core`: as permissões são pedidas em nome dele (não do `live_probe`), então o macOS pergunta de novo na primeira vez.
 
+### 2h. `models download` real (T02)
+Baixa o modelo Silero do catálogo embutido com verificação SHA-256 (requer a CLI com `--features model-download`) num workspace descartável:
+```bash
+export KAGE_KOE_DATA_DIR="$HOME/kage-teste"
+cargo run -p kage-core-cli --features model-download --bin kage-core -- models list
+cargo run -p kage-core-cli --features model-download --bin kage-core -- models download silero-vad-v5
+cargo run -p kage-core-cli --features model-download --bin kage-core -- models verify silero-vad-v5
+```
+Confira: `models download silero-vad-v5` baixa e instala em `$HOME/kage-teste/_system/models/silero-vad-v5` com `.verified.json`, e `verify` devolve `✓`; o silero usa trust-on-first-use (igual ao `fetch-vad-assets.sh`). Para fixar um SHA conhecido, exporte `SILERO_SHA256` antes.
+
+### 2i. SecretVault no Keychain (T11; roda no seu terminal)
+Os testes do `OsKeyringVault` tocam o Keychain e ficam `#[ignore]` (pedem permissão). Para rodar:
+```bash
+cd /Users/miyake-san/orca/workspaces/kage-koe/dogfish
+cargo test -p kage-core-storage --lib vault::keyring_vault -- --ignored
+```
+Confira: a saída `test result: ok` com o teste `os_keyring_roundtrip_on_real_keystore`; o teste grava, lê e apaga a credencial `dev.miyake.kagekoe` (`llm.teste-mantenedor.api_key`). Se o macOS pedir permissão do Keychain, aceite.
+
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 
 Depois de uma sessão real de `record` (que gera `audio.flac` + `transcript.txt`), transcreva o `audio.flac` de novo com o `transcribe` e compare o resultado com o `transcript.txt` original. Use um workspace descartável e rode no **mesmo terminal**:

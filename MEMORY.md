@@ -10,9 +10,13 @@
 
 ## Estado atual (2026-12-11)
 
-- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `6880c3a` (T01); HEAD `a8d15d4` com a consolidação do lote 1 · **`origin`:** `58405b8` (o push só acontece com aprovação explícita do mantenedor).
-- **Lote 1 da onda 1 concluído (T01, T06, T05, T12), todos integrados com checagens verdes.** O que mudou desde o estado anterior:
-  - **T01 `kage-core transcribe`** — `transcribe.rs`/`transcription.rs` OS-independente (decode .wav/.flac, split de canais, VAD/STT injetado). Cria sessão `completed` (FLAC + transcripts). **✅ Validada em hardware 2026-12-11** (§2g: retranscrição do `audio.flac` 18:19 → sessão `18-24_ret2`, 18 segmentos, teor coincidente).
+- **Branch:** `miyake-san/chore-rust-workspace-setup` · **lote 2. **último commit de integração:**`e7087f1` (T07) + consolidação a seguir · **`origin`:** `58405b8..28e86ba` já enviado (o push só acontece com aprovação explícita).
+- **Lote 1 (T01/T06/T05/T12) e Lote 2 (T02/T03/T07/T11) da onda 1 concluídos e integrados, checagens verdes.** O que o lote 2 trouxe:
+  - **T02 `kage-core models`** — `ModelManager`/`HttpModelManager` (`kage-core-stt`, feature `model-download`): download resumível (Range), SHA-256 e swap atômico; CLI `models list|download|verify|remove`. Catálogo: `silero-vad-v5` (SHA via TOFU do fetch script); **Whisper fora (pendência: fixar SHA-256 oficial)**.
+  - **T03 conversor** — `kage-mod-converter`: `DocumentIr` (comrak GFM) → HTML sanitizado / TXT / SRT / VTT; PDF/DOCX devolvem “ainda não suportado” (T04, lote 3).
+  - **T07 summarizer** — `kage-mod-summarizer`: fusão (notas > transcrição > metadados), templates MiniJinja *strict*+frontmatter YAML, map-reduce determinístico e anti-injeção de prompt; `LlmClient` injetado (mock).
+  - **T11 SecretVault** — `kage-core-storage/src/vault/`: `PortableAgeVault` (age+passphrase, escrita atômica, `secrets.vault.age`) + `OsKeyringVault` (keyring v3); fábrica por modo. Testes de Keychain ficam `#[ignore]` (o mantenedor roda).
+  - **Marco 0:** com a **busca medida (37 µs)**, `transcribe` (T01) validado e `models` (T02) integrado, **só falta a troca de saída de áudio (§4.0)** para fechar o Marco 0.
   - **T06 storage v2** — migração `core_storage` v2 (router_jobs/pipeline_jobs/summaries), `PipelineJobQueue`, outbox `summarize_session` em `finalize_session`, `update_summary`, requeue de stale jobs, e **benchmark da busca**: mediana `37,4 µs` em --release (1.000 sessões × 50 segmentos) — fecha o item "busca < 1 ms" do Marco 0.
   - **T05 router** — `RoutedProvider` + `ResilientRouter::execute` (retry/backoff+jitter, `Retry-After`, failover), `AirGappedLocalOnly` estrutural, `DurableJobQueue` + `InMemoryJobQueue`, `select_streaming`.
   - **T12 RFC 08 — Workflows** — `docs/rfcs/08-workflows.md` (gatilhos + passos encadeados via `pipeline_jobs`), lida pela T08 (lote 3).
@@ -34,11 +38,12 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T02 (ModelManager/models) | 🔵 lote 2 · wt `../kage-koe/wt-t02-models` | 2026-12-11 | Lote 2, onda 1. Área: `kage-core-stt/src/models/`, `kage-core-cli/src/models.rs`, `main.rs` (variante Models). Crítica: revisor (SHA-256). Skill: lang-rust. |
-| T03 (conversor HTML/TXT/SRT/VTT) | 🔵 lote 2 · wt `../kage-koe/wt-t03-converter` | 2026-12-11 | Lote 2, onda 1. Área: `crates/modules/kage-mod-converter/**` exceto `pdf/**`. Skill: lang-rust. |
-| T07 (summarizer) | 🔵 lote 2 · wt `../kage-koe/wt-t07-summarizer` | 2026-12-11 | Lote 2, onda 1. Área: `crates/modules/kage-mod-summarizer/**`. Skill: lang-rust. |
-| T11 (SecretVault) | 🔵 lote 2 · wt `../kage-koe/wt-t11-vault` | 2026-12-11 | Lote 2, onda 1. Área: `kage-core-storage/src/vault/**` (+ Cargo.toml/lib.rs). Crítica: revisor (segredo em claro; Debug/Display). Testes de Keychain `#[ignore]`. Skill: lang-rust. |
-| Ordem de integração | T11 → T02 → T03 → T07 | | Críticas: T02 e T11. Disco 19 GiB: usarei um `CARGO_TARGET_DIR` compartilhado entre os worktrees do lote 2. |
+| (nenhuma) | | | Lote 2 concluído e integrado. Onda 1 pronta para o **lote 3** (T04, T08, T09, T10) — a partir deste estado. |
+
+## Pendências registradas no lote 2
+- **T02 (catálogo):** `silero-vad-v5` entra com SHA por trust-on-first-use (igual ao `scripts/fetch-vad-assets.sh`); **Whisper fica FORA** do catálogo até haver uma SHA-256 de fonte oficial verificável (o mantenedor decide/fixa).
+- **T11:** os testes do `OsKeyringVault` (Keychain) ficam `#[ignore]` — pedem permissão; o mantenedor roda (roteiro em `como-testar.md`).
+- **T03:** PDF/Typst e DOCX ficam para a **T04** (lote 3), que estende o `kage-mod-converter`.
 
 ## Aguardando o mantenedor (agentes não fazem)
 
@@ -62,6 +67,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-11 | T02 `7589539`, T03 `7698236`, T07 `c3af296`, T11 `cf35352` (lote 2 integrado e consolidado) | **Lote 2 da onda 1** concluído: `kage-core models` (download+SHA-256, feature model-download), conversor (HTML/TXT/SRT/VTT), summarizer (fusão+MiniJinja+map-reduce) e SecretVault (PortableAge+OsKeyring). Marco 0 a um item (§4.0 troca de saída) de fechar. | Claude (orquestrador) |
 | 2026-12-11 | T01 `74402e0`, T06 `41cc8c9`, T05 `b09dccf`, T12 `762fbba` (lote 1 integrado e consolidado) | **Lote 1 da onda 1** concluído e **T01 validada em hardware**: `kage-core transcribe` retranscreveu o `audio.flac` de uma sessão real (18:19) numa sessão nova `completed` de 18 segmentos achável por `search` — teor coincide com o `transcript.txt` original. storage v2 (busca 37,4 µs, fecha item do Marco 0), router resiliente e RFC 08. | Claude (orquestrador) |
 | 2026-12-11 | (docs) | Criados `MEMORY.md`, `definition-of-done.md`, `tarefas.md` (onda 1: T01–T12) e `prompt-paralelo.md`; protocolo de iteração no `AGENTS.md` | Claude |
 | 2026-12-11 | `30b151c` | Sessão recuperada de crash passa a ter a duração do áudio salvo, não a hora do `doctor`. Hardware: rodada 12 (legenda ao vivo, 14 de 14) e rodada 13 (`SIGKILL` + `doctor`, 49,184 s) | Antigravity + Claude |

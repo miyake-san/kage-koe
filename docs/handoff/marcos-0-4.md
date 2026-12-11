@@ -88,7 +88,7 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **fatia 4 quase pronta** | Captura dual-track, FLAC, Silero v5, `SequentialRecognizer` ao vivo (14/14), `record`/`doctor` validados; lote 1 integrou `transcribe` (pronto p/ hardware), storage v2 (busca 37 µs) e a RFC 08; faltam validar Apple Speech real do `transcribe` (§2g), `models` (T02) e troca de saída (§4.0) |
+| **0** — Core headless | 🟡 **fatia 4 quase pronta** | `transcribe` (T01) validado em hardware, busca medida (37 µs) e `models` (T02) integrado; **só falta a troca de saída de áudio (§4.0)** para fechar o Marco 0 |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
 | **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
@@ -101,6 +101,7 @@ Leitura mínima, nesta ordem:
 | `742c8c6`, `4a2018a` | `SequentialRecognizer` one-shot + orquestrador `recording` (fatia 4); Apple Speech "ao vivo quando livre" (parciais + fila) |
 | `30b151c` | Sessão recuperada de crash passa a usar a duração do áudio salvo (não a hora do `doctor`) |
 | **Lote 1 (onda 1)** | **T06** `41cc8c9` (storage v2 + filas + busca 37 µs); **T05** `b09dccf` (router resiliente + fila durável); **T01** `74402e0` (`kage-core transcribe`); **T12** `762fbba` (RFC 08 Workflows) |
+| **Lote 2 (onda 1)** | **T02** `7589539` (`models`/ModelManager com SHA-256); **T03** `7698236` (conversor HTML/TXT/SRT/VTT); **T07** `c3af296` (summarizer fusão+MiniJinja); **T11** `cf35352` (SecretVault) |
 | `0684a8f` | RFCs 01–07, as 4 decisões aceitas, os desvios, ADRs 0004–0008 e a config de exemplo |
 | `232df7c` | Fatia 1: `kage-core-bus`, `kage-core-storage` e CLI `kage-core` (`status`/`doctor`/`sessions`/`search`), mais `verify-boundaries` |
 | `d178f57` | Fatia 2: SwiftPM dividido em 5 alvos, Process Tap em `KageMacAudio` e feature `macos-process-tap` |
