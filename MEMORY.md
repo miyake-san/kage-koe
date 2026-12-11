@@ -34,7 +34,11 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 1 concluído e integrado. Onda 1 pronta para o **lote 2** (T02, T03, T07, T11) — só depois de o lote 1 ser validado/preparado. |
+| T02 (ModelManager/models) | 🔵 lote 2 | 2026-12-11 | Lote 2, onda 1. Área: `kage-core-stt/src/models/`, `kage-core-cli/src/models.rs`, `main.rs` (variante Models). Crítica: revisor (SHA-256). Skill: lang-rust. |
+| T03 (conversor HTML/TXT/SRT/VTT) | 🔵 lote 2 | 2026-12-11 | Lote 2, onda 1. Área: `crates/modules/kage-mod-converter/**` exceto `pdf/**`. Skill: lang-rust. |
+| T07 (summarizer) | 🔵 lote 2 | 2026-12-11 | Lote 2, onda 1. Área: `crates/modules/kage-mod-summarizer/**`. Skill: lang-rust. |
+| T11 (SecretVault) | 🔵 lote 2 | 2026-12-11 | Lote 2, onda 1. Área: `kage-core-storage/src/vault/**` (+ Cargo.toml/lib.rs). Crítica: revisor (segredo em claro; Debug/Display). Testes de Keychain `#[ignore]`. Skill: lang-rust. |
+| Ordem de integração | T11 → T02 → T03 → T07 | | Críticas: T02 e T11. Disco 19 GiB: usarei um `CARGO_TARGET_DIR` compartilhado entre os worktrees do lote 2. |
 
 ## Aguardando o mantenedor (agentes não fazem)
 

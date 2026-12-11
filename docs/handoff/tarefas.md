@@ -59,7 +59,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** retranscrever uma sessão existente (`--session`), que precisa de uma API nova no storage; vai para a onda 2.
 
 ### T02: `ModelManager` + `kage-core models` · Marco 0, fatia 4 / Marco 1, fatia 3
-- **Status:** ⬜ · **Lote 2** · **Depende de:** T01 integrada (compartilham o `Command` em `main.rs`).
+- **Status:** 🔵 · **Lote 2** · **Depende de:** T01 integrada (compartilham o `Command` em `main.rs`).
 - **Área:**
   - `crates/core/kage-core-stt/src/models/` (novo);
   - `crates/core/kage-core-stt/Cargo.toml` e `src/lib.rs` (`pub mod`);
@@ -97,7 +97,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
   - o evento `ModelAssetUpdated` no bus (onda 2).
 
 ### T03: Conversor, parte 1: IR + HTML/TXT + SRT/VTT · Marco 2, fatia 3
-- **Status:** ⬜ · **Lote 2** · **Depende de:** nada.
+- **Status:** 🔵 · **Lote 2** · **Depende de:** nada.
 - **Área:** `crates/modules/kage-mod-converter/**`, exceto `src/pdf/**` (T04).
 - **Exceções:** nenhuma.
 - **Ler:** RFC 04 §3.3.1, §3.3.3, §3.3.4, §3.1.2 (formato do `transcript.json`) e §3.5.3; ADR-0007.
@@ -187,7 +187,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** `impl DurableJobQueue for SqliteRouterJobQueue` (onda 2, depende de T05). As colunas de `router_jobs` já ficam prontas.
 
 ### T07: Summarizer: fusão + MiniJinja + Map-Reduce · Marco 2, fatia 2
-- **Status:** ⬜ · **Lote 2** · **Depende de:** nada.
+- **Status:** 🔵 · **Lote 2** · **Depende de:** nada.
 - **Área:** `crates/modules/kage-mod-summarizer/**`.
 - **Exceções:** pode ler `templates/summaries/*.md`, mas não editar.
 - **Ler:** RFC 04 §3.2.1–§3.2.3 e §3.5.2-A; RFC 02 §7.4.
@@ -272,7 +272,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** permitir sessões paralelas no `SequentialRecognizer`, que depende do resultado em hardware.
 
 ### T11: `SecretVault`: `PortableAgeVault` + `OsKeyringVault` · Marco 2, fatia 1
-- **Status:** ⬜ · **Lote 2** · **Depende de:** T06 integrada (compartilham `Cargo.toml` e `lib.rs` do storage).
+- **Status:** 🔵 · **Lote 2** · **Depende de:** T06 integrada (compartilham `Cargo.toml` e `lib.rs` do storage).
 - **Área:** `crates/core/kage-core-storage/src/vault/**` (novo).
 - **Exceções:** no `Cargo.toml` e no `src/lib.rs` do storage, só as dependências (`age`, `keyring`, `zeroize`) e o `pub mod vault;`.
 - **Ler:** RFC 06 §6 (modos Installed/Portable, `secrets.vault.age`); a trait `SecretVault` em `kage-core-bus/src/lib.rs`; RFC 05 §5.
