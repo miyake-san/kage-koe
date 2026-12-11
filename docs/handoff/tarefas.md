@@ -30,7 +30,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 | **3** | T04, T08, T09, T10 | T04 parte da T03; T08 lê a RFC 08; T10 parte da T02 (`kage-core-stt`) |
 
 ### T01: `kage-core transcribe <arquivo>` · Marco 0, fatia 4
-- **Status:** ⬜ · **Lote 1** · **Depende de:** nada.
+- **Status:** 🔵 · **Lote 1** · **Depende de:** nada. · **Worktree/branch:** `t01-transcribe` (orquestrador)
 - **Área:**
   - `crates/core/kage-core-cli/src/transcription.rs` (novo, lógica sem SO);
   - `crates/core/kage-core-cli/src/transcribe.rs` (novo, interface `macos-live`);
@@ -136,7 +136,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** converter `DocumentIr` → Typst (onda 2, depende de T03) e DOCX.
 
 ### T05: Router: `ResilientRouter::execute` + AirGapped + `DurableJobQueue` · Marco 2, fatia 1
-- **Status:** ⬜ · **Lote 1** · **Depende de:** nada.
+- **Status:** 🔵 · **Lote 1** · **Depende de:** nada. · **Worktree/branch:** `t05-router` (orquestrador)
 - **Área:** `crates/core/kage-core-router/**`.
 - **Exceções:** nenhuma.
 - **Ler:**
@@ -163,7 +163,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** clientes HTTP BYOK (Deepgram e outros), que entram na onda 2 em outra crate.
 
 ### T06: Storage v2: filas, `summaries`, `update_summary` + busca < 1 ms · Marco 0 (DoD) / Marco 2, fatia 1
-- **Status:** ⬜ · **Lote 1** · **Depende de:** nada. Se precisar da trait `DurableJobQueue` (que a T05 cria), pare: ela só prepara as colunas de `router_jobs`.
+- **Status:** 🔵 · **Lote 1** · **Depende de:** nada. · **Worktree/branch:** `t06-storage-v2` (orquestrador; crítica, revisor antes de integrar) Se precisar da trait `DurableJobQueue` (que a T05 cria), pare: ela só prepara as colunas de `router_jobs`.
 - **Área:** `crates/core/kage-core-storage/**`, exceto `src/vault/**` (T11).
 - **Exceções:** em `kage-core-bus`, só se a RFC exigir um campo novo em `RecoveryReport`/`SessionStore`. Nesse caso, avise no relatório.
 - **Ler:**
@@ -288,7 +288,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** usar o cofre nos clientes BYOK (onda 2).
 
 ### T12: RFC 08: Workflows (somente documento) · Marco 2, fatia 4
-- **Status:** ⬜ · **Lote 1** · **Depende de:** nada. A T08 (lote 3) depende desta.
+- **Status:** 🔵 · **Lote 1** · **Depende de:** nada. · **Worktree/branch:** `t12-rfc-08-workflows` (orquestrador; skill create-rfc) A T08 (lote 3) depende desta.
 - **Área:** `docs/rfcs/08-workflows.md` (novo).
 - **Exceções:** nenhuma. O link a partir da RFC 07 e do `docs/rfcs/README.md` fica com o orquestrador.
 - **Ler:**
