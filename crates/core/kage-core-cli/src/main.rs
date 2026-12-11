@@ -207,7 +207,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             };
             kage_core_cli::transcribe::run(Arc::new(store), ta, cli.json).await?;
         }
-        #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
         Command::Models(args) => {
             let action = match args.action {
                 ModelsActionArgs::List => models::ModelsAction::List,
@@ -217,6 +216,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             };
             models::run(paths, action, cli.json).await?;
         }
+        #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
         Command::Transcribe { .. } => {
             return Err(
                 "este kage-core foi compilado sem transcrição; compile com Apple Speech no macOS:
