@@ -484,6 +484,8 @@ impl SessionStore for SqliteSessionStore {
         let mut report = RecoveryReport::default();
 
         for dir in session_dirs(&self.paths.recordings_dir)? {
+            // Captura antes de limpar/reparar para não perder o mtime real do último flush pré-crash.
+            let pre_recovery_activity = last_activity(&dir);
             report.temp_files_cleaned += clean_temp_files(&dir)?;
 
             let Ok(mut meta) = read_metadata(&dir) else {
@@ -538,10 +540,20 @@ impl SessionStore for SqliteSessionStore {
             }
 
             if meta.status == SessionStatus::Recording && !has_active_part {
-                // O processo que gravava morreu: fecha a sessão com o que existe em disco e no índice.
-                let ended_at = last_activity(&dir)
-                    .unwrap_or_else(Utc::now)
-                    .max(meta.started_at);
+                // O processo que gravava morreu: usa a duração exata do áudio recuperado ou o mtime
+                // pré-reparo (nunca o horário em que `doctor` rodou).
+                let audio_ms = repaired
+                    .and_then(|r| r.duration_ms)
+                    .or_else(|| existing_wav_duration_ms(&dir));
+                let ended_at = match audio_ms {
+                    Some(ms) if ms > 0 => {
+                        meta.started_at
+                            + chrono::Duration::milliseconds(ms.min(i64::MAX as u64) as i64)
+                    }
+                    _ => pre_recovery_activity
+                        .unwrap_or_else(Utc::now)
+                        .max(meta.started_at),
+                };
                 self.finalize_inner(meta.session_id, ended_at, SessionStatus::Recovered)
                     .await?;
                 report.interrupted_sessions_recovered += 1;
@@ -819,11 +831,26 @@ fn clean_temp_files(dir: &Path) -> Result<usize, StorageError> {
     Ok(cleaned)
 }
 
-/// Momento aproximado do crash: última escrita no áudio (ou no metadata.json).
+fn existing_wav_duration_ms(dir: &Path) -> Option<u64> {
+    let wav = dir.join("audio.wav");
+    if !wav.exists() {
+        return None;
+    }
+    let fmt = crate::audio_codec::read_wav_format(&wav).ok()?;
+    (fmt.sample_rate_hz > 0)
+        .then(|| fmt.frames().saturating_mul(1000) / u64::from(fmt.sample_rate_hz))
+}
+
+/// Momento aproximado do crash: última escrita no áudio (`.part` ou finalizado) ou no `metadata.json`.
 fn last_activity(dir: &Path) -> Option<DateTime<Utc>> {
     AUDIO_CANDIDATES
         .iter()
         .map(|(name, _)| dir.join(name))
+        .chain(
+            ["audio.wav.part", "audio.opus.part"]
+                .into_iter()
+                .map(|n| dir.join(n)),
+        )
         .chain(std::iter::once(dir.join(METADATA_FILE)))
         .filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
         .max()
@@ -1367,6 +1394,9 @@ mod tests {
 
         let m = read_metadata(&dir).unwrap();
         assert_eq!(m.status, SessionStatus::Recovered);
+        // `truncated_wav(16_000, 1, 32_001)` tem 32.000 bytes íntegros (= 16.000 frames a 16 kHz
+        // = 1.000 ms): não pode usar o horário de `doctor` (dias depois de `started`).
+        assert_eq!(m.duration_ms, 1_000);
         let audio = m.audio.unwrap();
         assert!(audio.recovered_from_crash);
         assert_eq!(audio.format, "flac");

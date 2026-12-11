@@ -233,7 +233,7 @@ A RFC 07 é a fonte canônica do projeto, mas suas seções normativas (§2 e §
 
 ---
 
-## 6. Status de Resolução (atualizado em 2026-12-10)
+## 6. Status de Resolução (atualizado em 2026-12-11)
 
 | Achado | Status | Onde |
 | :--- | :--- | :--- |
@@ -243,8 +243,8 @@ A RFC 07 é a fonte canônica do projeto, mas suas seções normativas (§2 e §
 | RFC 01 P0 #1 — `rtrb` sem formato em banda | ✅ No código (`PcmPacket`); RFC 01 sinalizada por banner | `2c0ac9d` |
 | RFC 01 P0 #3 — armadilha Bluetooth HFP | ✅ No código (mic HAL + `MicDeviceSelection` + relógio embutido), validado em hardware | `b33a27e`, `bb793cc`, `55d2f1f` |
 | RFC 01 P0 #3 (parte) — tap assume `Float32` sem checar o ASBD | ⬜ Pendente: exige teste específico com dispositivo não-Float32 | — |
-| RFC 01 / 07 — Silero VAD v5 + `libonnxruntime.dylib` | ✅ Script corrigido (`*.dSYM/*`) e validado em hardware (`live_probe` + teste `--ignored`) | `086be99`, `da22b8b`, `9ed9c75` |
-| RFC 02 P1 — `AppleSpeechEngine` `.notDetermined` + `SequentialRecognizer` + `kage-core record`/`search`/`sessions`/`doctor` | ✅ Implementado e validado em hardware (rodadas 9, 10, 10a, 11); `max_segment_ms` de reunião reduzido p/ 10 s (`aa924ce`) e parciais "ao vivo quando livre" implementadas (`571f040`, aguardando hardware) | `8f295bc`, `08a069b`, `2e1aca3`, `8946d31`, `abfee12`, `aa924ce`, `571f040` |
+| RFC 01 / 07 — Silero VAD v5 + `libonnxruntime.dylib` | ✅ Script corrigido (`*.dSYM/*`) e validado em hardware (`live_probe`, `record` + teste `--ignored`) | `086be99`, `da22b8b`, `9ed9c75` |
+| RFC 02 P1 — `AppleSpeechEngine` `.notDetermined` + `SequentialRecognizer` + `kage-core record`/`search`/`sessions`/`doctor` | ✅ Implementado e validado em hardware (rodadas 9–13: parciais "ao vivo quando livre" `14/14`, corte `10 s` e recuperação pós-`SIGKILL` ~100%) | `8f295bc`, `08a069b`, `2e1aca3`, `8946d31`, `abfee12`, `aa924ce`, `571f040` |
 | RFC 02 P0 #1 — `CircuitBreaker` preso em `HalfOpen` + `Retry-After` + cooldown de `402` | ✅ Sonda única RAII, cooldowns por tipo, `from_http_status` | `b4ce32f` |
 | RFC 02 P0 #1 (parte) — `ResilientRouter::execute` + roteamento de streaming | ⬜ Pendente (Marco 0 fatia 4 "ao vivo quando livre" / Marco 2) | — |
 | RFC 04 P1 — `reindex_orphan` sem `notes.md`/`summary.md` | ✅ Reindexados e pesquisáveis | `4afe27c` |

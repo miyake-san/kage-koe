@@ -15,6 +15,7 @@ pub struct RepairedAudio {
     pub sample_rate_hz: Option<u32>,
     pub channels: Option<u16>,
     pub bytes_kept: u64,
+    pub duration_ms: Option<u64>,
 }
 
 /// Corrige um WAV truncado in-place. Falha se o cabeçalho `RIFF/WAVE` + `fmt ` + `data` não existir.
@@ -64,10 +65,14 @@ pub fn repair_wav_in_place(path: &Path) -> Result<RepairedAudio, StorageError> {
             file.seek(SeekFrom::Start(pos + 4))?;
             file.write_all(&u32::try_from(data_len).unwrap_or(u32::MAX).to_le_bytes())?;
             file.sync_all()?;
+            let frames = data_len / align;
+            let duration_ms =
+                (sample_rate > 0).then(|| frames.saturating_mul(1000) / u64::from(sample_rate));
             return Ok(RepairedAudio {
                 sample_rate_hz: Some(sample_rate),
                 channels: Some(channels),
                 bytes_kept: total,
+                duration_ms,
             });
         }
         // Chunks têm tamanho par (byte de padding quando ímpar).

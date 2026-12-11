@@ -3,38 +3,28 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-10 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit `571f040`; `origin` em `58405b8`)
+> - **Atualizado em:** 2026-12-11 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit `31a75b0`; `origin` em `58405b8`)
 
 ---
 
 ## ▶ Comece aqui (nova sessão)
 
-**Onde estamos (2026-12-10):** Marco 0, fatia 4. Já funcionam em hardware real (MacBook Pro, macOS 26.6):
+**Onde estamos (2026-12-11):** Marco 0, fatia 4. Já funcionam **e estão validados em hardware real** (MacBook Pro, macOS 26.6):
 - captura dual-track (mic + áudio do sistema via Process Tap), inclusive com fone Bluetooth;
-- gravação à prova de crash, convertida para FLAC verificado;
+- gravação à prova de crash (`SIGKILL` + `kage-core doctor`: **~100% do áudio recuperado em FLAC**, 8/8 frases preservadas), com duração real da sessão corrigida após `recover_on_startup`;
 - VAD por canal (**Silero v5** e energia, com `max_segment_ms = 10 s` em reunião desde `aa924ce`);
-- transcrição on-device com Apple Speech em pt-BR (`SequentialRecognizer`);
+- transcrição on-device com Apple Speech em pt-BR (`SequentialRecognizer` **"ao vivo quando livre"**, `14/14` falas reconhecidas ao vivo em `115.2 s`, `0` erros e `0` timeouts);
 - `kage-core record` + `status` / `sessions` / `search` / `doctor` sobre sessões reais.
 
-O último problema encontrado: com os dois canais falando juntos, o Apple Speech cancelava falas (`erro 301`). Ele foi corrigido com uma **fila sequencial** (`2e1aca3`), **validada em hardware em 2026-12-10** (rodada 9: 5 de 5 reconhecidas, 0 erros, com voz e vídeo).
+**Validado em 2026-12-11 (rodadas 12–13):**
+- **Rodada 12 (`Teste ao vivo`, `115,2 s` FLAC):** Silero v5 + corte de `10 s` (`aa924ce`) + parciais **"ao vivo quando livre"** (`571f040`) com voz + vídeo → **14 de 14 reconhecidas, 14 ao vivo, 0 erros, 0 timeouts** (`13` frases não-vazias salvas). *Nota:* quando o áudio está em inglês com `locale = pt-BR`, o `SFSpeechRecognizer` faz aproximação fonética em português (esperado até o roteamento por idioma / Whisper nos Marcos 1–2).
+- **Rodada 13 (`Teste do pkill` + `doctor`, `49,184 s`):** processo morto com `pkill -9` aos `00:49` → `kage-core doctor` reparou `1` `.part`, converteu `audio.wav` → `audio.flac` (`2.360.832` frames @ `48 kHz` = `49,184 s`, ~100% preservado) e fechou a sessão como `recovered` com os `8` segmentos já gravados. *Bug encontrado e corrigido na hora:* `recover_on_startup` lia `last_activity` **depois** de `repair`/`write_metadata`, registrando `duration_ms` até a hora do `doctor` (`00:01:48` em vez de `00:00:49`); corrigido em `recovery.rs`/`session_store.rs` para usar a duração real do áudio recuperado (ou `mtime` pré-reparo).
 
-**Novo nesta sessão:** o `kage-core record` existe (orquestrador `kage_core_cli::recording` + subcomando) e **gravou uma sessão real em 2026-12-10** (rodada 10: 44,6 s em FLAC, 2 de 2 reconhecidas, 0 erros). `status`/`sessions`/`search`/`doctor` conferidos sobre as sessões reais (`search voce` acha `[você]`, com o instante da frase). Falta o teste de crash (d). O Silero não carregava porque o `fetch-vad-assets.sh` copiava o arquivo de símbolos (dSYM) em vez da dylib; com o script corrigido, ele foi **validado em hardware** (rodada 11).
-
-**Latência (requisito do mantenedor, 2026-12-10):** a transcrição precisa ser rápida o bastante para responder perguntas ao vivo (ex.: entrevista). Decisão: **(A) feita** (`max_segment_ms` de reunião 25 s → 10 s em `aa924ce`); **(B) implementada em `571f040`** ("ao vivo quando livre": `SequentialRecognizer::begin`/`push`/`end`, parciais ao vivo em `live_probe` e `kage-core record` quando o reconhecedor está livre; só o outro canal, se houver sobreposição, espera na fila — se uma fala ao vivo falhar, é refeita inteira na fila). Falta validar em hardware junto com o teste de crash (d).
-
-**1º passo: pedir ao mantenedor os testes que faltam** (no terminal dele; disparam prompts de permissão do macOS, então um agente não deve rodá-los). Detalhes em [`como-testar.md`](como-testar.md) §2f:
-- **(c) Sessão de verdade (`kage-core record` + `sessions`/`search`):** ✅ validado no fluxo de fila (rodada 10/10a, `audio.flac` + `completed` + busca FTS5). Vale rodar 1 sessão rápida com fala contínua + alternância para confirmar **em hardware** as **parciais ao vivo** (decisão B) e o **corte de 10 s** (`aa924ce`).
-- **(d) Crash (DoD):** inicie um `record` (com `export KAGE_KOE_DATA_DIR="$HOME/kage-teste"`), fale ~20 s e, em outro terminal, mate o processo. Espere 30 s e rode `doctor` e `sessions` no primeiro:
-```bash
-pkill -9 -f "kage-core record"
-cargo run -p kage-core-cli -- doctor
-cargo run -p kage-core-cli -- sessions
-```
-Critério em (d): `doctor` repara 1 `.part` e fecha 1 sessão como `recovered` com `>= 90%` do áudio.
+**1º passo (próximos itens para fechar o Marco 0):**
+1. **`kage-core transcribe <arquivo>`** (a partir do `batch_transcribe.rs`), seguido de **`kage-core models {list,download,verify}`**.
+2. **Troca de saída em hardware (§4.0):** validar em 1 execução de `tap_probe` ou `record_probe` alternando alto-falante ↔ fone durante a captura (`🔁 saída do sistema`).
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
-
-**2º passo, após validar (B) e (d): `kage-core transcribe <arquivo>`** (a partir do `batch_transcribe`) e `kage-core models`. Com isso + troca de saída em §4.0, fecha o DoD do Marco 0.
 - **Como o `record` foi montado** (para reaproveitar no `transcribe` e no app do Marco 1):
   - `kage_core_cli::recording` (lib, sem dependência de SO): `start(store, bus, backend, request, Option<Transcription>)` → `ActiveRecording` com `pump()` (finais → `append_segments` → `TranscriptSegmentReady`) e `stop(on_progress)` (backend → ingestão → `finish()` da fila → `finalize_session` → `SessionCompleted`). Falha do STT nunca para o áudio; sem permissão de fala, grava só o áudio. O `Drop` para a captura se o `stop` não for chamado.
   - `src/record.rs` (só `macos-live`): interface de terminal. `tcc::ensure_responsible_or_exit()` roda no `main` antes do runtime tokio, só para comandos que pedem TCC; SIGINT/SIGTERM encerram com limpeza e um 2º Ctrl+C sai na hora.
@@ -96,7 +86,7 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **Fatias 1–3 concluídas; 4 em andamento** | Captura dual-track, FLAC, Silero v5, `SequentialRecognizer` (Apple Speech pt-BR), `kage-core record` e `status`/`sessions`/`search`/`doctor` validados em hardware (`max_segment_ms = 10 s` em `aa924ce`); faltam teste de crash (d), streaming "ao vivo quando livre", `transcribe`/`models` na CLI e troca de saída (§4.0) |
+| **0** — Core headless | 🟡 **Fatias 1–3 concluídas; 4 quase pronta** | Captura dual-track, FLAC, Silero v5, `SequentialRecognizer` "ao vivo quando livre" (14/14 ao vivo), `kage-core record`, `status`/`sessions`/`search`/`doctor` e recuperação pós-`SIGKILL` (`49,184 s` FLAC + 8 seg `recovered`) validados em hardware; faltam `transcribe`/`models` na CLI e troca de saída (§4.0) |
 | **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | ⚪ Não iniciado | Pode começar em paralelo no conversor (não depende de áudio) |
 | **3** — Calendários + Windows/Linux + Diarização | ⚪ Não iniciado | Depende dos Marcos 1–2 |
@@ -139,6 +129,7 @@ Leitura mínima, nesta ordem:
 | `9ed9c75` | Silero v5 validado em hardware (rodada 11) + requisito de baixa latência ao vivo |
 | `aa924ce` | `VadConfig::meeting_default().max_segment_ms` reduzido de 25 s para 10 s (decisão de 2026-12-10) + atualização da RFC 07 §1.2.3/§6.1.1 |
 | `571f040` | "Ao vivo quando livre": `SequentialRecognizer::{begin,push,end}`, legendas parciais em `live_probe` e `kage-core record`, retry automático se falhar ao vivo |
+| `31a75b0` | Sincronização de documentação (`marcos-0-4`, `RFC 07`, `validation-and-improvements`) |
 
 ### Histórico da validação em hardware (MacBook Pro, macOS 26.6, Sony WH-1000XM5)
 
@@ -158,7 +149,9 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | 10 · `kage-core record` 45 s, voz + vídeo (2026-12-10) | ✅ Sessão salva com `audio.flac` (44,6 s), `transcript.txt`, 2 de 2 reconhecidas, 0 erros. ⚠ aviso de 2 s de silêncio no sistema no início (nada tocava ainda); texto do vídeo chegou como **uma** frase longa no fim (~25 s de fala contínua) | Silêncio: o Process Tap entrega zeros quando nada toca, indistinguível de TCC bloqueado. Latência: o segmento só fecha no `max_segment_ms` | Esperado. ✅ **Resolvido em `aa924ce`:** `max_segment_ms` de reunião reduzido de 25 s para **10 s** (próxima etapa: streaming parcial "ao vivo quando livre") |
 | 10a · `status`/`sessions`/`search`/`doctor` sobre 2 sessões reais (2026-12-10) | ✅ 2 sessões `completed` (9 segmentos); `search vamos` e `search voce` (sem acento) acham a frase com o instante; `doctor` sem nada a reparar. O trecho da busca atravessava linhas da transcrição e quebrava a indentação | O `snippet()` do FTS5 inclui as quebras de linha do texto | A CLI junta o trecho numa linha |
 | 10b · Silero via `fetch-vad-assets.sh` | ✗ `dlopen failed` | O `.tgz` da ONNX Runtime traz `lib/libonnxruntime.1.20.1.dylib` **e** `…dylib.dSYM/Contents/Resources/DWARF/libonnxruntime.1.20.1.dylib` (mesmo nome); o `find` pegou o dSYM (`file`: "dSYM companion file") | Script ignora `*.dSYM/*`, confere com `file` e rebaixa (apagando o `.sha256` errado) quando encontra o dSYM |
-| 11 · `live_probe` 60 s com **Silero v5** (2026-12-10) | ✅ script se corrigiu sozinho (rebaixou a dylib); `VAD: Silero v5`; 6 de 6 reconhecidas, 0 erros, nenhuma fala vazia; teste `--ignored` do Silero verde. ⚠ O mantenedor pediu, falando na gravação: **"preciso dessa transcrição rápida… para responder as perguntas do recrutador"**. A fala remota contínua chegou num bloco só (~25 s) | Sem parciais (fila sequencial) + `max_segment_ms` de 25 s | Ver "Latência" no topo do handoff |
+| 11 · `live_probe` 60 s com **Silero v5** (2026-12-10) | ✅ script se corrigiu sozinho (rebaixou a dylib); `VAD: Silero v5`; 6 de 6 reconhecidas, 0 erros, nenhuma fala vazia; teste `--ignored` do Silero verde. ⚠ O mantenedor pediu, falando na gravação: **"preciso dessa transcrição rápida… para responder as perguntas do recrutador"**. A fala remota contínua chegou num bloco só (~25 s) | Sem parciais (fila sequencial) + `max_segment_ms` de 25 s | `aa924ce` (corte 10 s) + `571f040` ("ao vivo quando livre") |
+| 12 · `kage-core record` com Silero v5 + `10 s` + parciais (2026-12-11) | ✅ `115,2 s` FLAC; `Você 10 · Remoto 4` = **14 de 14 reconhecidas (14 ao vivo)**, `13` frases salvas, 0 erros, 0 timeouts; corte de `10 s` ativo. ⚠ Áudio remoto em inglês com `locale = pt-BR` gerou aproximação fonética em português | `SFSpeechRecognizer` usa um único idioma fixo (`pt-BR`) | Esperado no Marco 0 (roteamento por idioma / Whisper nos Marcos 1–2) |
+| 13 · `kage-core record` + `pkill -9` + `doctor` (2026-12-11) | ✅ Morto aos `00:49`; `doctor` reparou `1` `.part` → `audio.flac` (`49,184 s`, `2.360.832` frames @ `48 kHz`, ~100% preservado) e fechou como `recovered` com 8 frases. ⚠ `sessions` mostrou `00:01:48` (`108.574 ms`) | `recover_on_startup` chamava `last_activity` **depois** de `repair`/`write_metadata`, pegando o horário do `doctor` em vez do crash | Corrigido em `recovery.rs` + `session_store.rs` (usa duração real do áudio recuperado ou `mtime` pré-reparo) |
 
 ### O que já existe e pode ser reutilizado
 
@@ -270,9 +263,9 @@ Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOPro
 | Adaptador Rust | ✅ | `kage-core-stt/src/apple.rs` (feature `macos-apple-speech`) | `AppleSpeechSession: StreamingSttSession`, `authorization_status`/`request_authorization`/`check_locale`. Testes sem TCC: ABI, status sem prompt, sessão sem permissão devolve `Auth`. |
 | `__TEXT,__info_plist` | ✅ | `kage-core-cli/build.rs` + `kage-core-cli/macos/Info.plist` | Embutido no `kage-core` e nos exemplos (`launchctl plist __TEXT,__info_plist <bin>` para conferir). `CFBundleIdentifier` **provisório** `dev.miyake.kagekoe.core` até a decisão 4. |
 | Probe ao vivo | ✅ validado com dois canais (2026-12-10) | `kage-core-cli/examples/live_probe.rs` (feature `macos-live`) | Ver `como-testar.md` §2d. **Rodada 3 (fila sequencial, voz + vídeo):** 5 de 5 reconhecidas, 0 erros, `Remoto:` com a fala do vídeo. **Rodada 1 (só mic):** 11 de 11 frases corretas, inclusive nomes próprios, com parciais ao vivo. **Rodada 2 (mic + vídeo do YouTube, sem fone):** o VAD detectou 12 falas no mic e 8 no sistema (níveis -18/-9 dBFS), mas só 9 frases saíram, com um `erro 301: Recognition request was canceled`. **Causa:** o `SFSpeechRecognizer` on-device cancela a tarefa em andamento quando outra é aberta no mesmo processo, então dois canais falando juntos perdem falas. **Correção:** `SequentialRecognizer` (uma fala por vez, finais em ~1–2 s, sem parciais) + `batch_transcribe` para comparar com o lote por canal. Sem fone, o mic também capta o vídeo pelos alto-falantes (vazamento; "bleed gate" da RFC 02 fica para depois). Pausas de ~0,7 s partem frases longas. |
-| Fila sequencial | ✅ (fila validada; "ao vivo quando livre" em validação) | `kage-core-stt/src/sequential.rs` | `SequentialRecognizer::{spawn, begin, push, end, submit, finish}`: uma fala por vez em todos os canais, em streaming com parciais quando o reconhecedor está livre (`live` em `SequentialStats`), acumulando na fila se outro canal estiver falando; espera o final (duração + 10 s), refaz inteira se falhar ao vivo e segue mesmo se o final não vier. Testes cobrem fila sobreposta, streaming com parciais e retry após falha ao vivo. |
+| Fila sequencial | ✅ (validada em hardware, 2026-12-11) | `kage-core-stt/src/sequential.rs` | `SequentialRecognizer::{spawn, begin, push, end, submit, finish}`: uma fala por vez em todos os canais, em streaming com parciais quando o reconhecedor está livre (`live` em `SequentialStats` — 14/14 ao vivo na rodada 12), acumulando na fila se outro canal estiver falando; espera o final (duração + 10 s), refaz inteira se falhar ao vivo e segue mesmo se o final não vier. |
 | Lote por canal | ✅ compila / ⏳ hardware | `kage-core-cli/examples/batch_transcribe.rs` | Lê o WAV em blocos de 1 s, separa os canais (esquerda = Você, direita = Remoto), reamostra para 16 kHz, VAD por canal e a mesma fila (`partials = false`). Grava `transcript-batch.txt`. **Base do `kage-core transcribe`.** |
-| Orquestrador + `record` | ✅ gravação real (rodada 10) / ⏳ crash & parciais | `kage-core-cli/src/{recording,record}.rs` | `create_session` → ingestão em `<sessão>/audio.wav.part` → VAD por canal → `SequentialRecognizer` (`begin`/`push`/`end` com `partials = true`) → `Pumped` (parciais na barra de status, finais em `append_segments` + `TranscriptSegmentReady`); stop → `finalize_session` (FLAC) → `SessionCompleted`. Testes com `MockAudioBackend` + STT falso: dual-track com 2 frases salvas e eventos na ordem certa, mic-only sem STT, erros do provedor fora da transcrição e falha de captura sem deixar sessão "gravando". **Desvio:** a CLI chama o orquestrador direto, sem `CommandBus` (o ator de comandos fica para o Marco 1). |
+| Orquestrador + `record` | ✅ validado (incl. crash `SIGKILL`, 2026-12-11) | `kage-core-cli/src/{recording,record}.rs` | `create_session` → ingestão em `<sessão>/audio.wav.part` → VAD por canal → `SequentialRecognizer` (`begin`/`push`/`end` com `partials = true`) → `Pumped` (parciais na barra de status, finais em `append_segments` + `TranscriptSegmentReady`); stop → `finalize_session` (FLAC) → `SessionCompleted`. Crash + `doctor` validado em hardware (`49,184 s` recuperados de `00:49`, `recovered`, 8 frases). **Desvio:** a CLI chama o orquestrador direto, sem `CommandBus` (o ator de comandos fica para o Marco 1). |
 | CLI | 🟡 | `kage-core-cli/src/main.rs` | ✅ `record` (Ctrl+C/SIGTERM = stop, `--title`, `--mic-only`, `--pid`, `--mic`, `--lang`, `--tag`, `--duration`, `--no-transcribe`, `--json`). ⬜ `transcribe <arquivo>` (VAD + STT em lote) e `models {list,download,verify}`. |
 
 **DoD do Marco 0 (RFC 07 §5):**
