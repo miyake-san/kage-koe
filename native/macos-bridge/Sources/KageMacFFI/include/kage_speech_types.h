@@ -11,11 +11,25 @@ extern "C" {
 #endif
 
 /// Incrementar a cada mudança incompatível; conferido pelo Rust (`EXPECTED_SPEECH_ABI_VERSION`).
-#define KAGE_SPEECH_ABI_VERSION 1u
+/// v2 (T10): backend `SpeechAnalyzer` (macOS 26) ao lado do `SFSpeechRecognizer`. Mudanças:
+/// `kage_speech_check_locale` e `kage_speech_session_create` recebem o backend concreto; novos
+/// `kage_speech_backend_available` e `kage_speech_install_locale_assets`; novos status -6 e -7.
+#define KAGE_SPEECH_ABI_VERSION 2u
+
+/// Motor de reconhecimento concreto. A política "Auto" (preferir o analyzer, cair para o legado)
+/// vive no Rust (`AppleSpeechBackend`), que sonda os dois e passa aqui sempre um valor concreto.
+typedef enum KageSpeechBackend {
+    /// `SpeechAnalyzer` + `SpeechTranscriber` (macOS 26+).
+    KAGE_SPEECH_BACKEND_ANALYZER = 1,
+    /// `SFSpeechRecognizer` on-device (macOS 14+).
+    KAGE_SPEECH_BACKEND_LEGACY = 2
+} KageSpeechBackend;
 
 typedef enum KageSpeechLocaleStatus {
     KAGE_SPEECH_LOCALE_UNSUPPORTED = 0,
-    /// Idioma suportado, mas o modelo on-device não está instalado (Ajustes › Teclado › Ditado).
+    /// Idioma suportado, mas o modelo on-device não está instalado. Nada é baixado
+    /// implicitamente: o legado usa Ajustes › Teclado › Ditado; o analyzer usa
+    /// `kage_speech_install_locale_assets` (explícito).
     KAGE_SPEECH_LOCALE_NEEDS_DOWNLOAD = 1,
     KAGE_SPEECH_LOCALE_READY = 2,
     KAGE_SPEECH_TCC_DENIED = 3,
@@ -31,6 +45,11 @@ typedef enum KageSpeechStatus {
     /// Reconhecimento on-device indisponível: nunca caímos para os servidores da Apple.
     KAGE_SPEECH_ERR_ON_DEVICE_UNAVAILABLE = -4,
     KAGE_SPEECH_ERR_NO_UTTERANCE = -5,
+    /// O backend pedido não existe neste macOS (ex.: `SpeechAnalyzer` antes do macOS 26).
+    KAGE_SPEECH_ERR_BACKEND_UNAVAILABLE = -6,
+    /// Idioma suportado pelo `SpeechAnalyzer`, mas os assets não estão instalados (nunca baixados
+    /// implicitamente; ver `kage_speech_install_locale_assets`).
+    KAGE_SPEECH_ERR_ASSETS_NOT_INSTALLED = -7,
     KAGE_SPEECH_ERR_INTERNAL = -99
 } KageSpeechStatus;
 
