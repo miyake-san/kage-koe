@@ -38,7 +38,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 2 concluído e integrado. Onda 1 pronta para o **lote 3** (T04, T08, T09, T10) — a partir deste estado. |
+| (nenhuma) | | | Lote 2 concluído, integrado e **validado em hardware**: T11 (Keychain) e T02 (`models download/verify silero-vad-v5`) confirmados pelo mantenedor em 2026-12-11. Pronto para o **lote 3** (T04, T08, T09, T10). |
 
 ## Pendências registradas no lote 2
 - **T02 (catálogo):** `silero-vad-v5` entra com SHA por trust-on-first-use (igual ao `scripts/fetch-vad-assets.sh`); **Whisper fica FORA** do catálogo até haver uma SHA-256 de fonte oficial verificável (o mantenedor decide/fixa).
@@ -67,7 +67,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
-| 2026-12-11 | T02 `7589539`, T03 `7698236`, T07 `c3af296`, T11 `cf35352` (lote 2 integrado e consolidado) | **Lote 2 da onda 1** concluído: `kage-core models` (download+SHA-256, feature model-download), conversor (HTML/TXT/SRT/VTT), summarizer (fusão+MiniJinja+map-reduce) e SecretVault (PortableAge+OsKeyring). Marco 0 a um item (§4.0 troca de saída) de fechar. | Claude (orquestrador) |
+| 2026-12-11 | T02 `7589539`, T03 `7698236`, T07 `c3af296`, T11 `cf35352` (lote 2 integrado e consolidado) + fix `2d3b5be` | **Lote 2 da onda 1** concluído e **validado em hardware** (Keychain T11 ok; `models download/verify silero-vad-v5` ok). Fix TOFU do silero (`2d3b5be`). Marco 0 a um item (§4.0 troca de saída) de fechar. | Claude (orquestrador) |
 | 2026-12-11 | T01 `74402e0`, T06 `41cc8c9`, T05 `b09dccf`, T12 `762fbba` (lote 1 integrado e consolidado) | **Lote 1 da onda 1** concluído e **T01 validada em hardware**: `kage-core transcribe` retranscreveu o `audio.flac` de uma sessão real (18:19) numa sessão nova `completed` de 18 segmentos achável por `search` — teor coincide com o `transcript.txt` original. storage v2 (busca 37,4 µs, fecha item do Marco 0), router resiliente e RFC 08. | Claude (orquestrador) |
 | 2026-12-11 | (docs) | Criados `MEMORY.md`, `definition-of-done.md`, `tarefas.md` (onda 1: T01–T12) e `prompt-paralelo.md`; protocolo de iteração no `AGENTS.md` | Claude |
 | 2026-12-11 | `30b151c` | Sessão recuperada de crash passa a ter a duração do áudio salvo, não a hora do `doctor`. Hardware: rodada 12 (legenda ao vivo, 14 de 14) e rodada 13 (`SIGKILL` + `doctor`, 49,184 s) | Antigravity + Claude |
