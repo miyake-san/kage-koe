@@ -10,10 +10,13 @@
 //! - **Vencimento × lease.** `claim_due_jobs(domain, limit, now_ms, lease_until_ms)`: `now_ms` decide
 //!   o que venceu (`next_attempt_at_ms <= now_ms`, ou lease `in_progress` com
 //!   `lease_until_ms <= now_ms`); `lease_until_ms` é só o prazo da nova posse.
-//! - **Teto de tentativas.** Um job que seria entregue de novo sem tentativas restantes
-//!   (`attempts >= max_attempts`) vai para `dead_letter` (`'lease expirado'` ou
-//!   `'tentativas esgotadas'`) em vez de sair. O padrão de `max_attempts` é
-//!   [`kage_core_router::DEFAULT_MAX_ATTEMPTS`] (12), igual ao `DEFAULT` da coluna.
+//! - **Janela e teto de tentativas.** A janela de um `claim` são os `limit` primeiros vencidos
+//!   (`ORDER BY next_attempt_at_ms, created_at_ms, id`); `limit = 0` não faz nada. Um job da janela
+//!   sem tentativas restantes (`attempts >= max_attempts`) seria reentregue agora: vai para
+//!   `dead_letter` (`'lease expirado'` ou `'tentativas esgotadas'`) em vez de sair, e a vaga dele
+//!   vai para o próximo vencido com tentativas. Fora da janela ninguém mexe no job. O padrão de
+//!   `max_attempts` é [`kage_core_router::DEFAULT_MAX_ATTEMPTS`] (12), igual ao `DEFAULT` da coluna.
+//! - **Idempotência.** `enqueue` com `idempotency_key` ou `id` já existentes é no-op.
 //! - **Fencing.** `mark_completed`, `schedule_retry` e `mark_dead_letter` só alteram a linha se ela
 //!   ainda está `in_progress` com o mesmo `attempts` e `lease_until_ms` da posse
 //!   ([`JobLease`]); senão devolvem `QueueError::LeaseLost`. Sem coluna nova e sem migração.
@@ -116,6 +119,14 @@ impl SqliteRouterJobQueue {
 const JOB_COLUMNS: &str = "id, domain, idempotency_key, privacy_profile, payload_ref_json, status,
     attempts, max_attempts, next_attempt_at_ms, lease_until_ms, last_error_msg";
 
+/// Vencidos do domínio em `now_ms` (`?1` = now_ms, `?2` = domínio).
+const DUE_WHERE: &str = "domain = ?2 AND (
+        (status IN ('pending', 'retry_scheduled') AND next_attempt_at_ms <= ?1)
+     OR (status = 'in_progress' AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)))";
+
+/// Ordem da janela do contrato.
+const DUE_ORDER: &str = "ORDER BY next_attempt_at_ms ASC, created_at_ms ASC, id ASC";
+
 fn backend(err: StorageError) -> QueueError {
     QueueError::Backend(err.to_string())
 }
@@ -211,14 +222,15 @@ impl DurableJobQueue for SqliteRouterJobQueue {
         let now = self.now_ms();
         self.db
             .write(move |c| {
-                // Idempotente por `idempotency_key` (UNIQUE): o segundo enqueue não duplica.
+                // Idempotente por `idempotency_key` (UNIQUE) e por `id` (PK): o segundo enqueue é
+                // no-op, como no `InMemoryJobQueue` (`ON CONFLICT` sem alvo cobre as duas).
                 c.execute(
                     "INSERT INTO router_jobs (
                         id, domain, session_id, idempotency_key, privacy_profile, payload_ref_json,
                         status, attempts, max_attempts, next_attempt_at_ms, lease_until_ms,
                         last_error_msg, created_at_ms, updated_at_ms)
                      VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
-                     ON CONFLICT(idempotency_key) DO NOTHING",
+                     ON CONFLICT DO NOTHING",
                     params![
                         job.id.to_string(),
                         domain_str(job.domain),
@@ -247,57 +259,49 @@ impl DurableJobQueue for SqliteRouterJobQueue {
         now_ms: i64,
         lease_until_ms: i64,
     ) -> Result<Vec<RouterJob>, QueueError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let stamp = self.now_ms();
-        let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut jobs = self
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                // Job envenenado: lease vencido com as tentativas esgotadas não é reentregue,
-                // vai para `dead_letter` (senão travaria/derrubaria o worker para sempre).
+                // Janela: os `limit` primeiros vencidos (mesma ordem do contrato). Quem nela não tem
+                // tentativas restantes seria reentregue agora: vai para `dead_letter` em vez de
+                // sair (senão um job envenenado travaria o worker para sempre). Fora da janela,
+                // ninguém mexe no job: o dono de uma última posse vencida ainda pode concluí-la.
                 tx.execute(
-                    "UPDATE router_jobs
-                     SET status = 'dead_letter', last_error_msg = 'lease expirado',
-                         lease_until_ms = NULL, updated_at_ms = ?3
-                     WHERE domain = ?2 AND status = 'in_progress'
-                       AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)
-                       AND attempts >= max_attempts",
-                    params![now_ms, domain_str(domain), stamp],
-                )?;
-                // Retry vencido sem tentativas restantes: mesma regra (attempts nunca passa do teto).
-                tx.execute(
-                    "UPDATE router_jobs
-                     SET status = 'dead_letter', last_error_msg = 'tentativas esgotadas',
-                         lease_until_ms = NULL, updated_at_ms = ?3
-                     WHERE domain = ?2 AND status IN ('pending', 'retry_scheduled')
-                       AND next_attempt_at_ms <= ?1
-                       AND attempts >= max_attempts",
-                    params![now_ms, domain_str(domain), stamp],
+                    &format!(
+                        "UPDATE router_jobs
+                         SET status = 'dead_letter',
+                             last_error_msg = CASE status WHEN 'in_progress' THEN 'lease expirado'
+                                                          ELSE 'tentativas esgotadas' END,
+                             lease_until_ms = NULL, updated_at_ms = ?4
+                         WHERE attempts >= max_attempts AND id IN (
+                             SELECT id FROM router_jobs WHERE {DUE_WHERE} {DUE_ORDER} LIMIT ?3
+                         )"
+                    ),
+                    params![now_ms, domain_str(domain), limit, stamp],
                 )?;
                 let jobs = {
                     // Um único `UPDATE ... WHERE id IN (SELECT ...)` dentro do ator escritor:
                     // seleção e posse acontecem juntas, sem janela para um segundo claim.
                     let mut stmt = tx.prepare_cached(&format!(
                         "UPDATE router_jobs
-                         SET status = 'in_progress', lease_until_ms = ?1,
-                             attempts = attempts + 1, updated_at_ms = ?5
+                         SET status = 'in_progress', lease_until_ms = ?5,
+                             attempts = attempts + 1, updated_at_ms = ?4
                          WHERE id IN (
                              SELECT id FROM router_jobs
-                             WHERE domain = ?3
-                               AND (
-                                   (status IN ('pending', 'retry_scheduled')
-                                       AND next_attempt_at_ms <= ?2)
-                                OR (status = 'in_progress'
-                                       AND (lease_until_ms IS NULL OR lease_until_ms <= ?2))
-                               )
-                             ORDER BY next_attempt_at_ms ASC, created_at_ms ASC, id ASC
-                             LIMIT ?4
+                             WHERE {DUE_WHERE} AND attempts < max_attempts
+                             {DUE_ORDER} LIMIT ?3
                          )
-                         RETURNING {JOB_COLUMNS}"
+                         RETURNING {JOB_COLUMNS}, created_at_ms"
                     ))?;
                     let rows = stmt.query_map(
-                        params![lease_until_ms, now_ms, domain_str(domain), limit, stamp],
-                        row_to_job,
+                        params![now_ms, domain_str(domain), limit, stamp, lease_until_ms],
+                        |r| Ok((row_to_job(r)?, r.get::<_, i64>(11)?)),
                     )?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 };
@@ -306,9 +310,10 @@ impl DurableJobQueue for SqliteRouterJobQueue {
             })
             .await
             .map_err(backend)?;
-        // `RETURNING` não garante a ordem do `ORDER BY`; o contrato entrega do mais antigo ao mais novo.
-        jobs.sort_by_key(|j| j.next_attempt_at_ms);
-        Ok(jobs)
+        // `RETURNING` não garante a ordem do `ORDER BY`: reordena com a mesma chave
+        // (`next_attempt_at_ms`, `created_at_ms`, `id`; a ordem de `Uuid` é a mesma do TEXT).
+        jobs.sort_by_key(|(j, created)| (j.next_attempt_at_ms, *created, j.id));
+        Ok(jobs.into_iter().map(|(j, _)| j).collect())
     }
 
     async fn mark_completed(&self, lease: &JobLease) -> Result<(), QueueError> {
@@ -393,9 +398,30 @@ mod tests {
         matches!(r, Err(QueueError::LeaseLost { job_id }) if job_id == id)
     }
 
+    /// A fila mais uma leitura de inspeção, para o contrato conferir o estado da linha nas duas
+    /// implementações (a trait `DurableJobQueue` não tem `get`).
+    #[async_trait]
+    trait FilaTestavel: DurableJobQueue {
+        async fn ler(&self, id: Uuid) -> RouterJob;
+    }
+
+    #[async_trait]
+    impl FilaTestavel for InMemoryJobQueue {
+        async fn ler(&self, id: Uuid) -> RouterJob {
+            self.get(id).expect("job existe")
+        }
+    }
+
+    #[async_trait]
+    impl FilaTestavel for SqliteRouterJobQueue {
+        async fn ler(&self, id: Uuid) -> RouterJob {
+            self.get(id).await.unwrap().expect("job existe")
+        }
+    }
+
     // ---- Contrato compartilhado: a mesma bateria roda contra as duas implementações ----
 
-    async fn contrato_idempotencia_e_posse_unica(q: &dyn DurableJobQueue) {
+    async fn contrato_idempotencia_e_posse_unica(q: &dyn FilaTestavel) {
         let original = job("k1", RouteDomain::Llm, 100);
         let id = original.id;
         q.enqueue(original).await.unwrap();
@@ -430,7 +456,7 @@ mod tests {
         );
     }
 
-    async fn contrato_dominio_e_vencimento(q: &dyn DurableJobQueue) {
+    async fn contrato_dominio_e_vencimento(q: &dyn FilaTestavel) {
         q.enqueue(job("stt", RouteDomain::Stt, 100)).await.unwrap();
         q.enqueue(job("futuro", RouteDomain::Llm, 5_000))
             .await
@@ -459,7 +485,7 @@ mod tests {
     }
 
     /// Critério 1 da T25: `now_ms` (vencimento) e `lease_until_ms` (prazo da posse) diferem.
-    async fn contrato_vencimento_separado_do_lease(q: &dyn DurableJobQueue) {
+    async fn contrato_vencimento_separado_do_lease(q: &dyn FilaTestavel) {
         q.enqueue(job("separado", RouteDomain::Llm, 5_000))
             .await
             .unwrap();
@@ -500,7 +526,7 @@ mod tests {
         assert_eq!(b[0].lease_until_ms, Some(125_000));
     }
 
-    async fn contrato_ordem_e_limite(q: &dyn DurableJobQueue) {
+    async fn contrato_ordem_e_limite(q: &dyn FilaTestavel) {
         for (chave, quando) in [("c", 300), ("a", 100), ("b", 200)] {
             q.enqueue(job(chave, RouteDomain::Tts, quando))
                 .await
@@ -527,7 +553,7 @@ mod tests {
         assert_eq!(resto[0].idempotency_key, "c");
     }
 
-    async fn contrato_concluir(q: &dyn DurableJobQueue) {
+    async fn contrato_concluir(q: &dyn FilaTestavel) {
         let j = job("done", RouteDomain::Llm, 0);
         q.enqueue(j).await.unwrap();
         let lote = q
@@ -545,7 +571,7 @@ mod tests {
         );
     }
 
-    async fn contrato_retry_e_dead_letter(q: &dyn DurableJobQueue) {
+    async fn contrato_retry_e_dead_letter(q: &dyn FilaTestavel) {
         let j = job("retry", RouteDomain::Llm, 0);
         q.enqueue(j).await.unwrap();
         let lote = q
@@ -586,7 +612,7 @@ mod tests {
 
     /// Critério 2 da T25: o dono antigo, cujo lease venceu e foi reivindicado por outro, não
     /// altera o job em nenhuma das três operações.
-    async fn contrato_fencing_de_posse(q: &dyn DurableJobQueue) {
+    async fn contrato_fencing_de_posse(q: &dyn FilaTestavel) {
         let j = job("fencing", RouteDomain::Llm, 0);
         let id = j.id;
         q.enqueue(j).await.unwrap();
@@ -635,25 +661,46 @@ mod tests {
             .is_empty());
     }
 
-    /// Lease vencido que ninguém reivindicou ainda vale: o trabalho feito não é jogado fora.
-    async fn contrato_lease_vencido_sem_novo_dono_ainda_conclui(q: &dyn DurableJobQueue) {
-        q.enqueue(job("atrasado", RouteDomain::Llm, 0))
+    /// Lease vencido que nenhum `claim` alcançou ainda vale, inclusive a **última** posse: um
+    /// `claim` no mesmo domínio, com o job fora da janela, não o manda para dead letter.
+    /// Sequência: última posse vence → claim no domínio → `mark_completed` do dono legítimo.
+    async fn contrato_lease_vencido_sem_novo_dono_ainda_conclui(q: &dyn FilaTestavel) {
+        // Duas posses que vencem em 10: uma é a última (max_attempts = 1), outra tem folga.
+        let ultima = RouterJob {
+            max_attempts: 1,
+            ..job("ultima", RouteDomain::Llm, 5)
+        };
+        let folga = job("folga", RouteDomain::Llm, 5);
+        let (id_ultima, id_folga) = (ultima.id, folga.id);
+        q.enqueue(ultima).await.unwrap();
+        q.enqueue(folga).await.unwrap();
+        let lote = q.claim_due_jobs(RouteDomain::Llm, 10, 5, 10).await.unwrap();
+        assert_eq!(lote.len(), 2);
+        let posses: Vec<JobLease> = lote.iter().map(posse).collect();
+
+        // Outro job, mais antigo (vence em 0), ocupa a janela de um claim com limit = 1 em now = 20:
+        // os dois leases vencidos ficam fora dela e ninguém mexe neles.
+        let outro = job("outro", RouteDomain::Llm, 0);
+        let id_outro = outro.id;
+        q.enqueue(outro).await.unwrap();
+        let janela = q
+            .claim_due_jobs(RouteDomain::Llm, 1, 20, 1_000)
             .await
             .unwrap();
-        let a = q
-            .claim_due_jobs(RouteDomain::Llm, 1, 0, 1_000)
-            .await
-            .unwrap();
-        q.mark_completed(&posse(&a[0])).await.unwrap();
-        assert!(q
-            .claim_due_jobs(RouteDomain::Llm, 1, i64::MAX, i64::MAX)
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(janela.len(), 1);
+        assert_eq!(janela[0].id, id_outro);
+        assert_eq!(q.ler(id_ultima).await.status, RouterJobStatus::InProgress);
+
+        // Os donos legítimos concluem, mesmo com os leases vencidos.
+        for p in &posses {
+            q.mark_completed(p).await.unwrap();
+        }
+        assert_eq!(q.ler(id_ultima).await.status, RouterJobStatus::Completed);
+        assert_eq!(q.ler(id_folga).await.status, RouterJobStatus::Completed);
     }
 
     /// Critério 4 da T25: `attempts` nunca passa de `max_attempts`.
-    async fn contrato_teto_de_tentativas(q: &dyn DurableJobQueue) {
+    async fn contrato_teto_de_tentativas(q: &dyn FilaTestavel) {
         // Lease vencido duas vezes com max_attempts = 2: a terceira posse não acontece.
         let veneno = RouterJob {
             max_attempts: 2,
@@ -665,13 +712,19 @@ mod tests {
         assert_eq!(primeira[0].attempts, 1);
         let segunda = q.claim_due_jobs(RouteDomain::Llm, 1, 10, 20).await.unwrap();
         assert_eq!(segunda[0].attempts, 2);
-        assert!(
-            q.claim_due_jobs(RouteDomain::Llm, 1, 20, 30)
-                .await
-                .unwrap()
-                .is_empty(),
-            "lease vencido com tentativas esgotadas não é reentregue"
-        );
+        // Na janela do claim seguinte (now = 20, lease vencido), o job seria reentregue: vai para
+        // dead letter e a vaga passa ao próximo vencido com tentativas.
+        let vivo = job("vivo", RouteDomain::Llm, 15);
+        let id_vivo = vivo.id;
+        q.enqueue(vivo).await.unwrap();
+        let lote = q.claim_due_jobs(RouteDomain::Llm, 1, 20, 30).await.unwrap();
+        assert_eq!(lote.len(), 1, "a vaga do job morto vai para o próximo");
+        assert_eq!(lote[0].id, id_vivo);
+        let morto = q.ler(id_veneno).await;
+        assert_eq!(morto.status, RouterJobStatus::DeadLetter);
+        assert_eq!(morto.last_error.as_deref(), Some("lease expirado"));
+        assert_eq!(morto.attempts, 2, "attempts não passa de max_attempts");
+        assert_eq!(morto.lease_until_ms, None);
         // Foi para dead letter: nem o último dono consegue mais concluí-lo.
         assert!(lease_lost(
             q.mark_completed(&posse(&segunda[0])).await,
@@ -683,6 +736,7 @@ mod tests {
             max_attempts: 1,
             ..job("ultimo", RouteDomain::Tts, 0)
         };
+        let id_ultimo = ultimo.id;
         q.enqueue(ultimo).await.unwrap();
         let lote = q
             .claim_due_jobs(RouteDomain::Tts, 1, 0, 1_000)
@@ -692,15 +746,56 @@ mod tests {
             .await
             .unwrap();
         assert!(q
+            .claim_due_jobs(RouteDomain::Tts, 1, 499, 2_000)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            q.ler(id_ultimo).await.status,
+            RouterJobStatus::RetryScheduled,
+            "antes de vencer, o retry fica como está"
+        );
+        assert!(q
             .claim_due_jobs(RouteDomain::Tts, 1, 500, 2_000)
             .await
             .unwrap()
             .is_empty());
+        let morto = q.ler(id_ultimo).await;
+        assert_eq!(morto.status, RouterJobStatus::DeadLetter);
+        assert_eq!(morto.last_error.as_deref(), Some("tentativas esgotadas"));
+        assert_eq!(morto.attempts, 1);
+    }
+
+    /// `limit = 0` não entrega nem altera nada; `enqueue` com `id` repetido é no-op.
+    async fn contrato_limite_zero_e_id_repetido(q: &dyn FilaTestavel) {
+        let original = job("original", RouteDomain::Stt, 0);
+        let id = original.id;
+        q.enqueue(original.clone()).await.unwrap();
+        let lote = q
+            .claim_due_jobs(RouteDomain::Stt, 1, 0, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(lote[0].attempts, 1);
+
+        // Mesmo id, outra chave: não sobrescreve (zeraria `attempts` e a posse).
+        let copia = RouterJob {
+            idempotency_key: "outra-chave".into(),
+            ..original
+        };
+        q.enqueue(copia).await.unwrap();
+        let lido = q.ler(id).await;
+        assert_eq!(lido.idempotency_key, "original");
+        assert_eq!(lido.status, RouterJobStatus::InProgress);
+        assert_eq!(lido.attempts, 1);
+
+        // limit = 0 com o lease vencido e tentativas restantes: nada sai e nada muda.
         assert!(q
-            .claim_due_jobs(RouteDomain::Tts, 1, i64::MAX, i64::MAX)
+            .claim_due_jobs(RouteDomain::Stt, 0, 5_000, 9_000)
             .await
             .unwrap()
             .is_empty());
+        assert_eq!(q.ler(id).await.lease_until_ms, Some(1_000));
+        q.mark_completed(&posse(&lote[0])).await.unwrap();
     }
 
     #[tokio::test]
@@ -715,6 +810,7 @@ mod tests {
         contrato_fencing_de_posse(&InMemoryJobQueue::new()).await;
         contrato_lease_vencido_sem_novo_dono_ainda_conclui(&InMemoryJobQueue::new()).await;
         contrato_teto_de_tentativas(&InMemoryJobQueue::new()).await;
+        contrato_limite_zero_e_id_repetido(&InMemoryJobQueue::new()).await;
     }
 
     #[tokio::test]
@@ -735,6 +831,40 @@ mod tests {
         contrato_fencing_de_posse(&nova()).await;
         contrato_lease_vencido_sem_novo_dono_ainda_conclui(&nova()).await;
         contrato_teto_de_tentativas(&nova()).await;
+        contrato_limite_zero_e_id_repetido(&nova()).await;
+    }
+
+    #[tokio::test]
+    async fn empate_sai_na_ordem_de_chegada_nas_duas_implementacoes() {
+        // Mesmo `next_attempt_at_ms`: desempata a chegada (`created_at_ms` / sequência do enqueue).
+        let root = tempfile::tempdir().unwrap();
+        let relogio = Arc::new(AtomicUsize::new(0));
+        let tique = Arc::clone(&relogio);
+        let sqlite =
+            SqliteRouterJobQueue::new(banco(root.path())).with_clock(Arc::new(move || {
+                tique.fetch_add(1, Ordering::SeqCst) as i64
+            }));
+        let memoria = InMemoryJobQueue::new();
+        for q in [&sqlite as &dyn FilaTestavel, &memoria] {
+            let ids: Vec<Uuid> = (0..5)
+                .map(|n| job(&format!("e{n}"), RouteDomain::Llm, 7))
+                .map(|j| j.id)
+                .collect();
+            for (n, id) in ids.iter().enumerate() {
+                q.enqueue(RouterJob {
+                    id: *id,
+                    ..job(&format!("e{n}"), RouteDomain::Llm, 7)
+                })
+                .await
+                .unwrap();
+            }
+            let lote = q
+                .claim_due_jobs(RouteDomain::Llm, 10, 7, 100)
+                .await
+                .unwrap();
+            let saida: Vec<Uuid> = lote.iter().map(|j| j.id).collect();
+            assert_eq!(saida, ids, "empate em next_attempt_at_ms: ordem de chegada");
+        }
     }
 
     // ---- Específicos do SQLite ----

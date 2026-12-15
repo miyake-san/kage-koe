@@ -6,7 +6,9 @@
 //! provedores remotos antes de qualquer execução, então os `execute` deles nunca são chamados.
 //!
 //! `ProviderFailure::Unavailable` (provedor local ausente ou morto) faz failover imediato e tira o
-//! provedor do resto da requisição: as rodadas de retry seguintes não o chamam de novo.
+//! provedor do resto da requisição: as rodadas de retry seguintes não o chamam de novo. Se todos
+//! os candidatos ficaram `Unavailable`, o job durável só vence depois do `transient_cooldown`
+//! padrão (120 s), em vez de imediatamente.
 //!
 //! Ao enfileirar, o job recebe `max_attempts = DEFAULT_MAX_ATTEMPTS` e uma `idempotency_key`
 //! `exec-{domínio}-{agora_ms}-{id do job}`, única mesmo para duas execuções no mesmo milissegundo.
@@ -335,7 +337,14 @@ where
         }
         let err =
             last_error.unwrap_or_else(|| ProviderFailure::Transient("falha desconhecida".into()));
-        self.exhaust(policy, err).await
+        // Todos os candidatos `Unavailable` (worker que não sobe, modelo faltando): o job durável
+        // só volta depois do cooldown comum, senão o consumidor gastaria as tentativas em segundos.
+        let delay = if candidates.iter().all(|id| excluded.contains(id.as_str())) {
+            unavailable_requeue_delay_ms()
+        } else {
+            0
+        };
+        self.exhaust_after(policy, err, delay).await
     }
 
     fn backoff_ms(&self, base_ms: u64, attempt: u32) -> u64 {
@@ -353,8 +362,18 @@ where
         policy: &RoutePolicy,
         err: ProviderFailure,
     ) -> Result<Res, RouterExecutionError> {
+        self.exhaust_after(policy, err, 0).await
+    }
+
+    /// Esgotou: enfileira (política durável) com `next_attempt_at_ms = agora + delay_ms`.
+    async fn exhaust_after(
+        &self,
+        policy: &RoutePolicy,
+        err: ProviderFailure,
+        delay_ms: i64,
+    ) -> Result<Res, RouterExecutionError> {
         if policy.durable && self.queue.is_some() {
-            match self.enqueue(policy, &err).await {
+            match self.enqueue(policy, &err, delay_ms).await {
                 Ok(job_id) => Err(RouterExecutionError::AllProvidersExhaustedQueued { job_id }),
                 Err(e) => Err(RouterExecutionError::ExhaustedAndQueueFailed(e)),
             }
@@ -367,7 +386,12 @@ where
         }
     }
 
-    async fn enqueue(&self, policy: &RoutePolicy, err: &ProviderFailure) -> Result<Uuid, String> {
+    async fn enqueue(
+        &self,
+        policy: &RoutePolicy,
+        err: &ProviderFailure,
+        delay_ms: i64,
+    ) -> Result<Uuid, String> {
         let queue = self.queue.as_ref().ok_or("fila não configurada")?;
         let id = Uuid::new_v4();
         let now = (self.clock)();
@@ -381,7 +405,7 @@ where
             status: RouterJobStatus::Pending,
             attempts: 0,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
-            next_attempt_at_ms: now,
+            next_attempt_at_ms: now.saturating_add(delay_ms),
             lease_until_ms: None,
             last_error: Some(err.to_string()),
         };
@@ -392,6 +416,12 @@ where
 
 fn default_jitter() -> u64 {
     0
+}
+
+/// Atraso do job durável quando todos os candidatos estão `Unavailable`: o `transient_cooldown`
+/// padrão do circuito (120 s), o mesmo prazo em que o circuito voltaria a testar o provedor.
+fn unavailable_requeue_delay_ms() -> i64 {
+    i64::try_from(CircuitConfig::default().transient_cooldown.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// Rótulo do domínio na `idempotency_key` (o mesmo texto da coluna `router_jobs.domain`).
@@ -842,21 +872,51 @@ mod tests {
             record,
             Some(queue.clone() as Arc<dyn DurableJobQueue>),
             RouteDomain::Stt,
-        );
+        )
+        .with_clock(Arc::new(|| 1_000));
         let mut p = policy(&["a"], true);
         p.retry.max_retries = 3;
         p.retry.base_backoff_ms = 100;
         let res = r.execute(&1, &p).await;
-        assert!(matches!(
-            res,
-            Err(RouterExecutionError::AllProvidersExhaustedQueued { .. })
-        ));
+        let Err(RouterExecutionError::AllProvidersExhaustedQueued { job_id }) = res else {
+            panic!("esperado enfileirar, obtido {res:?}");
+        };
         assert_eq!(calls(&a), 1);
         assert!(
             waits.lock().unwrap().is_empty(),
             "sem candidatos restantes, não há backoff"
         );
         assert_eq!(queue.len(), 1);
+        let job = queue.get(job_id).unwrap();
+        assert_eq!(
+            job.next_attempt_at_ms,
+            1_000 + 120_000,
+            "todos Unavailable: o job só vence depois do cooldown comum"
+        );
+        let erro = job.last_error.unwrap();
+        assert!(
+            erro.contains("indisponível") && erro.contains("worker não sobe"),
+            "{erro}"
+        );
+
+        // Se algum candidato falhou com outra coisa, o job vence na hora (comportamento antigo).
+        let b = MockProvider::new("b", ProviderLocality::CloudApi, false, Err(transient()));
+        let queue = Arc::new(InMemoryJobQueue::new());
+        let r = router(
+            vec![
+                a.clone() as Arc<dyn RoutedProvider<u8, &'static str>>,
+                b.clone(),
+            ],
+            Some(queue.clone() as Arc<dyn DurableJobQueue>),
+            RouteDomain::Stt,
+        )
+        .with_clock(Arc::new(|| 1_000));
+        let Err(RouterExecutionError::AllProvidersExhaustedQueued { job_id }) =
+            r.execute(&1, &policy(&["a", "b"], true)).await
+        else {
+            panic!("esperado enfileirar");
+        };
+        assert_eq!(queue.get(job_id).unwrap().next_attempt_at_ms, 1_000);
     }
 
     #[tokio::test]

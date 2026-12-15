@@ -9,18 +9,30 @@
 //!
 //! - **Vencimento × lease.** [`DurableJobQueue::claim_due_jobs`] recebe `now_ms` (o "agora" do
 //!   chamador) e `lease_until_ms` (o prazo da posse que está sendo concedida) separados. Um job
-//!   `Pending`/`RetryScheduled` sai quando `next_attempt_at_ms <= now_ms`; um job `InProgress` volta
-//!   a sair quando o lease dele venceu (`lease_until_ms <= now_ms`, ou sem lease). Um
+//!   `Pending`/`RetryScheduled` vence quando `next_attempt_at_ms <= now_ms`; um job `InProgress`
+//!   volta a vencer quando o lease dele venceu (`lease_until_ms <= now_ms`, ou sem lease). Um
 //!   `lease_until_ms <= now_ms` no próprio `claim` produz uma posse que já nasce vencida.
+//! - **Janela e ordem.** Os vencidos do domínio são ordenados por `next_attempt_at_ms`, depois pela
+//!   ordem de chegada (`created_at_ms` no SQLite, sequência de `enqueue` em memória) e por fim pelo
+//!   `id`; a **janela** de um `claim` são os `limit` primeiros. `limit = 0` não entrega nem altera
+//!   nada.
 //! - **Teto de tentativas.** Cada `claim` conta uma tentativa (`attempts += 1`) e `attempts` nunca
-//!   passa de `max_attempts`: um job sem tentativas restantes, que seria entregue de novo (lease
-//!   vencido ou retry vencido), vai para `DeadLetter` em vez de sair no `claim`.
+//!   passa de `max_attempts`. Um job sem tentativas restantes vai para `DeadLetter` (`"lease
+//!   expirado"` ou `"tentativas esgotadas"`) **só quando cai na janela** do `claim`, isto é, quando
+//!   seria reentregue nele; a vaga dele vai para o próximo vencido com tentativas. Fora da janela,
+//!   ninguém mexe no job.
 //! - **Fencing de posse.** `mark_completed`, `schedule_retry` e `mark_dead_letter` recebem o
 //!   [`JobLease`] devolvido pelo `claim` e só têm efeito se o job ainda está `InProgress` com essa
-//!   mesma posse (`attempts` + `lease_until_ms`). Se outro dono já o reivindicou (ou o job saiu de
-//!   `InProgress`), a chamada devolve [`QueueError::LeaseLost`] e não altera nada. Um lease vencido
-//!   que **ninguém** reivindicou ainda vale: o trabalho feito não é jogado fora.
-//! - **Idempotência.** `enqueue` não duplica um `idempotency_key` já existente.
+//!   mesma posse (`attempts` + `lease_until_ms`). Se outro `claim` já o reentregou ou o mandou para
+//!   `DeadLetter` (ou o job saiu de `InProgress` de outro jeito), a chamada devolve
+//!   [`QueueError::LeaseLost`] e não altera nada. Um lease vencido que **nenhum** `claim` alcançou
+//!   ainda vale: o trabalho feito não é jogado fora.
+//! - **Exceção: recuperação no startup.** O `requeue_stale_jobs` do `kage-core doctor`
+//!   (`kage-core-storage`) presume mortos os donos de leases vencidos: devolve o job a `Pending` ou,
+//!   sem tentativas restantes, manda-o para `DeadLetter`. Um dono que ainda estivesse vivo recebe
+//!   `LeaseLost` depois disso.
+//! - **Idempotência.** `enqueue` não duplica um `idempotency_key` nem um `id` já existentes: o
+//!   segundo `enqueue` é um no-op.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -105,9 +117,10 @@ pub struct JobLease {
 pub enum QueueError {
     #[error("erro de persistência na fila durável: {0}")]
     Backend(String),
-    /// O chamador não detém mais a posse do job: outro dono o reivindicou depois que o lease
-    /// venceu, ou o job já saiu de `InProgress` (concluído, reagendado, morto ou devolvido pelo
-    /// `doctor`). Nada foi alterado.
+    /// O chamador não detém mais a posse do job: depois que o lease venceu, um `claim` o
+    /// reentregou a outro dono ou o mandou para `DeadLetter` (sem tentativas restantes), ou o job
+    /// já saiu de `InProgress` de outro jeito (concluído, reagendado, ou devolvido pelo `doctor`
+    /// no startup, que presume o dono morto). Nada foi alterado.
     #[error("posse do job {job_id} perdida (lease reivindicado por outro dono ou job fora de in_progress)")]
     LeaseLost { job_id: Uuid },
 }
@@ -119,8 +132,9 @@ pub trait DurableJobQueue: Send + Sync {
     async fn enqueue(&self, job: RouterJob) -> Result<(), QueueError>;
     /// Reivindica, de forma atômica, até `limit` jobs do `domain` vencidos em `now_ms`
     /// (`Pending`/`RetryScheduled` com `next_attempt_at_ms <= now_ms`, ou `InProgress` com lease
-    /// vencido), do mais antigo ao mais novo. Cada um volta como `InProgress`, com
-    /// `lease_until_ms` e `attempts + 1`; a posse é [`RouterJob::lease`].
+    /// vencido), na ordem da janela (ver o doc do módulo). Cada um volta como `InProgress`, com
+    /// `lease_until_ms` e `attempts + 1`; a posse é [`RouterJob::lease`]. Os jobs sem tentativas
+    /// restantes que caem na janela vão para `DeadLetter` e não saem.
     async fn claim_due_jobs(
         &self,
         domain: RouteDomain,
@@ -151,10 +165,47 @@ fn lease_expired(job: &RouterJob, now_ms: i64) -> bool {
     job.lease_until_ms.is_none_or(|until| until <= now_ms)
 }
 
+/// `true` quando o job venceu em `now_ms` (seria entregue se tivesse tentativas).
+fn is_due(job: &RouterJob, now_ms: i64) -> bool {
+    match job.status {
+        RouterJobStatus::Pending | RouterJobStatus::RetryScheduled => {
+            job.next_attempt_at_ms <= now_ms
+        }
+        RouterJobStatus::InProgress => lease_expired(job, now_ms),
+        RouterJobStatus::Completed | RouterJobStatus::DeadLetter => false,
+    }
+}
+
+/// Estado interno: o job e a sequência de chegada (desempate estável, como o `created_at_ms`).
+#[derive(Default)]
+struct Jobs {
+    by_id: HashMap<Uuid, (u64, RouterJob)>,
+    next_seq: u64,
+}
+
+impl Jobs {
+    /// Ids vencidos do domínio na ordem do contrato: `next_attempt_at_ms`, chegada, `id`.
+    fn due_in_order(
+        &self,
+        domain: RouteDomain,
+        now_ms: i64,
+        filter: impl Fn(&RouterJob) -> bool,
+    ) -> Vec<Uuid> {
+        let mut due: Vec<(i64, u64, Uuid)> = self
+            .by_id
+            .values()
+            .filter(|(_, j)| j.domain == domain && is_due(j, now_ms) && filter(j))
+            .map(|(seq, j)| (j.next_attempt_at_ms, *seq, j.id))
+            .collect();
+        due.sort_unstable();
+        due.into_iter().map(|(_, _, id)| id).collect()
+    }
+}
+
 /// Implementação de referência em memória (testes isolados e prototipação).
 #[derive(Default)]
 pub struct InMemoryJobQueue {
-    jobs: Mutex<HashMap<Uuid, RouterJob>>,
+    jobs: Mutex<Jobs>,
 }
 
 impl InMemoryJobQueue {
@@ -163,20 +214,31 @@ impl InMemoryJobQueue {
     }
 
     pub fn len(&self) -> usize {
-        self.jobs.lock().unwrap().len()
+        self.jobs.lock().unwrap().by_id.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.jobs.lock().unwrap().is_empty()
+        self.jobs.lock().unwrap().by_id.is_empty()
     }
 
     pub fn get(&self, id: Uuid) -> Option<RouterJob> {
-        self.jobs.lock().unwrap().get(&id).cloned()
+        self.jobs
+            .lock()
+            .unwrap()
+            .by_id
+            .get(&id)
+            .map(|(_, j)| j.clone())
     }
 
     /// Todos os jobs (diagnóstico e testes), em ordem indefinida.
     pub fn jobs(&self) -> Vec<RouterJob> {
-        self.jobs.lock().unwrap().values().cloned().collect()
+        self.jobs
+            .lock()
+            .unwrap()
+            .by_id
+            .values()
+            .map(|(_, j)| j.clone())
+            .collect()
     }
 
     /// Aplica `change` ao job se a posse `lease` ainda é a atual; senão, `LeaseLost`.
@@ -185,9 +247,9 @@ impl InMemoryJobQueue {
         lease: &JobLease,
         change: impl FnOnce(&mut RouterJob),
     ) -> Result<(), QueueError> {
-        let mut map = self.jobs.lock().unwrap();
-        match map.get_mut(&lease.job_id) {
-            Some(job) if job.lease().as_ref() == Some(lease) => {
+        let mut jobs = self.jobs.lock().unwrap();
+        match jobs.by_id.get_mut(&lease.job_id) {
+            Some((_, job)) if job.lease().as_ref() == Some(lease) => {
                 change(job);
                 Ok(())
             }
@@ -201,15 +263,20 @@ impl InMemoryJobQueue {
 #[async_trait]
 impl DurableJobQueue for InMemoryJobQueue {
     async fn enqueue(&self, job: RouterJob) -> Result<(), QueueError> {
-        // Idempotente por idempotency_key: não duplica.
-        let mut map = self.jobs.lock().unwrap();
-        if map
-            .values()
-            .any(|j| j.idempotency_key == job.idempotency_key)
+        // Idempotente por `idempotency_key` e por `id`: o segundo enqueue é no-op (nunca
+        // sobrescreve um job existente, o que zeraria `attempts`).
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs.by_id.contains_key(&job.id)
+            || jobs
+                .by_id
+                .values()
+                .any(|(_, j)| j.idempotency_key == job.idempotency_key)
         {
             return Ok(());
         }
-        map.insert(job.id, job);
+        let seq = jobs.next_seq;
+        jobs.next_seq += 1;
+        jobs.by_id.insert(job.id, (seq, job));
         Ok(())
     }
 
@@ -220,38 +287,34 @@ impl DurableJobQueue for InMemoryJobQueue {
         now_ms: i64,
         lease_until_ms: i64,
     ) -> Result<Vec<RouterJob>, QueueError> {
-        let mut map = self.jobs.lock().unwrap();
-        let mut due: Vec<Uuid> = Vec::new();
-        for job in map.values_mut().filter(|j| j.domain == domain) {
-            let deliverable = match job.status {
-                RouterJobStatus::Pending | RouterJobStatus::RetryScheduled => {
-                    job.next_attempt_at_ms <= now_ms
-                }
-                RouterJobStatus::InProgress => lease_expired(job, now_ms),
-                RouterJobStatus::Completed | RouterJobStatus::DeadLetter => false,
-            };
-            if !deliverable {
-                continue;
-            }
-            if job.attempts >= job.max_attempts {
-                // Sem tentativas restantes: não é reentregue, vai para dead letter.
-                let motivo = if job.status == RouterJobStatus::InProgress {
-                    "lease expirado"
-                } else {
-                    "tentativas esgotadas"
-                };
-                job.status = RouterJobStatus::DeadLetter;
-                job.last_error = Some(motivo.to_string());
-                job.lease_until_ms = None;
-                continue;
-            }
-            due.push(job.id);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-        due.sort_by_key(|id| map[id].next_attempt_at_ms);
-        due.truncate(limit.max(1));
+        let mut jobs = self.jobs.lock().unwrap();
+        // Janela: os `limit` primeiros vencidos. Quem nela não tem tentativas restantes seria
+        // reentregue agora: vai para dead letter em vez de sair.
+        let mut window = jobs.due_in_order(domain, now_ms, |_| true);
+        window.truncate(limit);
+        for id in window {
+            if let Some((_, job)) = jobs.by_id.get_mut(&id) {
+                if job.attempts >= job.max_attempts {
+                    let motivo = if job.status == RouterJobStatus::InProgress {
+                        "lease expirado"
+                    } else {
+                        "tentativas esgotadas"
+                    };
+                    job.status = RouterJobStatus::DeadLetter;
+                    job.last_error = Some(motivo.to_string());
+                    job.lease_until_ms = None;
+                }
+            }
+        }
+        // Posse: os `limit` primeiros vencidos com tentativas restantes.
+        let mut due = jobs.due_in_order(domain, now_ms, |j| j.attempts < j.max_attempts);
+        due.truncate(limit);
         let mut out = Vec::with_capacity(due.len());
         for id in due {
-            if let Some(job) = map.get_mut(&id) {
+            if let Some((_, job)) = jobs.by_id.get_mut(&id) {
                 job.status = RouterJobStatus::InProgress;
                 job.lease_until_ms = Some(lease_until_ms);
                 job.attempts += 1;

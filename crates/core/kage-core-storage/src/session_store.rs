@@ -289,6 +289,10 @@ impl SqliteSessionStore {
     /// (`'lease expirado'`, a mesma regra do `SqliteRouterJobQueue::claim_due_jobs`) e não entra na
     /// contagem. Assim `attempts` nunca passa de `max_attempts`, qualquer que seja a ordem entre o
     /// `doctor` e o `claim`.
+    ///
+    /// É a exceção documentada no contrato da fila (`kage_core_router::queue`): roda no startup e
+    /// presume mortos os donos de leases vencidos, sem olhar janela; um dono ainda vivo recebe
+    /// `QueueError::LeaseLost` depois disso.
     async fn requeue_stale_jobs(&self) -> Result<usize, StorageError> {
         let now = Utc::now().timestamp_millis();
         self.db

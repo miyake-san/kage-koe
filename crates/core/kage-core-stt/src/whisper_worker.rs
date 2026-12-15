@@ -180,9 +180,9 @@ impl WhisperWorkerConfig {
 ///
 /// | Erro | `ProviderFailure` | Razão |
 /// |---|---|---|
-/// | `Disconnected`, `Timeout`, `Protocol`, `Unexpected`, `Io`, `Reported(Retryable)`, `Spawn` (exceto `NotFound`) | `Transient` | o roteador repete com *backoff* ou faz failover |
+/// | `Disconnected`, `Timeout`, `Protocol`, `Unexpected`, `Io`, `Reported(Retryable)`, `Spawn` (exceto `NotFound`/`PermissionDenied`) | `Transient` | o roteador repete com *backoff* ou faz failover |
 /// | `Reported(Fatal)` (modelo ausente, Metal/OOM no `Init`, quadro inválido) | `Unavailable` com mensagem clara | provedor local indisponível: failover imediato, sem retry no mesmo provedor nesta requisição; no circuito conta como falha comum, sem o bloqueio de 10 min de `Auth` (o modelo pode ser baixado a qualquer momento) |
-/// | `Spawn` com `NotFound` (binário do worker inexistente) | `Unavailable` | worker que não sobe (instalação quebrada): repetir não adianta |
+/// | `Spawn` com `NotFound` ou `PermissionDenied` (binário do worker inexistente ou sem permissão de execução) | `Unavailable` | worker que não sobe (instalação quebrada): repetir não adianta |
 /// | `Reported(InvalidRequest)` | `InvalidRequest` | o pedido é que está errado; nenhum outro provedor o aceitaria |
 #[derive(Debug, Error)]
 pub enum WorkerError {
@@ -218,8 +218,14 @@ impl From<WorkerError> for ProviderFailure {
     fn from(error: WorkerError) -> Self {
         let message = error.to_string();
         match error {
-            // O binário do worker não existe (instalação quebrada): o worker não sobe.
-            WorkerError::Spawn { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+            // O binário do worker não existe ou não pode ser executado (instalação quebrada): o
+            // worker não sobe, e repetir não adianta.
+            WorkerError::Spawn { source, .. }
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 ProviderFailure::Unavailable(format!("worker indisponível: {message}"))
             }
             WorkerError::Reported {
@@ -880,10 +886,6 @@ mod tests {
                 path: "/x".to_string(),
                 source: io::Error::other("fork falhou"),
             },
-            WorkerError::Spawn {
-                path: "/x".to_string(),
-                source: io::Error::from(io::ErrorKind::PermissionDenied),
-            },
         ] {
             assert!(
                 matches!(fail(error), ProviderFailure::Transient(_)),
@@ -906,17 +908,20 @@ mod tests {
         }
         assert!(fatal.should_failover());
         assert!(fatal.excludes_provider_for_request());
-        // Binário do worker inexistente: o worker não sobe, também Unavailable.
-        let missing = fail(WorkerError::Spawn {
-            path: "/x".to_string(),
-            source: io::Error::from(io::ErrorKind::NotFound),
-        });
-        assert!(
-            matches!(missing, ProviderFailure::Unavailable(_)),
-            "{missing:?}"
-        );
-        assert!(missing.should_failover());
-        assert!(missing.excludes_provider_for_request());
+        // Binário do worker inexistente ou sem permissão de execução: o worker não sobe, também
+        // Unavailable.
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            let missing = fail(WorkerError::Spawn {
+                path: "/x".to_string(),
+                source: io::Error::from(kind),
+            });
+            assert!(
+                matches!(missing, ProviderFailure::Unavailable(_)),
+                "{kind:?}: {missing:?}"
+            );
+            assert!(missing.should_failover());
+            assert!(missing.excludes_provider_for_request());
+        }
         // Pedido inválido: sem failover.
         let invalid = fail(WorkerError::Reported {
             kind: ErrorKind::InvalidRequest,
