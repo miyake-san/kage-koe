@@ -25,13 +25,16 @@ Resta uma validação em hardware: a T10 (`SpeechAnalyzer`), no roteiro [`como-t
 
 Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes rodam **em sequência**: cada um parte do resultado integrado do anterior. Prompts e protocolo em [`prompt-paralelo.md`](prompt-paralelo.md).
 
-| Lote | Tarefas | Observação |
-|---|---|---|
-| **1** | T01, T06, T05, T12 | T12 (RFC 08) vem antes da T08, que lê o formato de workflows |
+
+| Lote  | Tarefas            | Observação                                                                              |
+| ----- | ------------------ | --------------------------------------------------------------------------------------- |
+| **1** | T01, T06, T05, T12 | T12 (RFC 08) vem antes da T08, que lê o formato de workflows                            |
 | **2** | T02, T03, T07, T11 | T02 parte da T01 (`main.rs`); T03 antes da T04 (conversor); T11 depois da T06 (storage) |
-| **3** | T04, T08, T09, T10 | T04 parte da T03; T08 lê a RFC 08; T10 parte da T02 (`kage-core-stt`) |
+| **3** | T04, T08, T09, T10 | T04 parte da T03; T08 lê a RFC 08; T10 parte da T02 (`kage-core-stt`)                   |
+
 
 ### T01: `kage-core transcribe <arquivo>` · Marco 0, fatia 4
+
 - **Status:** ✅ concluída · **Lote 1** · **Depende de:** nada. · **Commit:** `74402e0` (integrado em `6880c3a`). · **Validada em hardware 2026-12-11:** o `audio.flac` da sessão 18:19 foi retranscrito (sessão `18-24_ret2`, 18 segmentos, `completed`, encontrada por `search`) — teor coincide com o `transcript.txt` original. Roteiro: [`como-testar.md` §2g](como-testar.md)
 - **Área:**
   - `crates/core/kage-core-cli/src/transcription.rs` (novo, lógica sem SO);
@@ -61,6 +64,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** retranscrever uma sessão existente (`--session`), que precisa de uma API nova no storage; vai para a onda 2.
 
 ### T02: `ModelManager` + `kage-core models` · Marco 0, fatia 4 / Marco 1, fatia 3
+
 - **Status:** ✅ concluída · **Lote 2** · **Depende de:** T01 integrada. · **Commit:** `7589539` (integrado em `b09413f` com fix de cfg). Whisper fora do catálogo (pendência: fixar SHA-256 oficial).
 - **Área:**
   - `crates/core/kage-core-stt/src/models/` (novo);
@@ -99,6 +103,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
   - o evento `ModelAssetUpdated` no bus (onda 2).
 
 ### T03: Conversor, parte 1: IR + HTML/TXT + SRT/VTT · Marco 2, fatia 3
+
 - **Status:** ✅ concluída · **Lote 2** · **Depende de:** nada. · **Commit:** `7698236` (integrado em `fbcf7a9`).
 - **Área:** `crates/modules/kage-mod-converter/**`, exceto `src/pdf/**` (T04).
 - **Exceções:** nenhuma.
@@ -120,6 +125,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** PDF (T04), DOCX e o emissor IR → Typst (onda 2).
 
 ### T04: Conversor, parte 2: motor PDF Typst isolado · Marco 2, fatia 3
+
 - **Status:** ✅ concluída · **Lote 3** · **Depende de:** T03 integrada (compartilham `Cargo.toml` e `lib.rs` do conversor). · **Commit:** `ede15fa` (integrado em `7558884`; nota dos limites em `293a78a`). `typst =0.15.1`; fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1, baixadas pelo mantenedor, commit `21d2aa3`; origem e SHA-256 em `fonts/README.md`). Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms (< 100 ms). Sandbox auditada por revisor independente: 37 documentos hostis, nenhum escapa para disco ou rede. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de `FileId`, cache do `comemo`) documentados em `src/pdf/mod.rs` e na RFC 07 §6.1.1.
 - **Área:** `crates/modules/kage-mod-converter/src/pdf/**`, `crates/modules/kage-mod-converter/fonts/**` (novo) e `crates/modules/kage-mod-converter/tests/pdf_*.rs`.
 - **Exceções:** no `Cargo.toml` e no `src/lib.rs` da crate, só as dependências e o `pub mod pdf;`.
@@ -138,6 +144,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** converter `DocumentIr` → Typst (onda 2, depende de T03) e DOCX.
 
 ### T05: Router: `ResilientRouter::execute` + AirGapped + `DurableJobQueue` · Marco 2, fatia 1
+
 - **Status:** ✅ concluída · **Lote 1** · **Depende de:** nada. · **Commit:** `b09dccf` (integrado em `1187c12`)
 - **Área:** `crates/core/kage-core-router/**`.
 - **Exceções:** nenhuma.
@@ -165,6 +172,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** clientes HTTP BYOK (Deepgram e outros), que entram na onda 2 em outra crate.
 
 ### T06: Storage v2: filas, `summaries`, `update_summary` + busca < 1 ms · Marco 0 (DoD) / Marco 2, fatia 1
+
 - **Status:** ✅ concluída · **Lote 1** · **Depende de:** nada. · **Commit:** `41cc8c9` (integrado em `c7965b1`). · Benchmark `search`: mediana **37,4 µs** em --release (< 1 ms) Se precisar da trait `DurableJobQueue` (que a T05 cria), pare: ela só prepara as colunas de `router_jobs`.
 - **Área:** `crates/core/kage-core-storage/**`, exceto `src/vault/**` (T11).
 - **Exceções:** em `kage-core-bus`, só se a RFC exigir um campo novo em `RecoveryReport`/`SessionStore`. Nesse caso, avise no relatório.
@@ -189,6 +197,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** `impl DurableJobQueue for SqliteRouterJobQueue` (onda 2, depende de T05). As colunas de `router_jobs` já ficam prontas.
 
 ### T07: Summarizer: fusão + MiniJinja + Map-Reduce · Marco 2, fatia 2
+
 - **Status:** ✅ concluída · **Lote 2** · **Depende de:** nada. · **Commit:** `c3af296` (integrado em `e7087f1`).
 - **Área:** `crates/modules/kage-mod-summarizer/**`.
 - **Exceções:** pode ler `templates/summaries/*.md`, mas não editar.
@@ -205,6 +214,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** clientes LLM reais e persistência via `update_summary` (onda 2).
 
 ### T08: Scheduler: cron, catch-up, lock e exportação incremental · Marco 2, fatia 4
+
 - **Status:** ✅ concluída · **Lote 3** · **Commit:** `ebae29c` (integrado em `d8aa0a7`). 49 testes no scheduler; sem divergência com a RFC 08. · **Depende de:** T12 integrada (leia `docs/rfcs/08-workflows.md`). A RFC pode remodelar a camada de workflows, mas estas primitivas valem nos dois casos; se houver contradição, registre como desvio em vez de forçar.
 - **Área:** `crates/modules/kage-mod-scheduler/**`.
 - **Exceções:** nenhuma.
@@ -226,6 +236,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
   - binário `kage`.
 
 ### T09: Calendário: RRULE, fusos, links e deduplicação (sem OAuth) · Marco 3, fatia 1
+
 - **Status:** ✅ concluída · **Lote 3** · **Commit:** `0393d28` (integrado em `6730118`). 57 testes no calendar. Dependências `regex`/`url` fora da tabela da RFC 07 §1 (estão na RFC 05 §8): desvio registrado. · **Depende de:** nada.
 - **Área:** `crates/modules/kage-mod-calendar/**`.
 - **Exceções:** nenhuma.
@@ -253,6 +264,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
   - `MeetingAutomationEngine`.
 
 ### T10: `SpeechAnalyzer` (macOS 26) como backend do Apple Speech · Marco 1, fatia 3
+
 - **Status:** ⏳ pronta, aguardando hardware · **Lote 3** · **Commit:** `b87b6a8` (integrado em `ec695f4`). ABI do Speech sobe para v2; revisor independente sem achados bloqueantes. Roteiro: [`como-testar.md` §2j](como-testar.md). · **Depende de:** T02 integrada (compartilham `kage-core-stt`).
 - **Área:**
   - `native/macos-bridge/Sources/KageMacSpeech/**`;
@@ -274,6 +286,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** permitir sessões paralelas no `SequentialRecognizer`, que depende do resultado em hardware.
 
 ### T11: `SecretVault`: `PortableAgeVault` + `OsKeyringVault` · Marco 2, fatia 1
+
 - **Status:** ✅ concluída · **Lote 2** · **Depende de:** T06 integrada. · **Commit:** `cf35352` (integrado em `6f4c0dc`). Testes de Keychain `#[ignore]` (mantenedor roda).
 - **Área:** `crates/core/kage-core-storage/src/vault/**` (novo).
 - **Exceções:** no `Cargo.toml` e no `src/lib.rs` do storage, só as dependências (`age`, `keyring`, `zeroize`) e o `pub mod vault;`.
@@ -290,6 +303,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 - **Fora do escopo:** usar o cofre nos clientes BYOK (onda 2).
 
 ### T12: RFC 08: Workflows (somente documento) · Marco 2, fatia 4
+
 - **Status:** ✅ concluída · **Lote 1** · **Depende de:** nada. · **Commit:** `762fbba` (integrado em `a8d15d4`) A T08 (lote 3) depende desta.
 - **Área:** `docs/rfcs/08-workflows.md` (novo).
 - **Exceções:** nenhuma. O link a partir da RFC 07 e do `docs/rfcs/README.md` fica com o orquestrador.
@@ -313,42 +327,137 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 
 ---
 
-## Próximo: onda 2 (critérios de aceite AINDA POR DETALHAR; não abrir antes)
+## Onda 2: lote 4 detalhado e pronto; lotes 5 e 6 com a ficha escrita só ao abrir cada um
 
-Antes de despachar qualquer uma, o orquestrador (ou o mantenedor) escreve para cada tarefa a mesma ficha da onda 1: área de arquivos, exceções, "Ler", critérios de aceite e fora do escopo. Sem essa ficha, o subagente não tem critério de parada.
+Antes de despachar qualquer tarefa, o orquestrador escreve a ficha dela (área de arquivos, exceções, "Ler", critérios de aceite, fora do escopo). Sem ficha, o subagente não tem critério de parada. As fichas do **lote 4** (T13, T14, T17, T20) estão abaixo. As dos lotes 5 e 6 dependem do código que o lote anterior vai criar (por exemplo, o ponto de montagem do `apps/cli` e a trait do `ArtifactHashStore`), então o orquestrador as escreve ao abrir cada lote, partindo da linha da tabela.
 
-| ID | Tarefa | Depende de |
-|---|---|---|
-| T13 | Emissor `DocumentIr` → Typst + DOCX (`docx-rs`) + `kage convert` (binário `apps/cli`) | T03, T04 |
-| T14 | `SqliteRouterJobQueue` (`impl DurableJobQueue`) + `ArtifactHashStore` em SQLite | T05, T06, T08 |
-| T15 | Summarizer persistindo via `update_summary` + clientes LLM BYOK (Anthropic/OpenAI/Gemini/Ollama) com o cofre | T06, T07, T11 |
-| T16 | Idioma por canal (`--lang-remote`) + "bleed gate" (mic captando o alto-falante sem fone) | T01 (merge em `main.rs`) |
-| T17 | `kage-worker-stt` (Whisper `whisper-rs`, IPC stdin/stdout, `idle_shutdown_secs`) usando o `ModelManager` | T02 |
-| T18 | `kage-core transcribe --session <id>` (retranscrever) | T01, T06 |
-| T19 | Logs estruturados (`tracing`) com redação de segredos em `AppRuntimeDirs.logs_dir` | — |
-| T20 | CI mínimo (Linux: test + boundaries sem Swift) e diagramas em `docs/architecture/diagrams/` | — |
-| T21 | Isolar o motor PDF num worker/sidecar com timeout, limite de memória e `comemo::evict` (limites do Typst registrados na T04; RFC 07 risco #7) | T04, T13 |
+**Ordem dos lotes (sequencial; dentro do lote, em paralelo):** 4 → 5 → 6. Ordem de integração do lote 4: T14, T17, T13, T20 (a T14 mexe no core e é a que mais pode conflitar; a T20 só toca em arquivos novos).
+
+
+| ID  | Tarefa                                                                                                                                                                                                                                                                          | Depende de               |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| T13 | Emissor `DocumentIr` → Typst + DOCX (`docx-rs`) + `kage convert` (binário `apps/cli`)                                                                                                                                                                                           | T03, T04                 |
+| T14 | `SqliteRouterJobQueue` (`impl DurableJobQueue`) + `ArtifactHashStore` em SQLite                                                                                                                                                                                                 | T05, T06, T08            |
+| T15 | Summarizer persistindo via `update_summary` + clientes LLM BYOK (Anthropic/OpenAI/Gemini/Ollama) com o cofre                                                                                                                                                                    | T06, T07, T11            |
+| T16 | Idioma por canal (`--lang-remote`) + "bleed gate" (mic captando o alto-falante sem fone)                                                                                                                                                                                        | T01 (merge em `main.rs`) |
+| T17 | `kage-worker-stt` (Whisper `whisper-rs`, IPC stdin/stdout, `idle_shutdown_secs`) usando o `ModelManager`                                                                                                                                                                        | T02                      |
+| T18 | `kage-core transcribe --session <id>` (retranscrever)                                                                                                                                                                                                                           | T01, T06                 |
+| T19 | Logs estruturados (`tracing`) com redação de segredos em `AppRuntimeDirs.logs_dir`                                                                                                                                                                                              | —                        |
+| T20 | CI mínimo (Linux: test + boundaries sem Swift) e diagramas em `docs/architecture/diagrams/`                                                                                                                                                                                     | —                        |
+| T21 | Isolar o motor PDF num worker/sidecar com timeout, limite de memória e `comemo::evict` (limites do Typst registrados na T04; RFC 07 risco #7)                                                                                                                                   | T04, T13                 |
 | T22 | Follow-ups da T10: subcomando para `install_locale_assets`, mostrar o backend em uso no `live_probe`/`record`, mensagem de `ensure_speech_ready` que cite o analyzer, corrigir o vazamento de `SpeechAnalyzer` quando a finalização falha, e tratar fala vazia como final vazio | T10 validada em hardware |
+| T23 | Ligar o `kage-worker-stt` à CLI: `kage-core transcribe --engine whisper` (e `record`, se couber), com o idioma por canal da T16 | T16, T17 |
 
-### Proposta de divisão em lotes de 4 (para o mantenedor aprovar; **não executada**)
+### Divisão em lotes (aprovada pelo mantenedor em 2026-12-15; o lote 4 começa agora)
 
 O critério é o mesmo da onda 1: nenhuma tarefa de um lote edita o mesmo arquivo que outra.
 
-| Lote | Tarefas | Por quê |
-|---|---|---|
-| **4** | T13, T14, T17, T20 | Áreas disjuntas: conversor + `apps/cli` (T13); storage e filas (T14); crate nova do worker STT (T17); CI e docs (T20) |
-| **5** | T15, T16, T21 | T15 mexe no summarizer e usa o cofre (só leitura do storage); T16 na CLI (`record`); T21 no conversor (depois da T13) |
-| **6** | T18, T19, T22 | As três mexem na `kage-core-cli` (`main.rs`, `live.rs`) e T18 também no storage: ficam juntas só se o orquestrador isolar cada área, senão viram 3 lotes de 1 ou 2 |
 
-Pontos que pedem decisão do mantenedor **antes** do lote 4:
+| Lote  | Tarefas            | Por quê                                                                                                                                                            |
+| ----- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **4** | T13, T14, T17, T20 | Áreas disjuntas: conversor + `apps/cli` (T13); storage e filas (T14); crate nova do worker STT (T17); CI e docs (T20)                                              |
+| **5** | T15, T16, T21      | T15 mexe no summarizer e usa o cofre (só leitura do storage); T16 na CLI (`record`); T21 no conversor (depois da T13)                                              |
+| **6** | T18, T19, T22, T23 | Todas mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6) |
+
+
+Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
+
 - **T14 e a fronteira do core:** o `ArtifactHashStore` é uma trait do `kage-mod-scheduler` (anel externo). Uma implementação em SQLite dentro de `kage-core-storage` faria o core depender de um módulo, o que é proibido. Opções: (a) mover a trait para o core (`kage-core-bus`); (b) o storage expõe só as tabelas e a implementação mora no módulo, sem `rusqlite`; (c) deixar o `ArtifactHashStore` em SQLite fora da T14.
+  - **Decidido: (a).** A trait `ArtifactHashStore` (com `ArtifactKey`, `ArtifactRecord` e um erro próprio) sobe para `kage-core-bus`; o `kage-core-storage` a implementa em SQLite; o scheduler passa a só consumir a trait do bus. Entra na T14.
 - **T15 e os clientes LLM BYOK:** a T05 definiu que eles ficam "em outra crate"; falta decidir o nome e o lugar dela (por exemplo, `kage-mod-llm`).
+  - **Decidido:** crate nova `crates/modules/kage-mod-llm` (anel externo). Entra na T15 (lote 5).
 - **T10:** o resultado do hardware decide se o `SequentialRecognizer` pode virar paralelo (fora do escopo da T10).
+  - **Decidido:** de acordo; fica fora da T10 e da onda 2 (depende do hardware).
 - **Whisper:** fixar uma SHA-256 oficial, se quiser incluí-lo no catálogo da T02 (pendência do lote 2); a T17 depende disso.
+  - **Decidido:** seguir com a fonte oficial. O SHA-256 foi lido dos ponteiros Git LFS do repositório `ggerganov/whisper.cpp` no Hugging Face e conferido com a página `blob` do mesmo arquivo (2026-12-15; nenhum binário foi baixado): `ggml-large-v3-turbo-q5_0.bin` = `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2`, 574.041.195 bytes; `ggml-tiny.bin` (testes rápidos) = `be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21`, 77.691.713 bytes. URL: `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/<arquivo>`. Entra no catálogo pela T17.
 - **Perguntas em aberto da RFC 08 §6:** escopo da 1ª implementação, schema separado e HMAC de webhook (decide a T14 e a camada de workflows).
+  - **Decidido pelo orquestrador, por delegação** (detalhe na RFC 08 §6): 1ª implementação só com o passo `export`; schema JSON separado só quando o motor existir; HMAC opcional no webhook (10 s, 3 tentativas). O motor de workflows não está na onda 2.
+
+### T13: Emissor `DocumentIr` → Typst + DOCX + `kage convert` · Marco 2, fatia 3
+
+- **Status:** ⬜ livre · **Lote 4** · **Depende de:** T03 e T04 integradas.
+- **Área:**
+  - `crates/modules/kage-mod-converter/src/typst_emit.rs` e `src/docx.rs` (novos), mais `tests/emit_*.rs` e `tests/docx_*.rs`;
+  - `crates/modules/kage-mod-converter/Cargo.toml` e `src/lib.rs`: só as dependências, os `pub mod` e o `match` de `RustDocumentConverter` para `PdfTypst` e `Docx`;
+  - `apps/cli/**` (novo): binário `kage`, com o subcomando `convert`.
+- **Exceções:** no `Cargo.toml` da raiz, só a linha `"apps/cli"` em `members`. `src/pdf/**` não muda; se faltar algo nele, pare e descreva.
+- **Ler:** RFC 04 §3.3.1–§3.3.4 e §3.5.2-B; RFC 07 risco #7 e §6.1.1 (limites do Typst); ADR-0004 e ADR-0007; `src/pdf/mod.rs` ("Limites conhecidos"); `src/ir.rs`.
+- **Critérios de aceite:**
+  1. O emissor transforma um `DocumentIr` em fonte Typst **só com texto escapado**: nenhum conteúdo do usuário vira código Typst. Teste com um Markdown hostil (`#read("/etc/passwd")`, `#import`, `#plugin(...)`, `$`, `*`, `_`, `<`, `@`, crases e `\`) que compila em PDF e mostra o texto **literal**, sem executar nada.
+  2. Cobertura do IR: títulos, parágrafos, ênfase/negrito/código, listas (ordenadas, não ordenadas, de tarefas), tabelas, citações, blocos de código, links, linha horizontal, notas de rodapé. Cada elemento tem um teste que prova que ele aparece no PDF (texto extraído ou estrutura da fonte Typst).
+  3. `RustDocumentConverter` passa a suportar `PdfTypst`, usando `render_pdf` com o tema `executive-clean`; a saída começa com `%PDF-` e é determinística (a data vem do `inputs`).
+  4. DOCX com `docx-rs`: mesmo cobertura do IR; o arquivo abre como ZIP válido, com `word/document.xml` contendo o texto (teste que lê o ZIP). Sem rede, sem LibreOffice.
+  5. `TargetFormat::Docx` deixa de devolver `NotSupported`; os testes antigos de `NotSupported` são **atualizados**, não removidos.
+  6. `apps/cli` (binário `kage`, `clap`): `kage convert <entrada.md|transcript.json> --to <pdf|docx|html|txt|srt|vtt> [-o <saída>] [--template <nome>]`. Sem `-o`, usa o nome da entrada com a extensão nova, sem sobrescrever sem `--force`. Erros claros e código de saída ≠ 0. Teste de integração (`assert_cmd`-like com `std::process::Command` sobre o binário do `CARGO_BIN_EXE_kage`) para pdf, docx, html, srt.
+  7. `apps/cli` depende só de `clap`, `kage-mod-converter` e `serde_json`/`thiserror` se precisar; **não** depende de `kage-core-storage` neste lote (os comandos que leem sessões vêm depois).
+  8. Benchmark em `--release` (teste `#[ignore]` com o motivo escrito): PDF de um Markdown de ~5 páginas em < 200 ms.
+  9. `docx-rs` entra com versão exata e o relatório diz a licença e a versão; `cargo tree -p kage-core-cli` continua sem `typst`/`docx-rs` (`verify-boundaries`).
+- **Fora do escopo:** timeout, limite de memória e worker do PDF (T21); `kage summarize`, `schedule` e os demais subcomandos; ler sessões do storage.
+
+### T14: `SqliteRouterJobQueue` + `ArtifactHashStore` em SQLite · Marco 2, fatias 1 e 4
+
+- **Status:** ⬜ livre · **Lote 4** · **Depende de:** T05, T06 e T08 integradas. Decisão (a) do mantenedor: a trait vai para o core.
+- **Área:**
+  - `crates/core/kage-core-bus/src/` (arquivo novo `artifact_store.rs`, mais `pub mod`/`pub use` no `lib.rs`);
+  - `crates/core/kage-core-storage/**`, **exceto** `src/vault/**` e `src/pipeline_jobs.rs` (só leitura);
+  - `crates/modules/kage-mod-scheduler/src/hash_store.rs`, `src/error.rs` e as linhas de `use`/`Cargo.toml` que a troca exigir.
+- **Exceções:** nenhuma além da área. Se o `lib.rs` do scheduler precisar de mais que reexports, pare.
+- **Ler:** RFC 07 §1 (linha do storage), §1.2.1, §3.3 (DDL de `router_jobs` e `export_artifact_hashes`); RFC 04 §3.4.3; RFC 08 §4.4; ADR-0005; `kage-core-router/src/queue.rs`; `kage-core-storage/src/pipeline_jobs.rs` e `migrations.rs`.
+- **Critérios de aceite:**
+  1. **A trait sobe para o core.** `ArtifactHashStore`, `ArtifactKey`, `ArtifactRecord` e um erro próprio (`ArtifactStoreError`) passam a viver em `kage-core-bus`, sem dependência nova. O scheduler reexporta os nomes antigos (`kage_mod_scheduler::ArtifactHashStore` etc.) e converte o erro para `SchedulerError`; `InMemoryArtifactHashStore` continua no scheduler e continua passando nos testes atuais, sem enfraquecê-los.
+  2. **`SqliteArtifactHashStore`** em `kage-core-storage`, com migração nova (versão seguinte à última) que cria `export_artifact_hashes` conforme o DDL da RFC 07 §3.3, chave primária `(job_id, session_id, artifact_kind, destination_fingerprint)`. `upsert` substitui; `get` lê; sobrevive a fechar e reabrir o banco (teste). A migração é idempotente e o teste existente de contagem de tabelas é atualizado com o motivo.
+  3. **`SqliteRouterJobQueue`**: `impl DurableJobQueue` sobre a tabela `router_jobs` (colunas já prontas na T06), com:
+     - `claim_due_jobs` atômico (dois `claim` concorrentes nunca devolvem o mesmo job; teste com threads/tasks);
+     - lease: job `InProgress` com lease vencido volta a ser reivindicável;
+     - `schedule_retry`, `mark_completed` e `mark_dead_letter` com as mesmas semânticas do `InMemoryJobQueue`;
+     - um teste de **contrato compartilhado** (mesma função de teste rodando contra `InMemoryJobQueue` e `SqliteRouterJobQueue`);
+     - persistência: um job enfileirado sobrevive a reabrir o banco.
+  4. O storage ganha a dependência `kage-core-router` (consta da tabela da RFC 07 §1). `verify-boundaries` continua OK: `rusqlite` só no storage, nenhum `kage-mod-*` no core, `kage-core-router` sem SQLite.
+  5. O scheduler continua sem `rusqlite` e sem depender do storage por causa desta tarefa; quem injeta o `SqliteArtifactHashStore` é o chamador (o motor, na onda 3).
+  6. Documentação curta no `lib.rs` do storage dizendo onde cada fila vive e quem a implementa.
+- **Fora do escopo:** o loop do scheduler e o motor de workflows (onda 3); as tabelas `export_jobs`/`export_runs`/`workflows`; mudar o contrato de `DurableJobQueue` (se for inevitável, pare e peça decisão).
+
+### T17: `kage-worker-stt` com Whisper isolado · Marco 1, fatia 3
+
+- **Status:** ⬜ livre · **Lote 4** · **Depende de:** T02 integrada. Catálogo: SHA-256 oficial decidido (ver acima).
+- **Área:**
+  - `crates/core/kage-worker-stt/**` (crate nova: biblioteca com o protocolo e o binário `kage-worker-stt`);
+  - `crates/core/kage-core-stt/src/whisper_worker.rs` (novo: o **cliente** que sobe o worker e implementa `SttProvider`), mais `pub mod` no `lib.rs` e dependências no `Cargo.toml` da crate;
+  - `crates/core/kage-core-stt/src/models.rs`: só as duas entradas novas do catálogo.
+- **Exceções:** no `Cargo.toml` da raiz, só a linha `"crates/core/kage-worker-stt"` em `members`. **Não** mexa em `kage-core-cli` (a ligação com a CLI é a T23).
+- **Ler:** RFC 07 §1 (linhas `kage-core-stt` e `kage-worker-stt`), risco #3 e o Marco 1 (`idle_shutdown_secs`); ADR-0006; RFC 02 §4 e §7.2; `kage-core-stt/src/{lib,models,sequential}.rs` e `models/download.rs`.
+- **Critérios de aceite:**
+  1. **Protocolo IPC binário** por `stdin`/`stdout` (zero portas TCP): quadros com prefixo de tamanho (`u32` LE) e tipo (`u8`); mensagens `Init { model_path, language }`, `Transcribe { request_id, sample_rate_hz, pcm_f32 }`, `Result { request_id, segments }`, `Error { request_id, message }`, `Shutdown` e `Ping/Pong`. Testes de ida e volta, de quadro truncado, de tamanho acima do teto (rejeitado sem alocar) e de tipo desconhecido. Os logs do worker vão para `stderr`, nunca para `stdout`.
+  2. O motor fica atrás de uma trait (`SttEngine`) no worker. O `WhisperEngine` (`whisper-rs`) fica atrás da feature **`whisper`, desligada por padrão**, porque o `whisper-rs` precisa de `cmake` e compila o whisper.cpp (o `cmake` **não está instalado** neste Mac). Sem a feature, o worker compila e passa nos testes com um `FakeEngine` determinístico. Com a feature, o `WhisperEngine` usa Metal/CoreML quando disponível (flags documentadas no `Cargo.toml`).
+  3. **`idle_shutdown_secs`:** o worker encerra sozinho depois de N segundos sem pedido e devolve a RAM; o cliente sobe outro sob demanda no pedido seguinte, de forma transparente. Teste com o `FakeEngine` e um tempo curto: o processo sai (`Child::try_wait`) e o pedido seguinte funciona.
+  4. **`WhisperWorkerProvider`** (em `kage-core-stt`) implementa `SttProvider` (`id = "whisper-worker"`, `OnDeviceLocalModel`): sobe o processo, envia `Init`, serializa os pedidos (um por vez), tem timeout por pedido, **mata o filho** (SIGTERM e depois SIGKILL) no `Drop` e quando o timeout estoura, e converte falhas em `ProviderFailure` tipado (retentável × fatal) para o `ResilientRouter`. Testes de integração usam o binário `kage-worker-stt` compilado com o `FakeEngine` (`CARGO_BIN_EXE_…`): ciclo spawn → inferência → ocioso → encerrado, worker que morre no meio, worker travado (timeout), resposta corrompida.
+  5. **Catálogo:** entradas `whisper-large-v3-turbo-q5_0` e `whisper-tiny` com os SHA-256 e tamanhos de "Decisões do mantenedor" (acima), URL `resolve/main`, licença MIT, `min_ram_mb` coerente. Teste que confere que o catálogo tem os dois e que um `ModelCatalogEntry` sem SHA é recusado para Whisper. **Não baixe nada** (sem rede).
+  6. A feature `whisper` é compilada **só se o `cmake` existir**; o relatório diz se foi possível. Se não foi, a tarefa termina como ⏳ e o roteiro de hardware traz `brew install cmake`, `cargo build -p kage-worker-stt --features whisper` e um teste `#[ignore]` (`whisper_real_transcreve_fixture`) que usa `KAGE_WHISPER_MODEL` apontando para o `whisper-tiny` baixado por `kage-core models download whisper-tiny`.
+  7. `verify-boundaries` OK: o worker não depende de `kage-core-storage`, Tauri ou módulos; `whisper-rs` não aparece na árvore de nenhuma outra crate.
+- **Fora do escopo:** ligar à CLI (T23); Parakeet/`sherpa-rs`; tradução; diarização; sessões paralelas.
+
+### T20: CI mínimo (Linux) e diagramas de arquitetura · Marco 1 (empacotamento) / documentação
+
+- **Status:** ⬜ livre · **Lote 4** · **Depende de:** nada.
+- **Área:** `.github/workflows/**` (novo) e `docs/architecture/diagrams/**` (novo). **Nenhum código Rust ou Swift.**
+- **Exceções:** nenhuma. Se o CI exigir mudar `Cargo.toml`, `cfg` ou código para compilar em Linux, **não mude**: descreva no relatório o que quebra e onde.
+- **Ler:** `.agents/references/github-actions-ci-cd-best-practices.instructions.md`; RFC 07 §2 (fronteiras) e a seção de CI/empacotamento (procure `ci-release`); ADR-0001 e ADR-0004; `scripts/verify-boundaries.sh`; `AGENTS.md` §2 e §3.
+- **Critérios de aceite:**
+  1. `.github/workflows/ci.yml`, em `push` e `pull_request`, com `permissions: contents: read`, `concurrency` que cancela execuções antigas, `timeout-minutes`, cache de Cargo e:
+     - job **linux**: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `./scripts/verify-boundaries.sh`; **sem Swift** e sem `macos-live`;
+     - job **macos** (separado): `swift build --package-path native/macos-bridge` e `cargo clippy -p kage-core-cli --features macos-live --all-targets -- -D warnings`.
+  2. As ações vêm fixadas por versão estável e o relatório lista cada uma. Nenhum segredo, nenhum `pull_request_target`, nenhum passo que envie o código a serviço externo.
+  3. O workflow passa num linter de YAML/Actions se houver um instalado (por exemplo `actionlint`); se não houver, o relatório diz que **não foi validado**. A tarefa termina como ⏳ ("o CI só roda de verdade depois do push do mantenedor") com o roteiro: após o push, abrir a aba Actions e conferir os dois jobs.
+  4. O relatório lista **o que provavelmente quebra no Linux** (dependências só de macOS, `cfg`, `-sys` crates) a partir de `cargo tree`/leitura do código, sem alterar nada.
+  5. `docs/architecture/diagrams/` com 3 diagramas em Mermaid dentro de `.md` e um `README.md` índice: (a) anéis e dependências entre as crates, **conferidos contra os `Cargo.toml` reais**; (b) fluxo anti-perda do áudio (captura → disco → FLAC → STT → storage), conferido contra `kage-core-audio`/`recording.rs`; (c) fila de jobs (`pipeline_jobs` e `router_jobs`, outbox, retry, dead-letter), conferido contra o storage e o router. Cada diagrama cita os arquivos de onde saiu.
+  6. Nenhum diagrama afirma algo que o código não faça; o que está só na RFC (ainda não implementado) aparece marcado como **planejado**.
+- **Fora do escopo:** release/notarização (`ci-release.yml`), Windows, publicar artefatos, qualquer mudança de código.
+
+
 
 ## Concluídas
 
-| ID | Tarefa | Commit |
-|---|---|---|
-| — | Marco 0, fatias 1–3; fatia 4: `record`, fila "ao vivo quando livre", recuperação de crash | ver o diário no [`MEMORY.md`](../../MEMORY.md) |
+
+| ID  | Tarefa                                                                                    | Commit                                         |
+| --- | ----------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| —   | Marco 0, fatias 1–3; fatia 4: `record`, fila "ao vivo quando livre", recuperação de crash | ver o diário no [`MEMORY.md`](../../MEMORY.md) |

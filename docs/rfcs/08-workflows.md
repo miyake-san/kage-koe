@@ -1,6 +1,6 @@
 # RFC 08: Workflows (Gatilhos + Passos Encadeados via `pipeline_jobs`)
 
-- **Status:** Draft
+- **Status:** Aceita (A2) em 2026-12-15; motor ainda não implementado
 - **Data:** 2026-12-11
 - **Anel Arquitetural:** Anel Externo (`kage-mod-summarizer`, `kage-mod-converter`, `kage-mod-scheduler`, `kage-mod-mcp`) + `apps/cli`/`apps/desktop`. O Core **não conhece workflows**.
 - **Decisão de origem:** [RFC 07 §6.1.2](07-master-blueprint.md#612-decisões-adicionais-do-mantenedor-2026-12-06) (*Workflows personalizados*) e [RFC 07 §6.1.2 decisão “Workflows”](07-master-blueprint.md).
@@ -35,6 +35,8 @@ Adotar um **formato TOML de workflow** (com JSON Schema), um **motor externo** q
    - *Contras:* perda de steps em crash; sem retomada/backoff durável; choca com o requisito de durabilidade via `pipeline_jobs` e com a decisão de saída `DurableJobQueue`.
 
 **Decisão recomendada:** A2. Os drivers de durabilidade, idempotência e segredos apontam para um motor externo sobre `pipeline_jobs`, mantendo a fronteira hexagonal intacta.
+
+> **Decisão do mantenedor (2026-12-15):** aprovada a A2.
 
 ## 3. Componentes Propensos e Fronteira
 
@@ -152,6 +154,17 @@ Toda credencial (provedor LLM, destino remoto, webhook token) é referenciada po
 | Workflows dependentes de rede em AirGapped | filtro estrutural por `PrivacyProfile` antes de execução |
 
 ## 6. Perguntas em aberto (decisões do mantenedor; não decidir aqui)
+
+> **Resolvidas em 2026-12-15.** O mantenedor aprovou a A2 e delegou as demais ao orquestrador ("o que fizer mais sentido e com menos trade-offs"). O critério foi: menor superfície nova, sem dependência nova e sem fechar portas. O texto original das perguntas segue abaixo, com a resposta ao lado.
+>
+> 1. **Schema:** inline neste documento agora; o arquivo `08-workflows.schema.json` nasce junto com o motor (onda 3), escrito à mão e validado contra as fixtures, porque nenhuma tarefa da onda 2 implementa o motor.
+> 2. **Escopo da 1ª implementação:** só o passo `export` com os gatilhos `cron`, `after_session` e `manual` (é a migração do agendador). `summarize`, `convert`, `prompt` e `webhook` entram em seguida, um por vez. As tarefas T13, T14 e T15 já entregam os blocos de `convert` e `summarize`.
+> 3. **Nomes determinísticos:** aceito `{slug}_{tipo}.{ext}` e `{WORKFLOW_HASH}` no `naming_pattern`.
+> 4. **Webhook:** assinatura HMAC-SHA256 **opcional** (chave em `secrets://`), cabeçalho `X-Kage-Signature`; padrão de 10 s de timeout e 3 tentativas com backoff exponencial e jitter, via `PipelineJobQueue`.
+> 5. **UI:** só importa e valida TOML nesta onda; o editor visual fica para depois.
+> 6. **`run-scheduled-exports`:** alias do workflow legado por **uma** onda; depois sai.
+>
+> Consequência para o código: o `ArtifactHashStore` sobe para `kage-core-bus` (a trait fica no core; o storage a implementa em SQLite; o scheduler só a consome). O motor de workflows em si não está na onda 2.
 
 1. **Schema/versionamento:** publicar o JSON Schema como arquivo separado (`08-workflows.schema.json`) já nesta onda, ou inline no doc e arquivo só na implementação?
 2. **Escopo da 1ª implementação:** começar só com passo `export` + gatilho `cron` (migração do agendador) e depois os demais, ou implementar os 5 passos juntos?
