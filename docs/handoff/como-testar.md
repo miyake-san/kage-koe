@@ -182,6 +182,66 @@ cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
 6. O analyzer exige a permissão de Reconhecimento de Fala? Hoje o código exige o mesmo status do legado, por conservadorismo.
 7. O processo termina sem travar ao fim do `live_probe`.
 
+### 2k. Whisper isolado: `kage-worker-stt` com o motor real (T17)
+
+O worker e o protocolo já passam nos testes com um motor falso. O que falta é compilar e rodar o `WhisperEngine` de verdade (feature `whisper`, desligada por padrão porque o `whisper-rs` precisa de `cmake`). **O `WhisperEngine` nunca passou por type-check:** se o build falhar, cole o erro aqui. Não pede permissão do macOS.
+
+Rode cada bloco no **mesmo terminal**, na raiz do repositório.
+
+**1. Instalar o `cmake` e compilar o worker com Metal:**
+```bash
+brew install cmake
+```
+```bash
+cargo build -p kage-worker-stt --features whisper-metal --release
+```
+
+**2. Baixar o modelo pequeno** (77 MB, SHA-256 oficial verificado pelo `ModelManager`):
+```bash
+cargo run -p kage-core-cli --features model-download -- models download whisper-tiny
+```
+Anote o caminho que o comando imprime ao terminar.
+
+**3. Apontar para o modelo e para um WAV** (PCM 16 bits, mono, 16 kHz; serve o `samples/jfk.wav` do whisper.cpp ou uma gravação sua). Troque os dois caminhos:
+```bash
+export KAGE_WHISPER_MODEL="/caminho/impresso/pelo/download/ggml-tiny.bin"
+```
+```bash
+export KAGE_WHISPER_WAV="/caminho/do/seu/audio.wav"
+```
+```bash
+export KAGE_WHISPER_EXPECT="ask not"
+```
+
+**4. Teste real:**
+```bash
+cargo test -p kage-worker-stt --features whisper-metal --release --test whisper_real -- --ignored --nocapture
+```
+
+**O que anotar e colar de volta:** se o build compilou (e o erro, se não); o texto reconhecido; o tempo da 1ª chamada (carga do modelo) e das seguintes; se o processo do worker sai sozinho após o ocioso (`ps aux | grep kage-worker-stt` mostra vazio); e, se quiser, repita com o `whisper-large-v3-turbo-q5_0` (574 MB) para ver a RAM.
+
+### 2l. CI no GitHub (T20; só depois do push)
+
+O workflow `.github/workflows/ci.yml` nunca rodou. Nenhum linter de Actions estava instalado, e não existia alvo Linux para o `cargo check`. **Depois do push** (que é seu), abra a aba *Actions* do repositório, workflow **CI**, e confira os dois jobs: `linux` (fmt, clippy, test, boundaries) e `macos` (ponte Swift e clippy `macos-live`). Se quiser validar antes:
+```bash
+brew install actionlint
+```
+```bash
+actionlint .github/workflows/ci.yml
+```
+Se o job `linux` falhar em "Dependências de sistema", confira os nomes dos pacotes apt (`pkg-config`, `libdbus-1-dev`). Se falhar em clippy ou test, cole o log: as causas prováveis (itens só de macOS sob `-D warnings`, `libdbus-sys`) estão no relatório da T20.
+
+### 2m. `kage convert` (T13; sem permissões do macOS)
+
+Converte um Markdown em PDF e DOCX com o novo binário `kage`. Abra os arquivos e confira títulos, listas, tabelas, código e links:
+```bash
+cargo run -p kage-cli -- convert docs/handoff/tarefas.md --to pdf -o "$HOME/Desktop/tarefas.pdf"
+```
+```bash
+cargo run -p kage-cli -- convert docs/handoff/tarefas.md --to docx -o "$HOME/Desktop/tarefas.docx"
+```
+Sem `--force`, o comando recusa sobrescrever um arquivo que já existe. Anote o que ficou feio (as tabelas largas do `tarefas.md` são um bom teste).
+
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 
 Depois de uma sessão real de `record` (que gera `audio.flac` + `transcript.txt`), transcreva o `audio.flac` de novo com o `transcribe` e compare o resultado com o `transcript.txt` original. Use um workspace descartável e rode no **mesmo terminal**:
