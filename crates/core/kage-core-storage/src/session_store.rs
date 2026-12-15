@@ -281,7 +281,14 @@ impl SqliteSessionStore {
     }
 
     /// Devolve à fila, como `pending`, os jobs de `router_jobs` e `pipeline_jobs` que ficaram em
-    /// `running` com o lease vencido (o processo morreu no meio de um job). Retorna quantos.
+    /// `running` com o lease vencido (o processo morreu no meio de um job). Retorna quantos
+    /// voltaram para `pending`.
+    ///
+    /// Em `router_jobs`, cada `claim` já contou uma tentativa: um job com lease vencido e sem
+    /// tentativas restantes (`attempts >= max_attempts`) vai para `dead_letter`
+    /// (`'lease expirado'`, a mesma regra do `SqliteRouterJobQueue::claim_due_jobs`) e não entra na
+    /// contagem. Assim `attempts` nunca passa de `max_attempts`, qualquer que seja a ordem entre o
+    /// `doctor` e o `claim`.
     async fn requeue_stale_jobs(&self) -> Result<usize, StorageError> {
         let now = Utc::now().timestamp_millis();
         self.db
@@ -289,9 +296,20 @@ impl SqliteSessionStore {
                 let tx = c.transaction()?;
                 // `router_jobs` usa `lease_until_ms` + `updated_at_ms`; `pipeline_jobs` usa
                 // `locked_until_ms` + `updated_at_ms`. `status` vira `pending` para re-claim.
+                tx.execute(
+                    "UPDATE router_jobs
+                     SET status = 'dead_letter', last_error_msg = 'lease expirado',
+                         lease_until_ms = NULL, updated_at_ms = ?1
+                     WHERE status = 'in_progress'
+                       AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)
+                       AND attempts >= max_attempts",
+                    params![now],
+                )?;
                 let router = tx.execute(
                     "UPDATE router_jobs SET status = 'pending', lease_until_ms = NULL, updated_at_ms = ?2
-                     WHERE status = 'in_progress' AND lease_until_ms <= ?1",
+                     WHERE status = 'in_progress'
+                       AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)
+                       AND attempts < max_attempts",
                     params![now, now],
                 )?;
                 let pipeline = tx.execute(
@@ -1916,6 +1934,76 @@ mod tests {
             .unwrap();
         assert_eq!(a, 1);
         assert_eq!(b, 1);
+    }
+
+    /// T25, critério 4: a sequência `claim_due_jobs` → `requeue_stale_jobs` (via `doctor`) não
+    /// pode devolver a `pending` um job sem tentativas restantes, senão `attempts` passaria de
+    /// `max_attempts` no `claim` seguinte.
+    #[tokio::test]
+    async fn requeue_stale_jobs_respeita_o_teto_de_tentativas() {
+        use crate::router_jobs::SqliteRouterJobQueue;
+        use kage_core_router::{
+            DurableJobQueue, PrivacyProfile, RouteDomain, RouterJob, RouterJobStatus,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let q = SqliteRouterJobQueue::new(store.database().clone());
+        let job = |chave: &str, max_attempts: u32| RouterJob {
+            id: Uuid::new_v4(),
+            domain: RouteDomain::Stt,
+            idempotency_key: chave.into(),
+            privacy_profile: PrivacyProfile::AirGappedLocalOnly,
+            payload_ref_json: "{}".into(),
+            status: RouterJobStatus::Pending,
+            attempts: 0,
+            max_attempts,
+            next_attempt_at_ms: 0,
+            lease_until_ms: None,
+            last_error: None,
+        };
+        let esgotado = job("esgotado", 2);
+        let com_folga = job("com-folga", 3);
+        let (id_esgotado, id_folga) = (esgotado.id, com_folga.id);
+        q.enqueue(esgotado).await.unwrap();
+        q.enqueue(com_folga).await.unwrap();
+
+        // Duas posses que "morrem" sem concluir; os prazos (1970) já venceram no relógio real
+        // que o `requeue_stale_jobs` usa.
+        for (agora, prazo, tentativas) in [(0, 1, 1), (1, 2, 2)] {
+            let lote = q
+                .claim_due_jobs(RouteDomain::Stt, 10, agora, prazo)
+                .await
+                .unwrap();
+            assert_eq!(lote.len(), 2);
+            assert!(lote.iter().all(|j| j.attempts == tentativas));
+        }
+
+        // O `doctor` roda antes do próximo `claim`: só o job com tentativas restantes volta.
+        assert_eq!(store.requeue_stale_jobs().await.unwrap(), 1);
+        let morto = q.get(id_esgotado).await.unwrap().unwrap();
+        assert_eq!(morto.status, RouterJobStatus::DeadLetter);
+        assert_eq!(morto.last_error.as_deref(), Some("lease expirado"));
+        assert_eq!(morto.attempts, 2);
+        let devolvido = q.get(id_folga).await.unwrap().unwrap();
+        assert_eq!(devolvido.status, RouterJobStatus::Pending);
+        assert_eq!(devolvido.attempts, 2);
+
+        // O `claim` seguinte entrega só o job com folga, e `attempts` chega ao teto sem passar.
+        let lote = q
+            .claim_due_jobs(RouteDomain::Stt, 10, 2, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(lote.len(), 1);
+        assert_eq!(lote[0].id, id_folga);
+        assert_eq!(lote[0].attempts, 3);
+        assert_eq!(
+            q.get(id_esgotado).await.unwrap().unwrap().attempts,
+            2,
+            "o job morto não volta"
+        );
+        // Lease vigente (prazo i64::MAX): o `doctor` não mexe nele.
+        assert_eq!(store.requeue_stale_jobs().await.unwrap(), 0);
     }
 
     /// Benchmark do Marco 0 (DoD §5): 1.000 sessões × 50 segmentos. A mediana do `search` em

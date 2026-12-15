@@ -8,7 +8,9 @@
 //!   future dele for cancelada (timeout, `tokio::select!`, `StopSession`), o `Drop` do [`Permit`]
 //!   libera a sonda, e o circuito nunca fica preso em `HalfOpen`.
 //! - **Cooldown por tipo de falha:** `429` respeita `Retry-After`; credencial (`401/403`) e cota
-//!   (`402`) abrem o circuito na hora, com cooldowns próprios (600 s e 1800 s).
+//!   (`402`) abrem o circuito na hora, com cooldowns próprios (600 s e 1800 s). Provedor local
+//!   indisponível (`Unavailable`: worker que não sobe, modelo faltando) conta como falha comum,
+//!   igual a `Transient`.
 
 pub mod queue;
 pub mod resilient;
@@ -20,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use queue::{
-    DurableJobQueue, InMemoryJobQueue, QueueError, RouteDomain, RouterJob, RouterJobStatus,
+    DurableJobQueue, InMemoryJobQueue, JobLease, QueueError, RouteDomain, RouterJob,
+    RouterJobStatus, DEFAULT_MAX_ATTEMPTS,
 };
 pub use resilient::{
     ProviderLocality, ResilientRouter, RetryPolicy, RoutePolicy, RoutedProvider,
@@ -58,6 +61,14 @@ pub enum ProviderFailure {
     Transient(String),
     #[error("requisição inválida (400): {0}")]
     InvalidRequest(String),
+    /// Provedor **local** ausente ou morto: worker que não sobe, binário inexistente, modelo
+    /// faltando ou que não carrega. Repetir no mesmo provedor durante a mesma requisição não
+    /// adianta, então o router faz failover imediato e não volta a ele nas rodadas seguintes.
+    /// No circuit breaker conta como falha comum (igual a `Transient`: abre depois de
+    /// `failure_threshold` falhas seguidas, com `transient_cooldown`), sem o bloqueio longo de
+    /// `Auth`, porque alguém pode baixar o modelo a qualquer momento.
+    #[error("provedor local indisponível: {0}")]
+    Unavailable(String),
 }
 
 impl ProviderFailure {
@@ -65,6 +76,13 @@ impl ProviderFailure {
     /// Uma requisição inválida falharia igual em qualquer provedor.
     pub fn should_failover(&self) -> bool {
         !matches!(self, Self::InvalidRequest(_))
+    }
+
+    /// `true` quando o provedor que falhou deve ser excluído do resto da requisição (sem retry
+    /// nele nas rodadas seguintes do `ResilientRouter`). Hoje só `Unavailable`; `Auth`, `Quota` e
+    /// `RateLimited` já são pulados pelo circuito, que abre na hora.
+    pub fn excludes_provider_for_request(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
     }
 
     /// Classifica uma resposta HTTP de erro.
@@ -255,7 +273,8 @@ impl CircuitBreaker {
                     .min(cfg.max_retry_after);
                 self.open_for(&mut inner, wait);
             }
-            ProviderFailure::Transient(_) => match *inner {
+            // `Unavailable` é falha comum: conta para o limiar, sem o cooldown longo de `Auth`.
+            ProviderFailure::Transient(_) | ProviderFailure::Unavailable(_) => match *inner {
                 Inner::Closed {
                     consecutive_failures,
                 } => {
@@ -469,6 +488,38 @@ mod tests {
             cb.try_acquire().unwrap_err().retry_in,
             Duration::from_secs(1800)
         );
+    }
+
+    #[test]
+    fn unavailable_counts_as_common_failure_without_long_cooldown() {
+        let (cb, clock) = breaker(); // failure_threshold = 2
+        let unavailable = ProviderFailure::Unavailable("modelo ausente".into());
+        assert!(unavailable.should_failover());
+        assert!(unavailable.excludes_provider_for_request());
+
+        // Uma falha: não abre na hora (Auth abriria por 600 s).
+        cb.try_acquire().unwrap().failure(&unavailable);
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        // Segunda falha seguida: abre com o cooldown comum (120 s), não o de Auth.
+        cb.try_acquire().unwrap().failure(&unavailable);
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert_eq!(
+            cb.try_acquire().unwrap_err().retry_in,
+            Duration::from_secs(120)
+        );
+        clock.advance(Duration::from_secs(120));
+        assert!(cb.try_acquire().unwrap().is_probe());
+
+        // Unavailable e Transient somam no mesmo contador.
+        let (cb, _) = breaker();
+        cb.try_acquire().unwrap().failure(&transient());
+        cb.try_acquire().unwrap().failure(&unavailable);
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // Só Unavailable exclui o provedor do resto da requisição.
+        assert!(!transient().excludes_provider_for_request());
+        assert!(!ProviderFailure::Auth("401".into()).excludes_provider_for_request());
     }
 
     #[test]

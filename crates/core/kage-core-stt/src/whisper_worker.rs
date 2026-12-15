@@ -10,8 +10,8 @@
 //!    sair no exato instante do envio, o cliente refaz o pedido uma vez num worker novo.
 //! 4. **Falhas:** timeout por pedido, morte do processo, quadro corrompido ou resposta fora de ordem
 //!    matam o filho (SIGTERM e, passada a tolerância, SIGKILL) e viram [`ProviderFailure`]:
-//!    `Transient` (ou `Auth` só para o binário do worker inexistente, ver [`WorkerError`]) para o
-//!    `ResilientRouter`.
+//!    `Transient` para o `ResilientRouter`; worker que não sobe ou modelo que não carrega viram
+//!    `Unavailable` (ver [`WorkerError`]).
 //! 5. **`Drop`:** o filho nunca fica órfão. O `Drop` manda SIGTERM e uma thread curta escala para
 //!    SIGKILL se necessário.
 //!
@@ -181,8 +181,8 @@ impl WhisperWorkerConfig {
 /// | Erro | `ProviderFailure` | Razão |
 /// |---|---|---|
 /// | `Disconnected`, `Timeout`, `Protocol`, `Unexpected`, `Io`, `Reported(Retryable)`, `Spawn` (exceto `NotFound`) | `Transient` | o roteador repete com *backoff* ou faz failover |
-/// | `Reported(Fatal)` (modelo ausente, Metal/OOM no `Init`, quadro inválido) | `Transient` com mensagem clara | pode ser pontual (OOM, Metal); `Auth` abriria o circuito por minutos e diria "credencial inválida". Limitação: o ideal seria uma variante `Unavailable` no router |
-/// | `Spawn` com `NotFound` (binário do worker inexistente) | `Auth` | instalação quebrada: repetir não adianta; `Auth` é a variante de cooldown longo com failover, a mais próxima de "indisponível até alguém agir" |
+/// | `Reported(Fatal)` (modelo ausente, Metal/OOM no `Init`, quadro inválido) | `Unavailable` com mensagem clara | provedor local indisponível: failover imediato, sem retry no mesmo provedor nesta requisição; no circuito conta como falha comum, sem o bloqueio de 10 min de `Auth` (o modelo pode ser baixado a qualquer momento) |
+/// | `Spawn` com `NotFound` (binário do worker inexistente) | `Unavailable` | worker que não sobe (instalação quebrada): repetir não adianta |
 /// | `Reported(InvalidRequest)` | `InvalidRequest` | o pedido é que está errado; nenhum outro provedor o aceitaria |
 #[derive(Debug, Error)]
 pub enum WorkerError {
@@ -218,15 +218,14 @@ impl From<WorkerError> for ProviderFailure {
     fn from(error: WorkerError) -> Self {
         let message = error.to_string();
         match error {
-            // Único caso `Auth`: o binário do worker não existe (instalação quebrada). Não é
-            // credencial, mas é a variante do router com cooldown longo e failover imediato.
+            // O binário do worker não existe (instalação quebrada): o worker não sobe.
             WorkerError::Spawn { source, .. } if source.kind() == io::ErrorKind::NotFound => {
-                ProviderFailure::Auth(format!("worker indisponível: {message}"))
+                ProviderFailure::Unavailable(format!("worker indisponível: {message}"))
             }
             WorkerError::Reported {
                 kind: ErrorKind::Fatal,
                 message,
-            } => ProviderFailure::Transient(format!(
+            } => ProviderFailure::Unavailable(format!(
                 "modelo Whisper indisponível: {message}; rode `kage-core models download <id>` \
                  e confira a RAM/Metal"
             )),
@@ -570,10 +569,10 @@ impl WhisperWorkerProvider {
             .and_then(Path::file_name)
             .map(|id| id.to_string_lossy().into_owned());
         match (failure, model_id) {
-            (ProviderFailure::Transient(message), Some(id))
+            (ProviderFailure::Unavailable(message), Some(id))
                 if message.starts_with("modelo Whisper indisponível") =>
             {
-                ProviderFailure::Transient(message.replace("<id>", &id))
+                ProviderFailure::Unavailable(message.replace("<id>", &id))
             }
             (failure, _) => failure,
         }
@@ -891,28 +890,33 @@ mod tests {
                 "deveria ser Transient"
             );
         }
-        // Fatal do worker (modelo ausente, Metal/OOM no Init): Transient com mensagem clara, nunca
-        // Auth (que abriria o circuito por minutos e diria "credencial inválida").
+        // Fatal do worker (modelo ausente, Metal/OOM no Init): Unavailable com mensagem clara,
+        // nunca Auth (que abriria o circuito por 10 min e diria "credencial inválida").
         let fatal = fail(WorkerError::Reported {
             kind: ErrorKind::Fatal,
             message: "modelo corrompido".to_string(),
         });
         match &fatal {
-            ProviderFailure::Transient(message) => {
+            ProviderFailure::Unavailable(message) => {
                 assert!(message.contains("modelo Whisper indisponível"), "{message}");
                 assert!(message.contains("modelo corrompido"), "{message}");
                 assert!(message.contains("kage-core models download"), "{message}");
             }
-            other => panic!("Fatal deveria virar Transient, veio {other:?}"),
+            other => panic!("Fatal deveria virar Unavailable, veio {other:?}"),
         }
         assert!(fatal.should_failover());
-        // Único Auth: binário do worker inexistente.
+        assert!(fatal.excludes_provider_for_request());
+        // Binário do worker inexistente: o worker não sobe, também Unavailable.
         let missing = fail(WorkerError::Spawn {
             path: "/x".to_string(),
             source: io::Error::from(io::ErrorKind::NotFound),
         });
-        assert!(matches!(missing, ProviderFailure::Auth(_)), "{missing:?}");
+        assert!(
+            matches!(missing, ProviderFailure::Unavailable(_)),
+            "{missing:?}"
+        );
         assert!(missing.should_failover());
+        assert!(missing.excludes_provider_for_request());
         // Pedido inválido: sem failover.
         let invalid = fail(WorkerError::Reported {
             kind: ErrorKind::InvalidRequest,
@@ -933,7 +937,7 @@ mod tests {
             message: "modelo não encontrado".to_string(),
         });
         match failure {
-            ProviderFailure::Transient(message) => {
+            ProviderFailure::Unavailable(message) => {
                 assert!(
                     message.contains("kage-core models download whisper-tiny"),
                     "{message}"
@@ -1030,7 +1034,7 @@ mod tests {
         // Binário inexistente: falha fatal tipada no spawn (nada para matar).
         let result = provider.transcribe(&base).await;
         assert!(
-            matches!(result, Err(ProviderFailure::Auth(_))),
+            matches!(result, Err(ProviderFailure::Unavailable(_))),
             "{result:?}"
         );
     }

@@ -4,8 +4,16 @@
 //! Integra-se ao [`crate::CircuitBreaker`] existente (sonda única em `HalfOpen`, cooldown por tipo
 //! de falha). A privacidade é **estrutural**: `PrivacyProfile::AirGappedLocalOnly` filtra os
 //! provedores remotos antes de qualquer execução, então os `execute` deles nunca são chamados.
+//!
+//! `ProviderFailure::Unavailable` (provedor local ausente ou morto) faz failover imediato e tira o
+//! provedor do resto da requisição: as rodadas de retry seguintes não o chamam de novo.
+//!
+//! Ao enfileirar, o job recebe `max_attempts = DEFAULT_MAX_ATTEMPTS` e uma `idempotency_key`
+//! `exec-{domínio}-{agora_ms}-{id do job}`, única mesmo para duas execuções no mesmo milissegundo.
+//! Uma chave derivada da própria requisição (RFC 02 §6.6: `sha256(domain + session_id + chunk)`)
+//! fica com o consumidor da fila, que ainda não existe.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::queue::{DurableJobQueue, RouteDomain, RouterJob, RouterJobStatus};
+use crate::queue::{
+    DurableJobQueue, RouteDomain, RouterJob, RouterJobStatus, DEFAULT_MAX_ATTEMPTS,
+};
 use crate::{CircuitBreaker, CircuitConfig, PrivacyProfile, ProviderFailure};
 
 /// Localidade do provedor: separa remoto (cloud) de local para o filtro de privacidade.
@@ -107,6 +117,8 @@ where
     /// Espera entre retries/`Retry-After`; injetável para testes (padrão: `std::thread::sleep`).
     waiter: Arc<dyn Fn(Duration) + Send + Sync>,
     queue: Option<Arc<dyn DurableJobQueue>>,
+    /// Relógio em epoch ms para os jobs enfileirados; injetável para testes.
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl<Req, Res> Default for ResilientRouter<Req, Res>
@@ -180,7 +192,14 @@ where
             jitter,
             waiter,
             queue,
+            clock: Arc::new(now_ms),
         }
+    }
+
+    /// Troca o relógio (epoch ms) usado em `next_attempt_at_ms` e na chave dos jobs enfileirados.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn provider(&self, id: &str) -> Option<&Arc<dyn RoutedProvider<Req, Res>>> {
@@ -256,8 +275,13 @@ where
 
         let attempts = policy.retry.max_retries.saturating_add(1).max(1);
         let mut last_error = None;
+        // Provedores fora do resto desta requisição (`Unavailable`): sem retry no mesmo provedor.
+        let mut excluded: HashSet<&str> = HashSet::new();
         for attempt in 0..attempts {
             for id in &candidates {
+                if excluded.contains(id.as_str()) {
+                    continue;
+                }
                 let provider = match self.providers.get(id) {
                     Some(p) => p,
                     None => continue,
@@ -289,12 +313,19 @@ where
                             let wait = ra.min(&cap);
                             (self.waiter)(*wait);
                         }
+                        if fail.excludes_provider_for_request() {
+                            excluded.insert(id.as_str());
+                        }
                         if fail.should_failover() {
                             continue; // próximo candidato
                         }
                         return Err(RouterExecutionError::NonRetryable(fail));
                     }
                 }
+            }
+            // Todos os candidatos saíram da requisição: outra rodada não chamaria ninguém.
+            if candidates.iter().all(|id| excluded.contains(id.as_str())) {
+                break;
             }
             // Backoff entre tentativas (exponencial + jitter), com espera injetável.
             if attempt + 1 < attempts {
@@ -339,16 +370,17 @@ where
     async fn enqueue(&self, policy: &RoutePolicy, err: &ProviderFailure) -> Result<Uuid, String> {
         let queue = self.queue.as_ref().ok_or("fila não configurada")?;
         let id = Uuid::new_v4();
-        let now = now_ms();
+        let now = (self.clock)();
         let job = RouterJob {
             id,
             domain: policy.domain,
-            idempotency_key: format!("exec-{}", now),
+            // O id do job (UUID v4) torna a chave única mesmo no mesmo milissegundo.
+            idempotency_key: format!("exec-{}-{now}-{id}", domain_tag(policy.domain)),
             privacy_profile: policy.privacy_profile,
             payload_ref_json: "{\"queued\":true}".into(),
             status: RouterJobStatus::Pending,
             attempts: 0,
-            max_attempts: 5,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
             next_attempt_at_ms: now,
             lease_until_ms: None,
             last_error: Some(err.to_string()),
@@ -360,6 +392,15 @@ where
 
 fn default_jitter() -> u64 {
     0
+}
+
+/// Rótulo do domínio na `idempotency_key` (o mesmo texto da coluna `router_jobs.domain`).
+fn domain_tag(domain: RouteDomain) -> &'static str {
+    match domain {
+        RouteDomain::Stt => "stt",
+        RouteDomain::Llm => "llm",
+        RouteDomain::Tts => "tts",
+    }
 }
 
 fn now_ms() -> i64 {
@@ -678,6 +719,179 @@ mod tests {
         let out = r.execute(&1, &policy(&["a", "b"], false)).await.unwrap();
         assert_eq!(out, "B");
         assert_eq!(calls(&b), 1);
+    }
+
+    fn unavailable() -> ProviderFailure {
+        ProviderFailure::Unavailable("worker não sobe".into())
+    }
+
+    fn breaker_state<Req: Send + Sync, Res: Send + Sync>(
+        r: &ResilientRouter<Req, Res>,
+        id: &str,
+    ) -> crate::CircuitState {
+        r.breakers.read().unwrap().get(id).unwrap().state()
+    }
+
+    #[tokio::test]
+    async fn unavailable_fails_over_immediately_without_retrying_same_provider() {
+        // Com retry (max_retries = 1): o `Transient` é tentado de novo, o `Unavailable` não.
+        let a = MockProvider::new(
+            "a",
+            ProviderLocality::OnDeviceLocalModel,
+            false,
+            Err(unavailable()),
+        );
+        let b = MockProvider::new("b", ProviderLocality::CloudApi, false, Err(transient()));
+        let r = router(
+            vec![
+                a.clone() as Arc<dyn RoutedProvider<u8, &'static str>>,
+                b.clone(),
+            ],
+            None,
+            RouteDomain::Stt,
+        );
+        let res = r.execute(&1, &policy(&["a", "b"], false)).await;
+        assert!(matches!(res, Err(RouterExecutionError::NonRetryable(_))));
+        assert_eq!(calls(&a), 1, "Unavailable: nenhum retry no mesmo provedor");
+        assert_eq!(calls(&b), 2, "Transient continua com retry");
+
+        // E o failover entrega o resultado do próximo candidato.
+        let a = MockProvider::new(
+            "a",
+            ProviderLocality::OnDeviceLocalModel,
+            false,
+            Err(unavailable()),
+        );
+        let b = MockProvider::new("b", ProviderLocality::OnDeviceNative, false, Ok("B"));
+        let r = router(
+            vec![
+                a.clone() as Arc<dyn RoutedProvider<u8, &'static str>>,
+                b.clone(),
+            ],
+            None,
+            RouteDomain::Stt,
+        );
+        let out = r.execute(&1, &policy(&["a", "b"], false)).await.unwrap();
+        assert_eq!(out, "B");
+        assert_eq!(calls(&a), 1);
+        assert_eq!(calls(&b), 1);
+    }
+
+    #[tokio::test]
+    async fn unavailable_does_not_block_provider_like_auth() {
+        // Unavailable: o circuito continua fechado e a próxima requisição tenta o provedor de novo.
+        let a = MockProvider::new(
+            "a",
+            ProviderLocality::OnDeviceLocalModel,
+            false,
+            Err(unavailable()),
+        );
+        let b = MockProvider::new("b", ProviderLocality::OnDeviceNative, false, Ok("B"));
+        let r = router(
+            vec![
+                a.clone() as Arc<dyn RoutedProvider<u8, &'static str>>,
+                b.clone(),
+            ],
+            None,
+            RouteDomain::Stt,
+        );
+        r.execute(&1, &policy(&["a", "b"], false)).await.unwrap();
+        assert_eq!(breaker_state(&r, "a"), crate::CircuitState::Closed);
+        r.execute(&1, &policy(&["a", "b"], false)).await.unwrap();
+        assert_eq!(calls(&a), 2, "sem bloqueio longo: a volta a ser tentado");
+
+        // Auth (para comparar): o circuito abre na hora e a segunda requisição pula o provedor.
+        let a = MockProvider::new(
+            "a",
+            ProviderLocality::CloudApi,
+            false,
+            Err(ProviderFailure::Auth("401".into())),
+        );
+        let b = MockProvider::new("b", ProviderLocality::OnDeviceNative, false, Ok("B"));
+        let r = router(
+            vec![
+                a.clone() as Arc<dyn RoutedProvider<u8, &'static str>>,
+                b.clone(),
+            ],
+            None,
+            RouteDomain::Stt,
+        );
+        r.execute(&1, &policy(&["a", "b"], false)).await.unwrap();
+        assert_eq!(breaker_state(&r, "a"), crate::CircuitState::Open);
+        r.execute(&1, &policy(&["a", "b"], false)).await.unwrap();
+        assert_eq!(calls(&a), 1);
+    }
+
+    #[tokio::test]
+    async fn only_unavailable_candidates_skip_backoff_and_enqueue() {
+        let a = MockProvider::new(
+            "a",
+            ProviderLocality::OnDeviceLocalModel,
+            false,
+            Err(unavailable()),
+        );
+        let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record: Waiter = Arc::new({
+            let w = Arc::clone(&waits);
+            move |d| w.lock().unwrap().push(d)
+        });
+        let queue = Arc::new(InMemoryJobQueue::new());
+        let r = ResilientRouter::with_deps(
+            vec![a.clone() as Arc<dyn RoutedProvider<u8, &'static str>>],
+            Arc::new(|| 0),
+            record,
+            Some(queue.clone() as Arc<dyn DurableJobQueue>),
+            RouteDomain::Stt,
+        );
+        let mut p = policy(&["a"], true);
+        p.retry.max_retries = 3;
+        p.retry.base_backoff_ms = 100;
+        let res = r.execute(&1, &p).await;
+        assert!(matches!(
+            res,
+            Err(RouterExecutionError::AllProvidersExhaustedQueued { .. })
+        ));
+        assert_eq!(calls(&a), 1);
+        assert!(
+            waits.lock().unwrap().is_empty(),
+            "sem candidatos restantes, não há backoff"
+        );
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idempotency_keys_do_not_collide_in_the_same_millisecond() {
+        let a = MockProvider::new("a", ProviderLocality::CloudApi, false, Err(transient()));
+        let queue = Arc::new(InMemoryJobQueue::new());
+        let r = router(
+            vec![a.clone() as Arc<dyn RoutedProvider<u8, &'static str>>],
+            Some(queue.clone() as Arc<dyn DurableJobQueue>),
+            RouteDomain::Llm,
+        )
+        .with_clock(Arc::new(|| 1_234));
+
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            match r.execute(&1, &policy(&["a"], true)).await {
+                Err(RouterExecutionError::AllProvidersExhaustedQueued { job_id }) => {
+                    ids.push(job_id)
+                }
+                other => panic!("esperado enfileirar, obtido {other:?}"),
+            }
+        }
+        assert_eq!(queue.len(), 2, "o segundo enqueue não pode virar no-op");
+        let first = queue.get(ids[0]).unwrap();
+        let second = queue.get(ids[1]).unwrap();
+        assert_ne!(first.idempotency_key, second.idempotency_key);
+        for job in [&first, &second] {
+            assert!(
+                job.idempotency_key.starts_with("exec-llm-1234-"),
+                "{}",
+                job.idempotency_key
+            );
+            assert_eq!(job.next_attempt_at_ms, 1_234);
+            assert_eq!(job.max_attempts, DEFAULT_MAX_ATTEMPTS);
+        }
     }
 
     fn local_block_on<F: std::future::Future>(f: F) -> F::Output {

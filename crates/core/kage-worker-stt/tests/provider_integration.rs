@@ -192,12 +192,13 @@ async fn modelo_ausente_e_falha_fatal_tipada() {
 
     let result = provider.transcribe(&request(10)).await;
     match result {
-        // Fatal do worker vira Transient (não Auth: não pode abrir o circuito por minutos).
-        Err(ProviderFailure::Transient(message)) => {
+        // Fatal do worker vira Unavailable (failover imediato; não Auth, que abriria o circuito
+        // por 10 min).
+        Err(ProviderFailure::Unavailable(message)) => {
             assert!(message.contains("modelo Whisper indisponível"), "{message}");
             assert!(message.contains("modelo não encontrado"), "{message}");
         }
-        other => panic!("esperava Transient com mensagem clara, veio {other:?}"),
+        other => panic!("esperava Unavailable com mensagem clara, veio {other:?}"),
     }
     assert!(
         !provider.is_worker_running().await,
@@ -354,7 +355,7 @@ async fn binario_inexistente_e_falha_fatal_sem_travar() {
     let provider = WhisperWorkerProvider::new(config);
     let result = provider.transcribe(&request(10)).await;
     assert!(
-        matches!(result, Err(ProviderFailure::Auth(_))),
+        matches!(result, Err(ProviderFailure::Unavailable(_))),
         "{result:?}"
     );
 }
