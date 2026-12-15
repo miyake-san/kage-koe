@@ -48,6 +48,8 @@
 | T17 `kage-worker-stt` (Whisper isolado) | 🔵 subagente (worktree a registrar) | 2026-12-15 | `whisper-rs` atrás da feature `whisper` (sem `cmake` neste Mac). |
 | T20 CI Linux + diagramas | 🔵 subagente (worktree a registrar) | 2026-12-15 | Só `.github/workflows` e `docs/architecture/diagrams`; nenhum código. |
 
+**Worktrees do lote 4** (em `/Volumes/miyake-san-data/projects/kage-koe/.claude/worktrees/`): T13 `agent-a8b0beda57cb8fd8a` (branch `worktree-agent-a8b0beda57cb8fd8a`); T14 `agent-a9c07146034cc2e5b`; T17 `agent-ac3e08c5591dd8f2c`; T20 `agent-a8b65fd5bd32d3d20` (a branch tem o mesmo sufixo: `worktree-agent-<id>`). Cada um começa com o `git merge --ff-only` do Passo 0.
+
 **Branches de subagentes mantidas** (commits originais, worktrees já removidos): `worktree-agent-a163a15d22bad486c` (T04 `ede15fa`), `worktree-agent-a0eb46fb153b92ad1` (T08 `ebae29c`), `worktree-agent-a75a234272e616b06` (T09 `0393d28`), `worktree-agent-a7e2193df94ee7779` (T10 `b87b6a8`), `worktree-agent-ad126690e6a1b9133` (tentativa abandonada da T04, sem commits). Âncora do lote 3: tag `onda1-lote3-base` = `dfbe24e`. Podem ser apagadas depois do push.
 
 ## Pendências registradas nos lotes 2 e 3
