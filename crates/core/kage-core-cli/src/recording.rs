@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! create_session ─▶ AudioIngestWorker (audio.wav.part, disco primeiro) ◀── backend de captura
-//!                        └─▶ SegmentingSink: VAD por canal ─▶ SequentialRecognizer (uma fala por vez)
+//!                        └─▶ SegmentingSink: VAD por canal ─▶ [bleed gate no mic] ─▶ SequentialRecognizer
 //!                                                                  └─▶ pump(): append_segments + bus
 //! stop(): backend → ingestão (audio.wav) → fila de STT → finalize_session (FLAC + transcript)
 //! ```
@@ -10,7 +10,12 @@
 //! Independente de SO e de provedor: recebe o backend (`MacProcessTapBackend`, mock nos testes),
 //! a fila de reconhecimento já montada e um detector de VAD por canal. A transcrição é opcional:
 //! sem ela, a sessão grava só o áudio. Falhas do STT ou do índice nunca param a gravação.
+//!
+//! Em `MeetingDualTrack`, o [bleed gate](crate::bleed) segura cada fala do mic até decidir se ela é
+//! voz própria ou só o alto-falante vazando no mic; as descartadas não chegam ao reconhecedor.
+//! O áudio em disco não muda: o gate só filtra o que vai para a transcrição.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -31,6 +36,71 @@ use kage_core_storage::{FinalizedSession, SessionStore, StorageError};
 use kage_core_stt::{SequentialRecognizer, SequentialStats, SttStreamEvent};
 use kage_core_vad::{SegmentEvent, SpeechSegmenter, VadConfig, VoiceActivityDetector};
 use thiserror::Error;
+
+use crate::bleed::{BleedGateConfig, GateAction, MicBleedFilter};
+
+/// Idioma de cada canal: `mic` é "Você" (`--lang`), `remote` é "Remoto" (`--lang-remote`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelLanguages {
+    pub mic: String,
+    pub remote: String,
+}
+
+impl ChannelLanguages {
+    /// `remote = None` usa o idioma do mic nos dois canais.
+    pub fn new(mic: impl Into<String>, remote: Option<String>) -> Self {
+        let mic = mic.into();
+        let remote = remote.unwrap_or_else(|| mic.clone());
+        Self { mic, remote }
+    }
+
+    /// O mesmo idioma nos dois canais.
+    pub fn uniform(lang: impl Into<String>) -> Self {
+        Self::new(lang, None)
+    }
+
+    /// Locale do reconhecedor de um canal. `Mixed` (importação mono) usa o idioma principal.
+    pub fn for_channel(&self, channel: AudioChannelSource) -> &str {
+        match channel {
+            AudioChannelSource::SystemAudio => &self.remote,
+            AudioChannelSource::LocalMic | AudioChannelSource::Mixed => &self.mic,
+        }
+    }
+
+    /// Idiomas distintos usados por estes canais, na ordem (para checar cada um uma vez só).
+    pub fn distinct_for(&self, channels: &[AudioChannelSource]) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for &ch in channels {
+            let lang = self.for_channel(ch);
+            if !out.contains(&lang) {
+                out.push(lang);
+            }
+        }
+        out
+    }
+
+    /// `language_hint` da sessão (um só por sessão no `SessionMetadata`): o idioma do primeiro
+    /// canal gravado, que é o mic ("Você") no dual-track e o único canal no mono.
+    pub fn session_hint(&self, channels: &[AudioChannelSource]) -> String {
+        channels
+            .first()
+            .map_or(self.mic.as_str(), |&ch| self.for_channel(ch))
+            .to_string()
+    }
+}
+
+/// Monta uma sessão de reconhecimento por canal, cada uma com o locale do seu canal.
+/// `make(locale, canal)` é o construtor do provedor (Apple Speech no macOS, falso nos testes).
+pub fn sessions_by_channel<S, E>(
+    languages: &ChannelLanguages,
+    channels: &[AudioChannelSource],
+    mut make: impl FnMut(&str, AudioChannelSource) -> Result<S, E>,
+) -> Result<HashMap<AudioChannelSource, S>, E> {
+    channels
+        .iter()
+        .map(|&ch| make(languages.for_channel(ch), ch).map(|s| (ch, s)))
+        .collect()
+}
 
 #[derive(Debug, Error)]
 pub enum RecordError {
@@ -72,6 +142,8 @@ pub struct Transcription {
     pub vad: VadConfig,
     /// Canais sem detector não são segmentados nem transcritos.
     pub detectors: Vec<(AudioChannelSource, Box<dyn VoiceActivityDetector>)>,
+    /// Bleed gate do mic (`None` = desligado). Só roda em `MeetingDualTrack`.
+    pub bleed_gate: Option<BleedGateConfig>,
 }
 
 /// Atividade de fala vista pelo VAD (para a interface; atualizada pela thread de ingestão).
@@ -82,6 +154,7 @@ pub struct Activity {
     mic_utterances: AtomicU64,
     system_utterances: AtomicU64,
     vad_errors: AtomicU64,
+    bleed_discarded: AtomicU64,
 }
 
 impl Activity {
@@ -105,6 +178,11 @@ impl Activity {
     pub fn vad_errors(&self) -> u64 {
         self.vad_errors.load(Ordering::Relaxed)
     }
+
+    /// Falas do mic descartadas pelo bleed gate até agora.
+    pub fn bleed_discarded(&self) -> u64 {
+        self.bleed_discarded.load(Ordering::Relaxed)
+    }
 }
 
 /// Recebe o áudio de análise (16 kHz mono por canal), segmenta e enfileira as falas.
@@ -112,24 +190,58 @@ struct SegmentingSink {
     segmenters: Vec<SpeechSegmenter<Box<dyn VoiceActivityDetector>>>,
     recognizer: Arc<SequentialRecognizer>,
     activity: Arc<Activity>,
+    /// Bleed gate das falas do mic (só no dual-track).
+    bleed: Option<MicBleedFilter>,
 }
 
 impl SegmentingSink {
-    fn handle(&self, channel: AudioChannelSource, events: Vec<SegmentEvent>) {
+    fn handle(&mut self, channel: AudioChannelSource, events: Vec<SegmentEvent>) {
         let (speaking, utterances) = self.activity.slots(channel);
+        for event in &events {
+            match event {
+                SegmentEvent::Started { .. } => {
+                    speaking.store(true, Ordering::Relaxed);
+                    utterances.fetch_add(1, Ordering::Relaxed);
+                }
+                SegmentEvent::Continued { .. } => {}
+                SegmentEvent::Ended { .. } => speaking.store(false, Ordering::Relaxed),
+            }
+        }
+        if channel == AudioChannelSource::LocalMic {
+            if let Some(gate) = self.bleed.as_mut() {
+                let actions = gate.on_mic_events(events);
+                self.apply(actions);
+                return;
+            }
+        }
         for event in events {
             match event {
                 // Ao vivo quando o reconhecedor está livre (parciais enquanto a pessoa fala);
                 // senão a fila guarda o áudio até chegar a vez.
                 SegmentEvent::Started { start_ms, samples } => {
-                    speaking.store(true, Ordering::Relaxed);
-                    utterances.fetch_add(1, Ordering::Relaxed);
                     self.recognizer.begin(channel, start_ms, samples);
                 }
                 SegmentEvent::Continued { samples } => self.recognizer.push(channel, samples),
-                SegmentEvent::Ended { chunk } => {
-                    speaking.store(false, Ordering::Relaxed);
-                    self.recognizer.end(chunk);
+                SegmentEvent::Ended { chunk } => self.recognizer.end(chunk),
+            }
+        }
+    }
+
+    /// Aplica as decisões do bleed gate às falas do mic.
+    fn apply(&self, actions: Vec<GateAction>) {
+        let mic = AudioChannelSource::LocalMic;
+        for action in actions {
+            match action {
+                GateAction::Begin { start_ms, samples } => {
+                    self.recognizer.begin(mic, start_ms, samples);
+                }
+                GateAction::Push(samples) => self.recognizer.push(mic, samples),
+                GateAction::End(chunk) => self.recognizer.end(chunk),
+                GateAction::Submit(chunk) => self.recognizer.submit(chunk),
+                GateAction::Discard(_) => {
+                    self.activity
+                        .bleed_discarded
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -137,7 +249,12 @@ impl SegmentingSink {
 }
 
 impl AnalysisSink for SegmentingSink {
-    fn on_audio(&mut self, channel: AudioChannelSource, samples: &[f32], _stream_ms: u64) {
+    fn on_audio(&mut self, channel: AudioChannelSource, samples: &[f32], stream_ms: u64) {
+        // Energia primeiro: com ela o gate pode liberar falas do mic que esperavam o sistema.
+        if let Some(gate) = self.bleed.as_mut() {
+            let actions = gate.push_audio(channel, samples, stream_ms);
+            self.apply(actions);
+        }
         let Some(segmenter) = self.segmenters.iter_mut().find(|s| s.channel() == channel) else {
             return;
         };
@@ -160,6 +277,10 @@ impl Drop for SegmentingSink {
             .collect();
         for (channel, events) in pending {
             self.handle(channel, events);
+        }
+        if let Some(gate) = self.bleed.as_mut() {
+            let actions = gate.finish();
+            self.apply(actions);
         }
     }
 }
@@ -186,6 +307,8 @@ pub struct RecordingOutcome {
     pub stt: Option<SequentialStats>,
     /// Falas detectadas pelo VAD, por canal (vazio sem transcrição).
     pub utterances: Vec<(AudioChannelSource, u64)>,
+    /// Falas do mic descartadas pelo bleed gate (`None` = gate desligado ou fora do dual-track).
+    pub bleed_discarded: Option<u64>,
     pub segments_saved: usize,
     /// Problemas não fatais no encerramento (backend, ingestão, índice).
     pub warnings: Vec<String>,
@@ -205,6 +328,7 @@ pub struct ActiveRecording {
     recognizer: Option<Arc<SequentialRecognizer>>,
     stt_events: Option<Receiver<SttStreamEvent>>,
     activity: Arc<Activity>,
+    bleed_gate: bool,
     unsaved: Vec<TranscriptSegment>,
     segments_saved: usize,
 }
@@ -225,6 +349,8 @@ pub async fn start(
         .await?;
 
     let activity = Arc::new(Activity::default());
+    let dual = mode == CaptureMode::MeetingDualTrack;
+    let mut bleed_gate = false;
     let (sink, recognizer, stt_events): (Box<dyn AnalysisSink>, _, _) = match transcription {
         Some(t) => {
             let recognizer = Arc::new(t.recognizer);
@@ -233,17 +359,23 @@ pub async fn start(
                 .into_iter()
                 .map(|(ch, vad)| SpeechSegmenter::new(vad, t.vad, session_id, ch))
                 .collect();
+            // Sem o canal do sistema não há com o que comparar: no mic-only o gate não roda.
+            let bleed = t
+                .bleed_gate
+                .filter(|_| dual)
+                .map(|config| MicBleedFilter::new(config, t.vad.sample_rate_hz));
+            bleed_gate = bleed.is_some();
             let sink = SegmentingSink {
                 segmenters,
                 recognizer: Arc::clone(&recognizer),
                 activity: Arc::clone(&activity),
+                bleed,
             };
             (Box::new(sink), Some(recognizer), Some(t.events))
         }
         None => (Box::new(NullAnalysisSink), None, None),
     };
 
-    let dual = mode == CaptureMode::MeetingDualTrack;
     let (mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
     let (sys_p, sys_c) = pcm_ring(DEFAULT_RING_PACKETS);
     let mut ingest = IngestConfig::new(session_id, session_dir.clone(), mode);
@@ -308,6 +440,7 @@ pub async fn start(
         recognizer,
         stt_events,
         activity,
+        bleed_gate,
         unsaved: Vec::new(),
         segments_saved: 0,
     })
@@ -316,6 +449,11 @@ pub async fn start(
 impl ActiveRecording {
     pub fn activity(&self) -> &Activity {
         &self.activity
+    }
+
+    /// O bleed gate está filtrando as falas do mic nesta sessão.
+    pub fn is_bleed_gated(&self) -> bool {
+        self.bleed_gate
     }
 
     pub fn is_transcribing(&self) -> bool {
@@ -451,6 +589,7 @@ impl ActiveRecording {
             ingest,
             stt,
             utterances,
+            bleed_discarded: self.bleed_gate.then(|| self.activity.bleed_discarded()),
             segments_saved: self.segments_saved,
             warnings,
         })
@@ -472,7 +611,6 @@ impl Drop for ActiveRecording {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::mpsc::{channel, Sender};
     use std::sync::Mutex;
 
@@ -515,9 +653,10 @@ mod tests {
         }
     }
 
-    /// Reconhecedor falso: responde o final na hora, com a duração da fala no texto.
+    /// Reconhecedor falso: responde o final na hora, com o locale e a duração da fala no texto.
     struct EchoStt {
         channel: AudioChannelSource,
+        locale: String,
         tx: Sender<SttStreamEvent>,
         current: Option<(u64, u64, usize)>,
         reply_error: bool,
@@ -542,7 +681,7 @@ mod tests {
             let text = if self.reply_error {
                 "[erro 301: Recognition request was canceled]".to_string()
             } else {
-                format!("fala de {} ms", n / 16)
+                format!("[{}] fala de {} ms", self.locale, n / 16)
             };
             let _ = self.tx.send(SttStreamEvent {
                 channel: self.channel,
@@ -569,10 +708,14 @@ mod tests {
     }
 
     fn sine(rate: u32, channels: u16) -> MockTrack {
+        tone(rate, channels, 0.5)
+    }
+
+    fn tone(rate: u32, channels: u16, amplitude: f32) -> MockTrack {
         MockTrack {
             signal: MockSignal::Sine {
                 freq_hz: 440.0,
-                amplitude: 0.5,
+                amplitude,
             },
             sample_rate_hz: rate,
             channels,
@@ -580,21 +723,33 @@ mod tests {
     }
 
     fn transcription(mode: CaptureMode, reply_error: bool) -> Transcription {
+        transcription_with(
+            mode,
+            reply_error,
+            &ChannelLanguages::uniform("pt-BR"),
+            Some(BleedGateConfig::default()),
+        )
+    }
+
+    fn transcription_with(
+        mode: CaptureMode,
+        reply_error: bool,
+        languages: &ChannelLanguages,
+        bleed_gate: Option<BleedGateConfig>,
+    ) -> Transcription {
         let (results_tx, results_rx) = channel();
         let (out_tx, out_rx) = channel();
         let channels = channels_for(mode);
-        let sessions: HashMap<_, _> = channels
-            .iter()
-            .map(|&ch| {
-                let stt = EchoStt {
-                    channel: ch,
-                    tx: results_tx.clone(),
-                    current: None,
-                    reply_error,
-                };
-                (ch, stt)
+        let sessions = sessions_by_channel(languages, channels, |locale, ch| {
+            Ok::<_, ProviderFailure>(EchoStt {
+                channel: ch,
+                locale: locale.to_string(),
+                tx: results_tx.clone(),
+                current: None,
+                reply_error,
             })
-            .collect();
+        })
+        .unwrap();
         let vad = VadConfig::meeting_default();
         Transcription {
             recognizer: SequentialRecognizer::spawn(sessions, results_rx, out_tx),
@@ -608,7 +763,176 @@ mod tests {
                     (ch, d)
                 })
                 .collect(),
+            bleed_gate,
         }
+    }
+
+    /// Grava 2 s com o mic e o sistema nas amplitudes dadas e devolve o resultado e o transcript.
+    async fn record_tones(
+        mic_amplitude: f32,
+        system_amplitude: Option<f32>,
+        languages: &ChannelLanguages,
+        bleed_gate: Option<BleedGateConfig>,
+    ) -> (RecordingOutcome, String) {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let mode = if system_amplitude.is_some() {
+            CaptureMode::MeetingDualTrack
+        } else {
+            CaptureMode::MicOnly
+        };
+        let backend = FiniteMock(MockAudioBackend::new(
+            Some(tone(48_000, 1, mic_amplitude)),
+            system_amplitude.map(|a| tone(48_000, 2, a)),
+            Duration::from_secs(2),
+        ));
+        let rec = start(
+            store,
+            EventBus::new(64),
+            Box::new(backend),
+            request(mode, "Bleed"),
+            Some(transcription_with(mode, false, languages, bleed_gate)),
+        )
+        .await
+        .unwrap();
+        let outcome = rec.stop(|_| {}).await.unwrap();
+        let txt = std::fs::read_to_string(&outcome.finalized.transcript_txt_path).unwrap();
+        (outcome, txt)
+    }
+
+    #[tokio::test]
+    async fn bleed_gate_drops_the_speaker_echo_on_the_mic_and_keeps_the_remote() {
+        // Sem fone: o mic só capta o alto-falante, 20 dB abaixo do sistema (razão 0,1 < 0,25).
+        let (outcome, txt) = record_tones(
+            0.05,
+            Some(0.5),
+            &ChannelLanguages::uniform("pt-BR"),
+            Some(BleedGateConfig::default()),
+        )
+        .await;
+
+        assert_eq!(outcome.bleed_discarded, Some(1), "{outcome:?}");
+        assert_eq!(outcome.segments_saved, 1, "{txt}");
+        assert!(txt.contains("Remoto:") && !txt.contains("Você:"), "{txt}");
+        // O VAD viu as duas falas; só a do sistema foi ao reconhecedor.
+        assert_eq!(
+            outcome.utterances,
+            [
+                (AudioChannelSource::LocalMic, 1),
+                (AudioChannelSource::SystemAudio, 1)
+            ]
+        );
+        assert_eq!(outcome.stt.unwrap().submitted, 1);
+        // O áudio em disco não muda: as duas trilhas inteiras.
+        assert_eq!(outcome.ingest.unwrap().recording.channels, 2);
+    }
+
+    #[tokio::test]
+    async fn without_the_bleed_gate_the_echo_becomes_a_you_segment() {
+        let (outcome, txt) =
+            record_tones(0.05, Some(0.5), &ChannelLanguages::uniform("pt-BR"), None).await;
+
+        assert_eq!(outcome.bleed_discarded, None);
+        assert_eq!(outcome.segments_saved, 2, "{txt}");
+        assert!(txt.contains("Você:") && txt.contains("Remoto:"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn loud_mic_with_the_system_active_passes_the_bleed_gate() {
+        // Fala simultânea real: o mic no mesmo nível do sistema.
+        let (outcome, txt) = record_tones(
+            0.5,
+            Some(0.5),
+            &ChannelLanguages::uniform("pt-BR"),
+            Some(BleedGateConfig::default()),
+        )
+        .await;
+
+        assert_eq!(outcome.bleed_discarded, Some(0));
+        assert_eq!(outcome.segments_saved, 2, "{txt}");
+        assert!(txt.contains("Você:"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn mic_only_never_runs_the_bleed_gate() {
+        let (outcome, txt) = record_tones(
+            0.05,
+            None,
+            &ChannelLanguages::uniform("pt-BR"),
+            Some(BleedGateConfig::default()),
+        )
+        .await;
+
+        assert_eq!(outcome.bleed_discarded, None);
+        assert_eq!(outcome.segments_saved, 1, "{txt}");
+        assert!(txt.contains("Você:"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn each_channel_is_recognized_in_its_own_language() {
+        let languages = ChannelLanguages::new("pt-BR", Some("en-US".into()));
+        let (outcome, txt) = record_tones(0.5, Some(0.5), &languages, None).await;
+
+        assert_eq!(outcome.segments_saved, 2, "{txt}");
+        let line = |label: &str| {
+            txt.lines()
+                .find(|l| l.contains(label))
+                .unwrap_or_else(|| panic!("sem {label} em {txt}"))
+                .to_string()
+        };
+        assert!(line("Você:").contains("[pt-BR]"), "{txt}");
+        assert!(line("Remoto:").contains("[en-US]"), "{txt}");
+    }
+
+    #[test]
+    fn channel_languages_pick_the_locale_per_channel() {
+        let same = ChannelLanguages::new("pt-BR", None);
+        assert_eq!(same.for_channel(AudioChannelSource::SystemAudio), "pt-BR");
+        assert_eq!(
+            same.distinct_for(channels_for(CaptureMode::MeetingDualTrack)),
+            ["pt-BR"]
+        );
+
+        let split = ChannelLanguages::new("pt-BR", Some("en-US".into()));
+        assert_eq!(split.for_channel(AudioChannelSource::LocalMic), "pt-BR");
+        assert_eq!(split.for_channel(AudioChannelSource::SystemAudio), "en-US");
+        assert_eq!(split.for_channel(AudioChannelSource::Mixed), "pt-BR");
+        assert_eq!(
+            split.distinct_for(channels_for(CaptureMode::MeetingDualTrack)),
+            ["pt-BR", "en-US"]
+        );
+        assert_eq!(
+            split.distinct_for(channels_for(CaptureMode::MicOnly)),
+            ["pt-BR"]
+        );
+        // Um `language_hint` por sessão: o do primeiro canal gravado.
+        assert_eq!(
+            split.session_hint(channels_for(CaptureMode::MeetingDualTrack)),
+            "pt-BR"
+        );
+        assert_eq!(
+            split.session_hint(&[AudioChannelSource::SystemAudio]),
+            "en-US"
+        );
+
+        let mut asked = Vec::new();
+        let sessions = sessions_by_channel(
+            &split,
+            channels_for(CaptureMode::MeetingDualTrack),
+            |locale, ch| {
+                asked.push((ch, locale.to_string()));
+                Ok::<_, ()>(locale.to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(sessions[&AudioChannelSource::LocalMic], "pt-BR");
+        assert_eq!(sessions[&AudioChannelSource::SystemAudio], "en-US");
+        assert_eq!(asked.len(), 2);
+        // O primeiro erro do construtor interrompe a montagem.
+        let failed = sessions_by_channel(&split, &[AudioChannelSource::LocalMic], |_, _| {
+            Err::<(), _>("sem modelo")
+        });
+        assert_eq!(failed, Err("sem modelo"));
     }
 
     fn request(mode: CaptureMode, title: &str) -> RecordingRequest {

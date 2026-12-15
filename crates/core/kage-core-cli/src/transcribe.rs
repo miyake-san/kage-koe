@@ -8,9 +8,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 
+use crate::bleed::BleedGateConfig;
 use crate::live;
+use crate::recording::ChannelLanguages;
 use crate::transcription::{
-    self, SttEngine, SttEvent, TranscribeError, TranscribeOutcome, TranscribeRequest,
+    self, SttEngine, SttEvent, TranscribeError, TranscribeOptions, TranscribeOutcome,
+    TranscribeRequest,
 };
 use chrono::Utc;
 use kage_core_bus::AudioChannelSource;
@@ -28,10 +31,19 @@ pub struct AppleBatchStt {
 }
 
 impl AppleBatchStt {
+    /// O mesmo idioma em todos os canais.
     pub fn new(locale: &str, channels: &[AudioChannelSource]) -> Result<Self, String> {
+        Self::with_languages(&ChannelLanguages::uniform(locale), channels)
+    }
+
+    /// Cada canal no seu idioma (`--lang` para o mic, `--lang-remote` para o sistema).
+    pub fn with_languages(
+        languages: &ChannelLanguages,
+        channels: &[AudioChannelSource],
+    ) -> Result<Self, String> {
         let (tx, rx) = channel();
-        let recognizer =
-            live::apple_sequential(locale, channels, false, tx).map_err(|e| e.to_string())?;
+        let recognizer = live::apple_sequential_by_channel(languages, channels, false, tx)
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             inner: Mutex::new(Some((recognizer, rx))),
         })
@@ -86,14 +98,21 @@ pub struct TranscribeArgs {
     pub input: PathBuf,
     pub title: Option<String>,
     pub tags: Vec<String>,
-    pub lang: String,
+    /// Idioma do mic ("Você") e do sistema ("Remoto").
+    pub languages: ChannelLanguages,
     pub channel: AudioChannelSource,
+    /// Bleed gate das falas do mic (`None` = desligado; só roda em arquivo estéreo).
+    pub bleed_gate: Option<BleedGateConfig>,
 }
 
 /// Estimativa barata dos canais do arquivo, para montar o motor e os VADs antes de transcrever.
-fn channels_of(input: &std::path::Path) -> Result<Vec<AudioChannelSource>, TranscribeError> {
+/// O canal do mono é o pedido em `--channel` (e com ele o idioma certo).
+fn channels_of(
+    input: &std::path::Path,
+    mono: AudioChannelSource,
+) -> Result<Vec<AudioChannelSource>, TranscribeError> {
     let decoded = transcription::decode_audio(input)?;
-    let (_mode, tracks) = transcription::split_channels(&decoded, AudioChannelSource::SystemAudio);
+    let (_mode, tracks) = transcription::split_channels(&decoded, mono);
     Ok(tracks.into_iter().map(|t| t.source).collect())
 }
 
@@ -102,25 +121,33 @@ pub async fn run(
     args: TranscribeArgs,
     json: bool,
 ) -> Result<TranscribeOutcome, TranscribeError> {
-    live::ensure_speech_ready(&args.lang).map_err(TranscribeError::InvalidInput)?;
-
-    let sources = channels_of(&args.input)?;
+    let sources = channels_of(&args.input, args.channel)?;
     if sources.is_empty() {
         return Err(TranscribeError::Empty(format!("{}", args.input.display())));
     }
-    let engine: Arc<dyn SttEngine> =
-        Arc::new(AppleBatchStt::new(&args.lang, &sources).map_err(TranscribeError::InvalidInput)?);
+    // Só os idiomas dos canais que o arquivo tem.
+    live::ensure_speech_ready_for(&args.languages, &sources)
+        .map_err(TranscribeError::InvalidInput)?;
+    let engine: Arc<dyn SttEngine> = Arc::new(
+        AppleBatchStt::with_languages(&args.languages, &sources)
+            .map_err(TranscribeError::InvalidInput)?,
+    );
     let vads = make_vads(&sources);
 
+    let languages = args.languages;
     let req = TranscribeRequest {
         input_path: args.input,
         title: args.title,
         tags: args.tags,
-        language: args.lang,
+        language: languages.mic.clone(),
         mono_channel: args.channel,
         started_at: Utc::now(),
     };
-    let win = transcription::transcribe(store, engine, req, vads).await?;
+    let options = TranscribeOptions {
+        language_remote: Some(languages.remote.clone()),
+        bleed_gate: args.bleed_gate,
+    };
+    let win = transcription::transcribe_with(store, engine, req, options, vads).await?;
     if json {
         println!(
             "{}",
@@ -130,6 +157,8 @@ pub async fn run(
                 "segment_count": win.segment_count,
                 "audio_path": win.audio_path,
                 "transcript_txt": win.transcript_txt_path,
+                "languages": { "mic": languages.mic, "remote": languages.remote },
+                "bleed_gate": win.bleed_discarded.map(|n| serde_json::json!({ "discarded": n })),
             }))
             .unwrap_or_default()
         );
@@ -144,6 +173,9 @@ pub async fn run(
                 .unwrap_or_else(|| "sem áudio".into()),
             win.transcript_txt_path.display()
         );
+        if let Some(n) = win.bleed_discarded {
+            println!("  bleed gate: {n} falas do mic descartadas (eco do alto-falante)");
+        }
     }
     Ok(win)
 }

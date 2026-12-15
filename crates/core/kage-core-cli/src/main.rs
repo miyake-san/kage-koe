@@ -14,6 +14,7 @@ use clap::{Args, Parser, Subcommand};
 use kage_core_audio::MicDeviceSelection;
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
 use kage_core_bus::AudioChannelSource;
+use kage_core_cli::bleed::{BleedGateConfig, DEFAULT_RATIO};
 use kage_core_storage::{
     effective_exe_dir, AppRuntimeDirs, OsBaseDirs, SessionStore, SqliteSessionStore, StorageError,
     WorkspacePaths,
@@ -97,20 +98,38 @@ pub enum ModelsActionArgs {
     },
 }
 
+/// Valida o limiar do bleed gate já no parsing (vale em qualquer build).
+fn parse_bleed_ratio(s: &str) -> Result<f32, String> {
+    let ratio: f32 = s
+        .parse()
+        .map_err(|_| format!("`{s}` não é um número (ex.: 0.25)"))?;
+    BleedGateConfig::from_flags(false, ratio)?;
+    Ok(ratio)
+}
+
 #[derive(Args, Debug)]
 pub struct TranscribeArgs {
     /// Título da sessão (nome da pasta e busca).
     #[arg(long)]
     pub title: Option<String>,
-    /// Idioma da transcrição (Apple Speech on-device).
+    /// Idioma do mic, "Você" (Apple Speech on-device). Também o do canal mono `mic`.
     #[arg(long, default_value = "pt-BR")]
     pub lang: String,
+    /// Idioma do áudio do sistema, "Remoto". Padrão: o mesmo de `--lang`.
+    #[arg(long, value_name = "LOCALE")]
+    pub lang_remote: Option<String>,
     /// Etiquetas da sessão (repetível).
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
     /// Canal usado quando o áudio é mono: `mic` (Você) ou `system` (Remoto; padrão).
     #[arg(long, default_value = "system", value_name = "mic|system")]
     pub channel: String,
+    /// Não descarta as falas do mic que são só o alto-falante vazando (arquivos estéreo).
+    #[arg(long)]
+    pub no_bleed_gate: bool,
+    /// Bleed gate: razão `mic_rms / sistema_rms` abaixo da qual a fala do mic é eco.
+    #[arg(long, default_value_t = DEFAULT_RATIO, value_name = "RAZÃO", value_parser = parse_bleed_ratio)]
+    pub bleed_ratio: f32,
 }
 
 #[derive(Args, Debug)]
@@ -127,12 +146,22 @@ pub struct RecordArgs {
     /// Microfone: `auto` (evita Bluetooth/virtuais), `default` (padrão do sistema) ou o UID.
     #[arg(long, default_value = "auto", value_name = "auto|default|UID")]
     pub mic: MicDeviceSelection,
-    /// Idioma da transcrição (Apple Speech on-device).
+    /// Idioma do mic, "Você" (Apple Speech on-device).
     #[arg(long, default_value = "pt-BR")]
     pub lang: String,
+    /// Idioma do áudio do sistema, "Remoto". Padrão: o mesmo de `--lang`.
+    #[arg(long, value_name = "LOCALE")]
+    pub lang_remote: Option<String>,
     /// Grava só o áudio, sem transcrever.
     #[arg(long)]
     pub no_transcribe: bool,
+    /// Não descarta as falas do mic que são só o alto-falante vazando (sem fone). No
+    /// `--mic-only` o gate nunca roda.
+    #[arg(long)]
+    pub no_bleed_gate: bool,
+    /// Bleed gate: razão `mic_rms / sistema_rms` abaixo da qual a fala do mic é eco.
+    #[arg(long, default_value_t = DEFAULT_RATIO, value_name = "RAZÃO", value_parser = parse_bleed_ratio)]
+    pub bleed_ratio: f32,
     /// Encerra sozinho depois destes segundos.
     #[arg(long, value_name = "SEGUNDOS")]
     pub duration: Option<u64>,
@@ -202,8 +231,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 input: path,
                 title: args.title,
                 tags: args.tags,
-                lang: args.lang,
+                languages: kage_core_cli::recording::ChannelLanguages::new(
+                    args.lang,
+                    args.lang_remote,
+                ),
                 channel: mono,
+                bleed_gate: BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?,
             };
             kage_core_cli::transcribe::run(Arc::new(store), ta, cli.json).await?;
         }
@@ -356,6 +389,80 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("kage-core: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kage_core_bus::AudioChannelSource;
+    use kage_core_cli::recording::ChannelLanguages;
+
+    use super::*;
+
+    fn record(args: &[&str]) -> RecordArgs {
+        let argv = ["kage-core", "record"].iter().chain(args);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Record(a) => a,
+            _ => unreachable!("subcomando record"),
+        }
+    }
+
+    fn transcribe(args: &[&str]) -> TranscribeArgs {
+        let argv = ["kage-core", "transcribe", "a.flac"].iter().chain(args);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Transcribe { args, .. } => args,
+            _ => unreachable!("subcomando transcribe"),
+        }
+    }
+
+    #[test]
+    fn record_lang_remote_defaults_to_lang() {
+        let a = record(&["--lang", "en-US"]);
+        assert_eq!((a.lang.as_str(), a.lang_remote.as_deref()), ("en-US", None));
+        let langs = ChannelLanguages::new(a.lang, a.lang_remote);
+        assert_eq!(langs.for_channel(AudioChannelSource::SystemAudio), "en-US");
+
+        let a = record(&["--lang", "pt-BR", "--lang-remote", "en-US"]);
+        let langs = ChannelLanguages::new(a.lang, a.lang_remote);
+        assert_eq!(langs.for_channel(AudioChannelSource::LocalMic), "pt-BR");
+        assert_eq!(langs.for_channel(AudioChannelSource::SystemAudio), "en-US");
+    }
+
+    #[test]
+    fn transcribe_accepts_lang_remote() {
+        let a = transcribe(&["--lang-remote", "ja-JP"]);
+        assert_eq!(
+            (a.lang.as_str(), a.lang_remote.as_deref()),
+            ("pt-BR", Some("ja-JP"))
+        );
+    }
+
+    #[test]
+    fn bleed_gate_is_on_by_default_and_can_be_turned_off() {
+        let a = record(&[]);
+        assert!(!a.no_bleed_gate);
+        assert_eq!(a.bleed_ratio, DEFAULT_RATIO);
+        let gate = BleedGateConfig::from_flags(a.no_bleed_gate, a.bleed_ratio).unwrap();
+        assert_eq!(gate, Some(BleedGateConfig::default()));
+
+        let a = record(&["--no-bleed-gate"]);
+        assert_eq!(
+            BleedGateConfig::from_flags(a.no_bleed_gate, a.bleed_ratio),
+            Ok(None)
+        );
+
+        let a = transcribe(&["--no-bleed-gate"]);
+        assert!(a.no_bleed_gate);
+    }
+
+    #[test]
+    fn bleed_ratio_is_configurable_and_validated() {
+        assert_eq!(record(&["--bleed-ratio", "0.4"]).bleed_ratio, 0.4);
+        assert_eq!(transcribe(&["--bleed-ratio", "0.1"]).bleed_ratio, 0.1);
+        for bad in ["0", "-1", "abc"] {
+            let argv = ["kage-core", "record", "--bleed-ratio", bad];
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad}");
         }
     }
 }

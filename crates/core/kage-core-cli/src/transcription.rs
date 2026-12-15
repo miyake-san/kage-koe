@@ -8,6 +8,9 @@
 //! Convenção de canais (igual ao `record`): estéreo → esquerda `LocalMic` (“Você”), direita
 //! `SystemAudio` (“Remoto”). Mono → um único canal, escolhido por `mono_channel` (padrão `SystemAudio`).
 //! Qualquer taxa de amostragem funciona: só VAD/STT usam 16 kHz; o áudio salvo mantém a taxa original.
+//!
+//! No estéreo, o [bleed gate](crate::bleed) descarta as falas do mic que são só o alto-falante
+//! vazando (o arquivo inteiro está disponível, então cada fala é julgada com o sistema completo).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +26,9 @@ use uuid::Uuid;
 
 // `StreamResampler` fica em `kage-core-audio/dsp`.
 use kage_core_audio::dsp::StreamResampler;
+
+use crate::bleed::{BleedGate, BleedGateConfig, Verdict};
+use crate::recording::ChannelLanguages;
 
 /// Erros da transcrição em lote.
 #[derive(Debug, Error)]
@@ -88,12 +94,33 @@ pub struct TranscribeRequest {
     pub started_at: DateTime<Utc>,
 }
 
+/// Opções além do [`TranscribeRequest`] (idioma do canal remoto e bleed gate).
+#[derive(Debug, Clone)]
+pub struct TranscribeOptions {
+    /// Idioma do canal do sistema ("Remoto"); `None` = o mesmo de `TranscribeRequest::language`,
+    /// que vale para o mic ("Você").
+    pub language_remote: Option<String>,
+    /// Bleed gate das falas do mic (`None` = desligado). Só roda em arquivos estéreo.
+    pub bleed_gate: Option<BleedGateConfig>,
+}
+
+impl Default for TranscribeOptions {
+    fn default() -> Self {
+        Self {
+            language_remote: None,
+            bleed_gate: Some(BleedGateConfig::default()),
+        }
+    }
+}
+
 /// Resultado da transcrição em lote.
 #[derive(Debug)]
 pub struct TranscribeOutcome {
     pub session_id: SessionId,
     pub session_dir: PathBuf,
     pub segment_count: usize,
+    /// Falas do mic descartadas pelo bleed gate (`None` = gate desligado ou arquivo mono).
+    pub bleed_discarded: Option<u64>,
     /// `audio.flac` (verificado) quando a conversão final funcionou.
     pub audio_path: Option<PathBuf>,
     pub transcript_txt_path: PathBuf,
@@ -224,11 +251,25 @@ pub fn split_channels(
 /// Transcreve `req.input_path` numa nova sessão `completed`, com `audio.flac`/`transcript.*` no disco.
 ///
 /// `vads` fornece um detector por canal (`track.source`). O áudio é salvo mantendo a taxa original;
-/// o VAD/STT usa 16 kHz.
+/// o VAD/STT usa 16 kHz. Usa as [`TranscribeOptions`] padrão (mesmo idioma nos dois canais, bleed
+/// gate ligado).
 pub async fn transcribe(
     store: Arc<dyn SessionStore>,
     engine: Arc<dyn SttEngine>,
     req: TranscribeRequest,
+    vads: Vec<(AudioChannelSource, Box<dyn VoiceActivityDetector>)>,
+) -> Result<TranscribeOutcome, TranscribeError> {
+    transcribe_with(store, engine, req, TranscribeOptions::default(), vads).await
+}
+
+/// Como [`transcribe`], com idioma por canal e bleed gate configuráveis. O motor de STT já deve
+/// ter sido montado com o idioma de cada canal (`ChannelLanguages`); aqui o idioma vai para o
+/// `language_hint` da sessão.
+pub async fn transcribe_with(
+    store: Arc<dyn SessionStore>,
+    engine: Arc<dyn SttEngine>,
+    req: TranscribeRequest,
+    options: TranscribeOptions,
     vads: Vec<(AudioChannelSource, Box<dyn VoiceActivityDetector>)>,
 ) -> Result<TranscribeOutcome, TranscribeError> {
     // Decodifica ANTES de criar a sessão: arquivo inválido/vazio não deixa sessão `recording`.
@@ -240,12 +281,19 @@ pub async fn transcribe(
         )));
     }
     let (mode, tracks) = split_channels(&decoded, req.mono_channel);
+    let languages = ChannelLanguages::new(req.language.clone(), options.language_remote.clone());
+    let sources: Vec<AudioChannelSource> = tracks.iter().map(|t| t.source).collect();
+    // Só no estéreo há o canal do sistema para comparar com o mic.
+    let mut gate = options
+        .bleed_gate
+        .filter(|_| mode == CaptureMode::MeetingDualTrack)
+        .map(|config| BleedGate::new(config, VadConfig::meeting_default().sample_rate_hz));
 
     let session_id = Uuid::new_v4();
     let metadata = SessionMetadata {
         title: req.title.clone(),
         tags: req.tags.clone(),
-        language_hint: Some(req.language.clone()),
+        language_hint: Some(languages.session_hint(&sources)),
         ..SessionMetadata::default()
     };
     let dir = store
@@ -285,15 +333,25 @@ pub async fn transcribe(
         // Leitura em blocos de ~1 s: memória constante para arquivos longos.
         let block = decoded.sample_rate_hz as usize * 4;
         let mut segmenter = segmenter;
+        // Posição (amostras a 16 kHz) do próximo bloco: o relógio de stream do bleed gate.
+        let mut position: u64 = 0;
+        let rate16 = u64::from(vad_config.sample_rate_hz.max(1));
         for win in track.chunks(block) {
             resampled.clear();
             resampler.process(win, &mut resampled);
+            if let Some(gate) = gate.as_mut() {
+                gate.push(source, &resampled, position * 1000 / rate16);
+            }
+            position += resampled.len() as u64;
             for chunk in segmenter.push(&resampled).unwrap_or_default() {
                 chunks16.push((i, chunk));
             }
         }
         resampled.clear();
         resampler.flush(&mut resampled);
+        if let Some(gate) = gate.as_mut() {
+            gate.push(source, &resampled, position * 1000 / rate16);
+        }
         if let Some(chunk) = segmenter
             .push(&resampled)
             .unwrap_or_default()
@@ -307,7 +365,18 @@ pub async fn transcribe(
         }
     }
 
+    // Com as duas trilhas inteiras no gate, cada fala do mic é julgada com o sistema completo.
+    let mut bleed_discarded = 0u64;
     for (_i, chunk) in chunks16 {
+        if let Some(gate) = gate
+            .as_ref()
+            .filter(|_| chunk.channel == AudioChannelSource::LocalMic)
+        {
+            if gate.verdict(chunk.start_ms, chunk.end_ms, true, true) == Verdict::Bleed {
+                bleed_discarded += 1;
+                continue;
+            }
+        }
         engine.submit(chunk);
     }
 
@@ -340,6 +409,7 @@ pub async fn transcribe(
         session_id,
         session_dir: dir,
         segment_count: finalized.segment_count,
+        bleed_discarded: gate.is_some().then_some(bleed_discarded),
         audio_path: finalized.audio_path,
         transcript_txt_path: finalized.transcript_txt_path,
         transcript_json_path: finalized.transcript_json_path,
@@ -516,6 +586,137 @@ mod tests {
             energy_vads(&sources),
         )
         .await
+    }
+
+    async fn transcribe_wav_with(
+        root: &std::path::Path,
+        wav: &Path,
+        mono_channel: AudioChannelSource,
+        options: TranscribeOptions,
+    ) -> TranscribeOutcome {
+        let store: Arc<dyn SessionStore> = Arc::new(store(root));
+        let decoded = decode_audio(wav).unwrap();
+        let (_mode, tracks) = split_channels(&decoded, mono_channel);
+        let sources: Vec<AudioChannelSource> = tracks.into_iter().map(|t| t.source).collect();
+        transcribe_with(
+            store,
+            FakeCollector::new(),
+            TranscribeRequest {
+                input_path: wav.to_path_buf(),
+                title: Some("Bleed".into()),
+                tags: Vec::new(),
+                language: "pt-BR".into(),
+                mono_channel,
+                started_at: Utc::now(),
+            },
+            options,
+            energy_vads(&sources),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Arquivo estéreo de uma reunião sem fone: o remoto fala em 0,5–2,5 s e o mic só capta o
+    /// alto-falante (−24 dB, 20 ms depois).
+    fn echo_wav(root: &std::path::Path) -> PathBuf {
+        let rate = 48_000;
+        let right = burst(rate, 0.5, 2.5);
+        let delay = (rate / 50) as usize;
+        let left: Vec<f32> = (0..right.len())
+            .map(|i| {
+                let noise = if i % 2 == 0 { 3e-4 } else { -3e-4 };
+                noise
+                    + if i >= delay {
+                        0.06 * right[i - delay]
+                    } else {
+                        0.0
+                    }
+            })
+            .collect();
+        let mut right = right;
+        right.extend(std::iter::repeat_n(3e-4, rate as usize));
+        let mut left = left;
+        left.extend(std::iter::repeat_n(3e-4, rate as usize));
+        write_wav(&root.join("eco.wav"), rate, 2, &[left, right])
+    }
+
+    #[tokio::test]
+    async fn stereo_bleed_gate_drops_the_speaker_echo_on_the_mic() {
+        let root = tempfile::tempdir().unwrap();
+        let wav = echo_wav(root.path());
+        let out = transcribe_wav_with(
+            root.path(),
+            &wav,
+            AudioChannelSource::SystemAudio,
+            TranscribeOptions::default(),
+        )
+        .await;
+
+        assert_eq!(out.bleed_discarded, Some(1));
+        assert_eq!(out.segment_count, 1);
+        let txt = std::fs::read_to_string(&out.transcript_txt_path).unwrap();
+        assert!(txt.contains("Remoto:") && !txt.contains("Você:"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn stereo_without_the_bleed_gate_keeps_the_echo() {
+        let root = tempfile::tempdir().unwrap();
+        let wav = echo_wav(root.path());
+        let options = TranscribeOptions {
+            bleed_gate: None,
+            ..TranscribeOptions::default()
+        };
+        let out =
+            transcribe_wav_with(root.path(), &wav, AudioChannelSource::SystemAudio, options).await;
+
+        assert_eq!(out.bleed_discarded, None);
+        assert_eq!(out.segment_count, 2);
+    }
+
+    #[tokio::test]
+    async fn session_language_hint_follows_the_channel_language() {
+        let root = tempfile::tempdir().unwrap();
+        let options = TranscribeOptions {
+            language_remote: Some("en-US".into()),
+            ..TranscribeOptions::default()
+        };
+        let hint = |dir: &Path| {
+            let meta: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("metadata.json")).unwrap())
+                    .unwrap();
+            meta["language_hint"].as_str().map(str::to_string)
+        };
+
+        // Mono como "Remoto": a sessão leva o idioma remoto.
+        let mono = write_wav(
+            &root.path().join("m.wav"),
+            16_000,
+            1,
+            &[burst(16_000, 0.3, 1.5)],
+        );
+        let out = transcribe_wav_with(
+            root.path(),
+            &mono,
+            AudioChannelSource::SystemAudio,
+            options.clone(),
+        )
+        .await;
+        assert_eq!(hint(&out.session_dir).as_deref(), Some("en-US"));
+        assert_eq!(out.bleed_discarded, None, "mono: sem gate");
+
+        // Mono como "Você" e estéreo: o idioma do mic.
+        let out = transcribe_wav_with(
+            root.path(),
+            &mono,
+            AudioChannelSource::LocalMic,
+            options.clone(),
+        )
+        .await;
+        assert_eq!(hint(&out.session_dir).as_deref(), Some("pt-BR"));
+        let wav = echo_wav(root.path());
+        let out =
+            transcribe_wav_with(root.path(), &wav, AudioChannelSource::SystemAudio, options).await;
+        assert_eq!(hint(&out.session_dir).as_deref(), Some("pt-BR"));
     }
 
     #[tokio::test]

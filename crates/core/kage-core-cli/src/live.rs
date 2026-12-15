@@ -2,10 +2,10 @@
 //!
 //! Disponível com a feature `macos-live`.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 
+use crate::recording::{sessions_by_channel, ChannelLanguages};
 use kage_core_bus::AudioChannelSource;
 use kage_core_router::ProviderFailure;
 use kage_core_stt::apple::{self, AppleSpeechSession, LocaleStatus, SpeechAuthorization};
@@ -82,8 +82,21 @@ pub fn ensure_speech_ready(locale: &str) -> Result<(), String> {
     }
 }
 
+/// [`ensure_speech_ready`] para cada idioma distinto usado por estes canais (mic e sistema podem
+/// ter idiomas diferentes: `--lang` e `--lang-remote`).
+pub fn ensure_speech_ready_for(
+    languages: &ChannelLanguages,
+    channels: &[AudioChannelSource],
+) -> Result<(), String> {
+    languages
+        .distinct_for(channels)
+        .into_iter()
+        .try_for_each(ensure_speech_ready)
+}
+
 /// Fila única de reconhecimento Apple Speech para os canais pedidos (uma fala por vez: o
-/// `SFSpeechRecognizer` cancela tarefas concorrentes no mesmo processo).
+/// `SFSpeechRecognizer` cancela tarefas concorrentes no mesmo processo), com o mesmo idioma em
+/// todos os canais.
 ///
 /// `partials`: legendas parciais enquanto a pessoa fala (útil ao vivo, com `begin`/`push`/`end`);
 /// em lote (`submit`), só o final importa.
@@ -93,14 +106,25 @@ pub fn apple_sequential(
     partials: bool,
     output: Sender<SttStreamEvent>,
 ) -> Result<SequentialRecognizer, ProviderFailure> {
+    apple_sequential_by_channel(
+        &ChannelLanguages::uniform(locale),
+        channels,
+        partials,
+        output,
+    )
+}
+
+/// Como [`apple_sequential`], com uma sessão Apple Speech por canal no idioma desse canal.
+pub fn apple_sequential_by_channel(
+    languages: &ChannelLanguages,
+    channels: &[AudioChannelSource],
+    partials: bool,
+    output: Sender<SttStreamEvent>,
+) -> Result<SequentialRecognizer, ProviderFailure> {
     let (results_tx, results_rx) = channel();
-    let mut sessions = HashMap::new();
-    for &ch in channels {
-        sessions.insert(
-            ch,
-            AppleSpeechSession::new(locale, ch, &[], partials, results_tx.clone())?,
-        );
-    }
+    let sessions = sessions_by_channel(languages, channels, |locale, ch| {
+        AppleSpeechSession::new(locale, ch, &[], partials, results_tx.clone())
+    })?;
     Ok(SequentialRecognizer::spawn(sessions, results_rx, output))
 }
 

@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 use kage_core_audio::macos::MacProcessTapBackend;
 use kage_core_audio::{BackendEvent, BackendEventSink, CaptureConfig};
 use kage_core_bus::{AudioChannelSource, CaptureMode, CoreEvent, EventBus, SessionMetadata};
+use kage_core_cli::bleed::BleedGateConfig;
 use kage_core_cli::live;
-use kage_core_cli::recording::{self, ActiveRecording, Pumped, RecordingRequest, Transcription};
+use kage_core_cli::recording::{
+    self, ActiveRecording, ChannelLanguages, Pumped, RecordingRequest, Transcription,
+};
 use kage_core_storage::{SessionStore, SqliteSessionStore};
 use kage_core_vad::{VadConfig, VoiceActivityDetector};
 use tokio::signal::unix::{signal, SignalKind};
@@ -23,13 +26,15 @@ use crate::RecordArgs;
 
 /// Monta a transcrição ao vivo, ou explica por que ela ficou desligada (o áudio grava assim mesmo).
 fn transcription(
-    args: &RecordArgs,
     mode: CaptureMode,
+    languages: &ChannelLanguages,
+    bleed_gate: Option<BleedGateConfig>,
 ) -> Result<(Transcription, &'static str), String> {
-    live::ensure_speech_ready(&args.lang)?;
     let channels = recording::channels_for(mode);
+    // Cada idioma usado (mic e, no dual-track, o do sistema) precisa do modelo on-device.
+    live::ensure_speech_ready_for(languages, channels)?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let recognizer = live::apple_sequential(&args.lang, channels, true, tx)
+    let recognizer = live::apple_sequential_by_channel(languages, channels, true, tx)
         .map_err(|e| format!("Apple Speech: {e}"))?;
     let vad = VadConfig::meeting_default();
     let mut vad_name = "";
@@ -48,6 +53,7 @@ fn transcription(
             events: rx,
             vad,
             detectors,
+            bleed_gate,
         },
         vad_name,
     ))
@@ -152,10 +158,12 @@ pub async fn run(
     } else {
         CaptureMode::MeetingDualTrack
     };
+    let languages = ChannelLanguages::new(args.lang.clone(), args.lang_remote.clone());
+    let bleed_gate = BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?;
     let stt = if args.no_transcribe {
         None
     } else {
-        match transcription(&args, mode) {
+        match transcription(mode, &languages, bleed_gate) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("⚠ transcrição desligada: {e}\n  O áudio será gravado mesmo assim.");
@@ -177,7 +185,7 @@ pub async fn run(
         metadata: SessionMetadata {
             title: args.title.clone(),
             tags: args.tags.clone(),
-            language_hint: Some(args.lang.clone()),
+            language_hint: Some(languages.session_hint(recording::channels_for(mode))),
             ..SessionMetadata::default()
         },
         capture: CaptureConfig {
@@ -207,9 +215,19 @@ pub async fn run(
     if !json {
         let what = match (mode, vad_name) {
             (_, None) => "só áudio".to_string(),
-            (CaptureMode::MicOnly, Some(vad)) => format!("mic, {}, VAD {vad}", args.lang),
+            (CaptureMode::MicOnly, Some(vad)) => format!("mic, {}, VAD {vad}", languages.mic),
             (CaptureMode::MeetingDualTrack, Some(vad)) => {
-                format!("Você + Remoto, {}, VAD {vad}", args.lang)
+                let langs = if languages.mic == languages.remote {
+                    languages.mic.clone()
+                } else {
+                    format!("Você {} · Remoto {}", languages.mic, languages.remote)
+                };
+                let gate = if rec.is_bleed_gated() {
+                    "bleed gate ligado"
+                } else {
+                    "bleed gate desligado"
+                };
+                format!("Você + Remoto, {langs}, VAD {vad}, {gate}")
             }
         };
         println!(
@@ -271,6 +289,11 @@ pub async fn run(
                 "transcript_txt_path": f.transcript_txt_path,
                 "transcript_json_path": f.transcript_json_path,
                 "segments": outcome.segments_saved,
+                "languages": { "mic": languages.mic, "remote": languages.remote },
+                "bleed_gate": outcome.bleed_discarded.map(|n| serde_json::json!({
+                    "discarded": n,
+                    "ratio_threshold": bleed_gate.map(|g| g.ratio_threshold),
+                })),
                 "stt": outcome.stt.map(|s| serde_json::json!({
                     "submitted": s.submitted,
                     "finals": s.finals,
@@ -311,6 +334,9 @@ pub async fn run(
             stats.timeouts,
             stats.provider_errors
         );
+    }
+    if let Some(n) = outcome.bleed_discarded {
+        println!("  bleed gate: {n} falas do mic descartadas (eco do alto-falante)");
     }
     if let Some(i) = &outcome.ingest {
         if i.dropped_frames > 0 || i.gap_filled_ms > 0 {
