@@ -1,13 +1,28 @@
-//! Porta `LlmClient` (async) + mock para testes. O `kage-mod-summarizer` não faz rede: quem
-//! implementar a porta é o consumidor (CLI/app) usando `kage-core-router` / clientes BYOK.
+//! Porta `LlmClient` (async) + mock para testes. A implementação de produção é o
+//! [`RoutedLlmClient`](crate::routed::RoutedLlmClient), que chama o `ResilientRouter` com a cadeia
+//! de clientes BYOK do `kage-mod-llm`.
 
 use async_trait::async_trait;
+use kage_core_router::ProviderFailure;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum LlmError {
     #[error("erro do provedor LLM: {0}")]
     Provider(String),
+    /// Falha classificada pelo router (preserva `Auth`, `InvalidRequest`, `RateLimited`…).
+    #[error("falha do provedor LLM: {0}")]
+    Failure(ProviderFailure),
+}
+
+impl LlmError {
+    /// Converte para a taxonomia do router; erros sem classificação viram `Transient`.
+    pub fn into_provider_failure(self) -> ProviderFailure {
+        match self {
+            Self::Failure(failure) => failure,
+            Self::Provider(message) => ProviderFailure::Transient(message),
+        }
+    }
 }
 
 /// Cliente LLM genérico (injetado, mock nos testes).

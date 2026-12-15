@@ -1,11 +1,16 @@
 //! Módulo desacoplado de resumos: fusão (notas > transcrição > metadados), templates MiniJinja
 //! com frontmatter YAML (modo *strict undefined*) e map-reduce hierárquico (RFC 04 §3.2).
 //!
-//! A crate NÃO faz rede nem usa storage: a porta `LlmClient` é injetada (mock nos testes) e a
-//! fusão/renderização são lógica pura, com relógio injetável no `generated_at`.
+//! A fusão e a renderização são lógica pura, com relógio injetável no `generated_at`. O LLM entra
+//! pela porta `LlmClient`: em produção, o [`RoutedLlmClient`] roteia cada chamada pelo
+//! `ResilientRouter` com os clientes BYOK do `kage-mod-llm`; nos testes, um mock ou um servidor
+//! HTTP local. A gravação usa só a porta `SessionStore` do `kage-core-storage`
+//! ([`summarize_and_persist`]).
 
 pub mod generate;
 pub mod llm;
+pub mod persist;
+pub mod routed;
 pub mod templates;
 
 use async_trait::async_trait;
@@ -19,6 +24,8 @@ pub use generate::{
     FurnishedContext, CONTEXT_BUDGET_TOKENS,
 };
 pub use llm::{LlmClient, LlmError, MockLlm};
+pub use persist::{summarize_and_persist, PersistSummaryError, PersistedSummary};
+pub use routed::{ChatRouter, RoutedLlmClient};
 pub use templates::{builtin, parse_template, render, Template};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,9 +82,10 @@ impl SummarizerEngine for TemplateSummarizer {
             &request.transcript_text,
         );
         let now = || chrono::Utc::now();
+        // Preserva a classificação do router (`Auth`, `InvalidRequest`…) quando houver.
         let markdown = generate(&self.llm, &template, &ctx, &now)
             .await
-            .map_err(|e| ProviderFailure::Transient(e.to_string()))?;
+            .map_err(LlmError::into_provider_failure)?;
         Ok(SummaryOutput {
             markdown,
             provider_used: self.llm_provider_label(),

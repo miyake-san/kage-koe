@@ -2545,6 +2545,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kage-mod-llm"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "kage-core-bus",
+ "kage-core-router",
+ "kage-mod-llm",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "kage-mod-mcp"
 version = "0.1.0"
 dependencies = [
@@ -2579,6 +2594,8 @@ dependencies = [
  "chrono",
  "kage-core-bus",
  "kage-core-router",
+ "kage-core-storage",
+ "kage-mod-llm",
  "minijinja",
  "serde",
  "serde_json",
@@ -2586,6 +2603,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

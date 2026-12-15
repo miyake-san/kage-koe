@@ -1,0 +1,26 @@
+[package]
+name = "kage-mod-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Servidor HTTP local e cofre em memória para testes (sem rede real e sem Keychain).
+test-support = []
+
+[dependencies]
+async-trait.workspace = true
+kage-core-bus = { path = "../../core/kage-core-bus" }
+kage-core-router = { path = "../../core/kage-core-router" }
+# Cliente HTTP com rustls (RFC 07 §1.3), a mesma versão que o `kage-core-stt` já usa no grafo.
+# Sem a feature `json`: o corpo é serializado com `serde_json` e enviado como bytes.
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Os testes de integração (`tests/`) usam o servidor local e o cofre em memória.
+kage-mod-llm = { path = ".", features = ["test-support"] }
+tokio.workspace = true

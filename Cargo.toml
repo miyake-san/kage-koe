@@ -14,6 +14,7 @@ members = [
 
     # === ANEL EXTERNO: MÓDULOS DESACOPLADOS ===
     "crates/modules/kage-mod-summarizer",
+    "crates/modules/kage-mod-llm",
     "crates/modules/kage-mod-converter",
     "crates/modules/kage-mod-scheduler",
     "crates/modules/kage-mod-calendar",
