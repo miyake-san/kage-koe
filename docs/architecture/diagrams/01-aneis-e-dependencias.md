@@ -1,12 +1,12 @@
 # Diagrama 1: anéis e dependências entre as crates
 
-> Estado verificado em **2026-12-15**, sobre o commit `c2f35dc` (base do lote 4 da onda 2).
+> Estado verificado em **2026-12-15**, sobre o commit `3b31d09` (lote 4 da onda 2 integrado: T13, T14 e T17).
 > Tudo que aparece com a marca **(planejado)** não existe no workspace hoje.
 
 ## Fontes (conferidas, não de memória)
 
 - `Cargo.toml` da raiz (`[workspace].members` e `exclude`).
-- Os `Cargo.toml` de cada crate em `crates/core/*` e `crates/modules/*`, e `apps/desktop/src-tauri/Cargo.toml`.
+- Os `Cargo.toml` de cada crate em `crates/core/*`, `crates/modules/*` e `apps/cli`, e `apps/desktop/src-tauri/Cargo.toml`.
 - `cargo tree --workspace --offline -e normal --depth 1` (confirma as arestas normais).
 - `native/macos-bridge/Package.swift` e os `build.rs` de `kage-core-audio` e `kage-core-stt`.
 - `scripts/verify-boundaries.sh` (a regra que impede o Core de alcançar o Anel Externo).
@@ -28,12 +28,14 @@ flowchart LR
         vad["kage-core-vad"]
         router["kage-core-router"]
         stt["kage-core-stt"]
+        wstt["kage-worker-stt<br/>(binario worker, processo filho)"]
         diar["kage-core-diarization"]
         storage["kage-core-storage"]
         cli["kage-core-cli<br/>(binario kage-core)"]
     end
 
-    subgraph EXTERNO["Anel Externo: crates/modules/* e apps/desktop"]
+    subgraph EXTERNO["Anel Externo: crates/modules/*, apps/cli e apps/desktop"]
+        kagecli["apps/cli, pacote kage-cli<br/>(binario kage)"]
         summ["kage-mod-summarizer"]
         conv["kage-mod-converter"]
         sched["kage-mod-scheduler"]
@@ -50,7 +52,12 @@ flowchart LR
     stt --> bus
     stt --> router
     stt --> vad
+    stt --> wstt
+    wstt -.->|"dev-dependency: ciclo so de teste<br/>(testes de integracao usam o cliente)"| stt
+    wstt -.->|"dev-dependency"| bus
+    wstt -.->|"dev-dependency"| router
     storage --> bus
+    storage --> router
     cli --> audio
     cli --> bus
     cli --> storage
@@ -62,6 +69,8 @@ flowchart LR
     %% Anel Externo consumindo o Core (nunca o contrario)
     summ --> bus
     summ --> router
+    kagecli --> conv
+    sched --> bus
     sched -.->|"declarada, sem uso"| storage
     sched -.->|"declarada, sem uso"| conv
     voice -.->|"declarada, sem uso"| stt
@@ -73,7 +82,7 @@ flowchart LR
     desktop --> storage
 ```
 
-Folhas sem dependência interna: `kage-core-bus`, `kage-core-router`, `kage-core-diarization`, `kage-mod-converter`, `kage-mod-calendar`.
+Folhas sem dependência interna (em `[dependencies]`): `kage-core-bus`, `kage-core-router`, `kage-core-diarization`, `kage-worker-stt`, `kage-mod-converter`, `kage-mod-calendar`. O `kage-worker-stt` só cita crates `kage-core-*` em `[dev-dependencies]` (o ciclo com `kage-core-stt` existe apenas em teste; o Cargo o permite).
 
 ### O que o diagrama mostra (e que vale lembrar)
 
@@ -81,10 +90,14 @@ Folhas sem dependência interna: `kage-core-bus`, `kage-core-router`, `kage-core
 |---|---|
 | Nenhuma seta sai do Anel Interno para o Anel Externo. | Todos os `Cargo.toml` de `crates/core/*` só citam crates `kage-core-*`; `verify-boundaries.sh` bloqueia `kage-mod-*`, `tauri*`, `typst*`, `docx-rs`, `comrak`, `minijinja`, `axum` e `rmcp` na árvore transitiva do Core. |
 | `rusqlite` só entra por `kage-core-storage`. | `grep rusqlite` nos `Cargo.toml`: um único resultado. O `verify-boundaries.sh` repete a checagem. Módulos recebem o handle injetado. |
-| `kage-mod-scheduler` declara dependência de outro módulo (`kage-mod-converter`). | Permitido: a regra proíbe apenas Core → Módulos, não Módulo → Módulo. Hoje a aresta é só declarada: o lint `unused_dependencies` aponta `kage-core-storage` e `kage-mod-converter` como sem uso no scheduler (o `ArtifactHashStore` ainda é em memória). |
-| `kage-mod-dictation`, `kage-mod-voice-studio`, `kage-mod-mcp` e `kage-core-diarization` são cascas finas. | Cada `src/lib.rs` tem entre 23 e 55 linhas (tipos e traits); a lógica ainda não existe. Por isso 6 das setas do Anel Externo para o Core (todas tracejadas e rotuladas) são intenção, não uso. Só `dictation -> bus`, `summarizer -> bus/router` e `desktop -> bus/storage` (esta última não verificável pelo lint, pois a crate está fora do workspace) aparecem como contínuas. |
-| `kage-mod-calendar` e `kage-mod-converter` não dependem do Core. | Recebem dados por parâmetro (`.ics` local, `DocumentIr`). A integração acontece em quem os compõe (`apps/cli`, planejado). |
-| As setas para `kage-core-router` (de `kage-core-stt`, `kage-mod-summarizer` e `kage-core-cli`) usam só o tipo `ProviderFailure`. | `grep kage_core_router` no código: nenhum uso de `ResilientRouter` fora da própria crate do router. O Apple Speech do `record` hoje não passa pelo roteador. |
+| `kage-mod-scheduler` declara dependência de outro módulo (`kage-mod-converter`). | Permitido: a regra proíbe apenas Core → Módulos, não Módulo → Módulo. Hoje a aresta é só declarada: um `grep` por `kage_core_storage` e `kage_mod_converter` em `crates/modules/kage-mod-scheduler` não acha uso (o scheduler só consome a porta `ArtifactHashStore` do bus, com a versão em memória; quem injetar o `SqliteArtifactHashStore` é o chamador, ainda inexistente). A aresta `scheduler -> bus` passou a ser usada na T14 (`hash_store.rs` reexporta a porta; `error.rs` converte `ArtifactStoreError`). |
+| `kage-core-storage` agora depende de `kage-core-router`. | T14: `SqliteRouterJobQueue` implementa `kage_core_router::DurableJobQueue` (`router_jobs.rs`). É Core → Core, sem violar o invariante; o router continua sem depender de nada interno. Ver [diagrama 3](03-filas-de-jobs.md). |
+| O `ArtifactHashStore` mora em `kage-core-bus`; a implementação SQLite, em `kage-core-storage`. | `kage-core-bus/src/artifact_store.rs` define a porta; `kage-core-storage/src/artifact_hashes.rs` define `SqliteArtifactHashStore` (tabela `export_artifact_hashes`, migração `core_storage` v3). O storage não depende do scheduler. |
+| `kage-worker-stt` é uma crate do Core e `kage-core-stt` depende dela. | `kage-core-stt/Cargo.toml` declara `kage-worker-stt` (só o protocolo IPC; o `whisper-rs` fica atrás da feature `whisper` do worker, desligada por padrão). O cliente (`WhisperWorkerProvider`, `whisper_worker.rs`) sobe o binário `kage-worker-stt` como processo filho. Nenhum binário (`kage-core record`/`transcribe`) liga esse provedor hoje: `grep WhisperWorkerProvider` só acha a própria crate e os testes do worker. `AGENTS.md` §2 ainda não lista `kage-worker-stt` entre as crates do Core. |
+| `kage-mod-dictation`, `kage-mod-voice-studio`, `kage-mod-mcp` e `kage-core-diarization` são cascas finas. | Cada `src/lib.rs` tem entre 23 e 55 linhas (tipos e traits); a lógica ainda não existe. Por isso 6 das setas do Anel Externo para o Core (todas tracejadas e rotuladas) são intenção, não uso. Só `dictation -> bus`, `scheduler -> bus`, `summarizer -> bus/router` e `desktop -> bus/storage` (esta última não verificável pelo lint, pois a crate está fora do workspace) aparecem como contínuas. |
+| `kage-mod-calendar` e `kage-mod-converter` não dependem do Core. | Recebem dados por parâmetro (`.ics` local, `DocumentIr`). Quem compõe o conversor é o `apps/cli`; o calendário ainda não é composto por ninguém. |
+| `apps/cli` (pacote `kage-cli`, binário `kage`) existe e só depende de `kage-mod-converter` (mais `clap` e `thiserror`). | `apps/cli/Cargo.toml` e `cargo tree --workspace --offline -e normal --depth 1`. O único subcomando é `kage convert` (`apps/cli/src/main.rs`). Não depende de nenhuma crate `kage-core-*`; o `Cargo.toml` registra que os comandos que leem sessões (e, com eles, o `kage-core-storage`) vêm depois. |
+| As setas para `kage-core-router` (de `kage-core-stt`, `kage-mod-summarizer` e `kage-core-cli`) usam só o tipo `ProviderFailure`. A de `kage-core-storage` usa `DurableJobQueue` e os tipos de job. | `grep kage_core_router` no código: nenhum uso de `ResilientRouter` fora da própria crate do router. O Apple Speech do `record` hoje não passa pelo roteador. |
 | `apps/desktop/src-tauri` está em `exclude` do workspace. | `Cargo.toml` da raiz. Só declara `kage-core-bus`, `kage-core-storage`, `tauri`, `serde*`. Não entra em `cargo test --workspace`. |
 
 ## Ponte Swift (macOS)
@@ -129,7 +142,13 @@ Estes nomes aparecem em ADR/RFC/fichas, mas **não há crate no workspace hoje**
 
 | Item | De onde vem | Observação |
 |---|---|---|
-| `apps/cli` (binário `kage`) | ADR-0004, RFC 07 §1.2.4 | Anel Externo; comporia `kage-core-*` + `kage-mod-*` (`convert`, `summarize`, `run-scheduled-exports`…). |
-| `kage-mod-llm` | decisão do mantenedor em 2026-12-15 (`tarefas.md`) | Crate dos clientes LLM. |
-| `kage-worker-stt` | ficha da T17 | Worker encerrável para o Whisper. Em andamento no lote 4; ainda não integrado na base deste diagrama. |
-| `ArtifactHashStore` no `kage-core-bus` | decisão de 2026-12-15 (opção a), ficha da T14 | Hoje o scheduler guarda o hash em memória. |
+| `kage-mod-llm` | decisão do mantenedor em 2026-12-15 (`tarefas.md`, T15, lote 5) | Crate nova em `crates/modules/kage-mod-llm` (Anel Externo) com os clientes LLM BYOK. |
+| Motor de workflows | RFC 08, `tarefas.md` (onda 3) | Anel Externo; o Core não conhece workflows. Fora da onda 2. Sem ele, também não existem as tabelas `export_jobs`/`export_runs`/`workflows`. |
+
+Já existem, mas só em parte (o que falta continua **planejado**):
+
+| Item | O que existe | O que ainda é planejado |
+|---|---|---|
+| `apps/cli` (binário `kage`) | Crate e subcomando `kage convert` (T13), com dependência só de `kage-mod-converter`. | Os subcomandos `summarize`, `schedule`, `run-scheduled-exports` e os que leem sessões (e, com eles, a dependência de `kage-core-storage` e de outros `kage-mod-*`). |
+| `kage-worker-stt` | Crate, binário, protocolo IPC, `FakeEngine` e cliente `WhisperWorkerProvider` em `kage-core-stt` (T17). O motor Whisper real fica atrás da feature `whisper`, desligada por padrão. | Ligar o provedor ao `record`/`transcribe`; Parakeet (a doc do crate cita "depois Parakeet"). |
+| `ArtifactHashStore` | Porta em `kage-core-bus` e `SqliteArtifactHashStore` em `kage-core-storage` (T14). | Injetar o armazém SQLite no agendador: hoje o scheduler só tem a versão em memória e nenhum chamador de produção. |

@@ -1,6 +1,7 @@
 # Diagrama 2: fluxo anti-perda do áudio (captura, disco, FLAC, STT, storage)
 
-> Estado verificado em **2026-12-15**, sobre o commit `c2f35dc`. O que não existe no código aparece marcado **(planejado)**.
+> Estado verificado em **2026-12-15**, sobre o commit `3b31d09`. O que não existe no código aparece marcado **(planejado)**.
+> Entre `c2f35dc` e `3b31d09` (T13, T14, T17) nenhum arquivo citado nas fontes abaixo mudou (`git diff --stat` sem alterações em `kage-core-audio`, `kage-core-cli`, `kage-core-vad`, `session_store.rs`, `pipeline_jobs.rs`, `recovery.rs`), então o fluxo continua o mesmo.
 
 ## Fontes (lidas, não de memória)
 
