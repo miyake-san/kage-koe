@@ -40,7 +40,9 @@ fn provider(
     let mut config = WhisperWorkerConfig::new(worker_binary(), model.path());
     config.engine = "fake".to_string();
     config.idle_shutdown = idle;
-    config.request_timeout = request_timeout;
+    // Prazo fixo nos testes (fator 0): o proporcional à duração do áudio tem teste próprio.
+    config.request_timeout_base = request_timeout;
+    config.request_timeout_factor = 0.0;
     config.init_timeout = Duration::from_secs(20);
     config.terminate_grace = Duration::from_millis(500);
     config.extra_args = extra.iter().map(OsString::from).collect();
@@ -69,7 +71,8 @@ async fn ciclo_spawn_inferencia_ocioso_encerrado_e_respawn_transparente() {
     let model = NamedTempFile::new().unwrap();
     let provider = provider(
         &model,
-        Some(Duration::from_millis(400)),
+        // Folga larga: sob carga o `is_worker_running` logo após o 1º pedido não pode ver a saída.
+        Some(Duration::from_millis(1_800)),
         Duration::from_secs(20),
         &[],
     );
@@ -104,7 +107,7 @@ async fn ciclo_spawn_inferencia_ocioso_encerrado_e_respawn_transparente() {
     }
     assert!(exited, "o worker deveria encerrar por ociosidade");
     assert!(
-        start.elapsed() >= Duration::from_millis(200),
+        start.elapsed() >= Duration::from_millis(1_000),
         "não pode sair antes do prazo de ociosidade"
     );
     assert!(wait_gone(first_pid, Duration::from_secs(5)).await);
@@ -189,10 +192,12 @@ async fn modelo_ausente_e_falha_fatal_tipada() {
 
     let result = provider.transcribe(&request(10)).await;
     match result {
-        Err(ProviderFailure::Auth(message)) => {
+        // Fatal do worker vira Transient (não Auth: não pode abrir o circuito por minutos).
+        Err(ProviderFailure::Transient(message)) => {
+            assert!(message.contains("modelo Whisper indisponível"), "{message}");
             assert!(message.contains("modelo não encontrado"), "{message}");
         }
-        other => panic!("esperava falha fatal (Auth), veio {other:?}"),
+        other => panic!("esperava Transient com mensagem clara, veio {other:?}"),
     }
     assert!(
         !provider.is_worker_running().await,

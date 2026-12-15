@@ -10,7 +10,8 @@
 //!    sair no exato instante do envio, o cliente refaz o pedido uma vez num worker novo.
 //! 4. **Falhas:** timeout por pedido, morte do processo, quadro corrompido ou resposta fora de ordem
 //!    matam o filho (SIGTERM e, passada a tolerância, SIGKILL) e viram [`ProviderFailure`]:
-//!    retentável (`Transient`) ou fatal (`Auth`, ver [`WorkerError`]) para o `ResilientRouter`.
+//!    `Transient` (ou `Auth` só para o binário do worker inexistente, ver [`WorkerError`]) para o
+//!    `ResilientRouter`.
 //! 5. **`Drop`:** o filho nunca fica órfão. O `Drop` manda SIGTERM e uma thread curta escala para
 //!    SIGKILL se necessário.
 //!
@@ -114,8 +115,13 @@ pub struct WhisperWorkerConfig {
     /// Tempo máximo para carregar o modelo (`Init` → `Ready`). O primeiro carregamento com CoreML
     /// compila o encoder e pode levar minutos.
     pub init_timeout: Duration,
-    /// Tempo máximo por pedido de transcrição. Estourou: o worker é morto.
-    pub request_timeout: Duration,
+    /// Parte fixa do prazo por pedido de transcrição (ver [`WhisperWorkerConfig::request_deadline`]).
+    pub request_timeout_base: Duration,
+    /// Parte proporcional: segundos de prazo por segundo de áudio (duração real do PCM). Whisper
+    /// large em CPU lenta pode ficar perto de 1x; o padrão 2,0 dá folga. `0.0` = prazo fixo.
+    pub request_timeout_factor: f64,
+    /// Teto do prazo por pedido, qualquer que seja a duração do áudio.
+    pub request_timeout_max: Duration,
     /// Espera entre SIGTERM e SIGKILL.
     pub terminate_grace: Duration,
     /// Valor de `--engine` (`"whisper"`; `"fake"` nos testes).
@@ -132,11 +138,27 @@ impl WhisperWorkerConfig {
             language: None,
             idle_shutdown: Some(Duration::from_secs(90)),
             init_timeout: Duration::from_secs(300),
-            request_timeout: Duration::from_secs(120),
+            request_timeout_base: Duration::from_secs(30),
+            request_timeout_factor: 2.0,
+            request_timeout_max: Duration::from_secs(3_600),
             terminate_grace: Duration::from_secs(2),
             engine: ENGINE_WHISPER.to_string(),
             extra_args: Vec::new(),
         }
+    }
+
+    /// Prazo de um pedido: `base + duração_do_áudio × fator`, limitado a `request_timeout_max`.
+    /// Estourou: o worker é morto. Fator negativo ou não finito conta como 0.
+    pub fn request_deadline(&self, audio: Duration) -> Duration {
+        let factor = if self.request_timeout_factor.is_finite() {
+            self.request_timeout_factor.max(0.0)
+        } else {
+            0.0
+        };
+        let max = self.request_timeout_max;
+        // `try_from_secs_f64` evita pânico com valores gigantes; acima do teto vale o teto.
+        let scaled = Duration::try_from_secs_f64(audio.as_secs_f64() * factor).unwrap_or(max);
+        self.request_timeout_base.saturating_add(scaled).min(max)
     }
 
     /// Monta a configuração a partir de uma entrada do catálogo (`<models_dir>/<id>/<arquivo>`).
@@ -158,8 +180,9 @@ impl WhisperWorkerConfig {
 ///
 /// | Erro | `ProviderFailure` | Razão |
 /// |---|---|---|
-/// | `Disconnected`, `Timeout`, `Protocol`, `Unexpected`, `Io`, `Reported(Retryable)` | `Transient` | o roteador repete com *backoff* ou faz failover |
-/// | `Spawn` (binário ausente ou sem permissão), `Reported(Fatal)` | `Auth` | fatal: repetir não ajuda; é a variante que abre o circuito por mais tempo e faz failover (ver "Desvios" do relatório da T17) |
+/// | `Disconnected`, `Timeout`, `Protocol`, `Unexpected`, `Io`, `Reported(Retryable)`, `Spawn` (exceto `NotFound`) | `Transient` | o roteador repete com *backoff* ou faz failover |
+/// | `Reported(Fatal)` (modelo ausente, Metal/OOM no `Init`, quadro inválido) | `Transient` com mensagem clara | pode ser pontual (OOM, Metal); `Auth` abriria o circuito por minutos e diria "credencial inválida". Limitação: o ideal seria uma variante `Unavailable` no router |
+/// | `Spawn` com `NotFound` (binário do worker inexistente) | `Auth` | instalação quebrada: repetir não adianta; `Auth` é a variante de cooldown longo com failover, a mais próxima de "indisponível até alguém agir" |
 /// | `Reported(InvalidRequest)` | `InvalidRequest` | o pedido é que está errado; nenhum outro provedor o aceitaria |
 #[derive(Debug, Error)]
 pub enum WorkerError {
@@ -195,18 +218,18 @@ impl From<WorkerError> for ProviderFailure {
     fn from(error: WorkerError) -> Self {
         let message = error.to_string();
         match error {
-            WorkerError::Spawn { source, .. }
-                if matches!(
-                    source.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                ProviderFailure::Auth(format!("worker indisponível (fatal): {message}"))
+            // Único caso `Auth`: o binário do worker não existe (instalação quebrada). Não é
+            // credencial, mas é a variante do router com cooldown longo e failover imediato.
+            WorkerError::Spawn { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                ProviderFailure::Auth(format!("worker indisponível: {message}"))
             }
             WorkerError::Reported {
                 kind: ErrorKind::Fatal,
-                ..
-            } => ProviderFailure::Auth(format!("worker indisponível (fatal): {message}")),
+                message,
+            } => ProviderFailure::Transient(format!(
+                "modelo Whisper indisponível: {message}; rode `kage-core models download <id>` \
+                 e confira a RAM/Metal"
+            )),
             WorkerError::Reported {
                 kind: ErrorKind::InvalidRequest,
                 ..
@@ -214,6 +237,12 @@ impl From<WorkerError> for ProviderFailure {
             _ => ProviderFailure::Transient(message),
         }
     }
+}
+
+/// `--idle-shutdown-ms` do worker: 0 significa "nunca", então um prazo menor que 1 ms (inclusive
+/// `Duration::ZERO`) é arredondado para 1 ms em vez de desligar a ociosidade sem querer.
+fn idle_shutdown_arg_ms(idle: Duration) -> u64 {
+    u64::try_from(idle.as_millis()).unwrap_or(u64::MAX).max(1)
 }
 
 /// Erros de pipe quebrado viram `Disconnected` (o worker morreu); o resto é `Io`.
@@ -270,7 +299,7 @@ impl WorkerProcess {
         if let Some(idle) = config.idle_shutdown {
             command
                 .arg("--idle-shutdown-ms")
-                .arg(idle.as_millis().to_string());
+                .arg(idle_shutdown_arg_ms(idle).to_string());
         }
         command
             .args(&config.extra_args)
@@ -504,8 +533,9 @@ impl WhisperWorkerProvider {
             *slot = None;
             return Ok(false);
         }
+        let ping_timeout = self.config.request_timeout_base;
         let outcome = timeout(
-            self.config.request_timeout,
+            ping_timeout,
             round_trip(&mut worker.stdin, &mut worker.stdout, &Message::Ping),
         )
         .await;
@@ -524,8 +554,28 @@ impl WhisperWorkerProvider {
             }
             Err(_) => {
                 *slot = None;
-                Err(WorkerError::Timeout(self.config.request_timeout))
+                Err(WorkerError::Timeout(ping_timeout))
             }
+        }
+    }
+
+    /// Converte o erro em `ProviderFailure`; para falha fatal do modelo, nomeia o id do catálogo
+    /// (a pasta do modelo é `<models_dir>/<id>/`) na dica de reparo.
+    fn failure_from(&self, error: WorkerError) -> ProviderFailure {
+        let failure = ProviderFailure::from(error);
+        let model_id = self
+            .config
+            .model_path
+            .parent()
+            .and_then(Path::file_name)
+            .map(|id| id.to_string_lossy().into_owned());
+        match (failure, model_id) {
+            (ProviderFailure::Transient(message), Some(id))
+                if message.starts_with("modelo Whisper indisponível") =>
+            {
+                ProviderFailure::Transient(message.replace("<id>", &id))
+            }
+            (failure, _) => failure,
         }
     }
 
@@ -543,12 +593,13 @@ impl WhisperWorkerProvider {
             pcm_f32: request.pcm_samples.clone(),
         });
         worker.in_flight = true;
+        let deadline = self.config.request_deadline(audio_duration(request));
         let outcome = timeout(
-            self.config.request_timeout,
+            deadline,
             round_trip(&mut worker.stdin, &mut worker.stdout, &message),
         )
         .await
-        .map_err(|_| WorkerError::Timeout(self.config.request_timeout))
+        .map_err(|_| WorkerError::Timeout(deadline))
         .and_then(|reply| reply);
 
         let result = match outcome {
@@ -617,6 +668,14 @@ impl WhisperWorkerProvider {
     }
 }
 
+/// Duração real do áudio do pedido.
+fn audio_duration(request: &SttRequest) -> Duration {
+    if request.sample_rate_hz == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64(request.pcm_samples.len() as f64 / f64::from(request.sample_rate_hz))
+}
+
 /// Recusa o que o worker não conseguiria processar, sem gastar um spawn.
 fn validate_request(request: &SttRequest) -> Result<(), ProviderFailure> {
     if request.sample_rate_hz == 0 {
@@ -657,7 +716,10 @@ impl SttProvider for WhisperWorkerProvider {
         request: &SttRequest,
     ) -> Result<Vec<TranscriptSegment>, ProviderFailure> {
         validate_request(request)?;
-        let segments = self.run(request).await.map_err(ProviderFailure::from)?;
+        let segments = self
+            .run(request)
+            .await
+            .map_err(|error| self.failure_from(error))?;
         Ok(segments
             .into_iter()
             .map(|segment| TranscriptSegment {
@@ -819,27 +881,38 @@ mod tests {
                 path: "/x".to_string(),
                 source: io::Error::other("fork falhou"),
             },
+            WorkerError::Spawn {
+                path: "/x".to_string(),
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            },
         ] {
             assert!(
                 matches!(fail(error), ProviderFailure::Transient(_)),
                 "deveria ser Transient"
             );
         }
-        // Fatais.
-        for error in [
-            WorkerError::Reported {
-                kind: ErrorKind::Fatal,
-                message: "modelo corrompido".to_string(),
-            },
-            WorkerError::Spawn {
-                path: "/x".to_string(),
-                source: io::Error::from(io::ErrorKind::NotFound),
-            },
-        ] {
-            let failure = fail(error);
-            assert!(matches!(failure, ProviderFailure::Auth(_)), "{failure:?}");
-            assert!(failure.should_failover(), "fatal deve permitir failover");
+        // Fatal do worker (modelo ausente, Metal/OOM no Init): Transient com mensagem clara, nunca
+        // Auth (que abriria o circuito por minutos e diria "credencial inválida").
+        let fatal = fail(WorkerError::Reported {
+            kind: ErrorKind::Fatal,
+            message: "modelo corrompido".to_string(),
+        });
+        match &fatal {
+            ProviderFailure::Transient(message) => {
+                assert!(message.contains("modelo Whisper indisponível"), "{message}");
+                assert!(message.contains("modelo corrompido"), "{message}");
+                assert!(message.contains("kage-core models download"), "{message}");
+            }
+            other => panic!("Fatal deveria virar Transient, veio {other:?}"),
         }
+        assert!(fatal.should_failover());
+        // Único Auth: binário do worker inexistente.
+        let missing = fail(WorkerError::Spawn {
+            path: "/x".to_string(),
+            source: io::Error::from(io::ErrorKind::NotFound),
+        });
+        assert!(matches!(missing, ProviderFailure::Auth(_)), "{missing:?}");
+        assert!(missing.should_failover());
         // Pedido inválido: sem failover.
         let invalid = fail(WorkerError::Reported {
             kind: ErrorKind::InvalidRequest,
@@ -847,6 +920,87 @@ mod tests {
         });
         assert!(matches!(invalid, ProviderFailure::InvalidRequest(_)));
         assert!(!invalid.should_failover());
+    }
+
+    #[test]
+    fn dica_de_reparo_nomeia_o_id_do_modelo_do_catalogo() {
+        let provider = WhisperWorkerProvider::new(WhisperWorkerConfig::new(
+            "/bin/w",
+            "/models/whisper-tiny/ggml-tiny.bin",
+        ));
+        let failure = provider.failure_from(WorkerError::Reported {
+            kind: ErrorKind::Fatal,
+            message: "modelo não encontrado".to_string(),
+        });
+        match failure {
+            ProviderFailure::Transient(message) => {
+                assert!(
+                    message.contains("kage-core models download whisper-tiny"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn prazo_do_pedido_cresce_com_a_duracao_do_audio_e_respeita_o_teto() {
+        let config = WhisperWorkerConfig::new("/x", "/y");
+        assert_eq!(config.request_timeout_base, Duration::from_secs(30));
+        assert_eq!(config.request_timeout_factor, 2.0);
+        let short = config.request_deadline(Duration::from_secs(5));
+        let long = config.request_deadline(Duration::from_secs(600));
+        assert_eq!(short, Duration::from_secs(40)); // 30 + 5 × 2
+        assert_eq!(long, Duration::from_secs(1_230)); // 30 + 600 × 2
+        assert!(long > short);
+        // Teto configurável.
+        let mut capped = config.clone();
+        capped.request_timeout_max = Duration::from_secs(300);
+        assert_eq!(
+            capped.request_deadline(Duration::from_secs(600)),
+            Duration::from_secs(300)
+        );
+        // Fator 0 = prazo fixo; fator inválido conta como 0; valor gigante não entra em pânico.
+        let mut fixed = config.clone();
+        fixed.request_timeout_factor = 0.0;
+        assert_eq!(
+            fixed.request_deadline(Duration::from_secs(600)),
+            Duration::from_secs(30)
+        );
+        for bad in [f64::NAN, f64::INFINITY, -3.0] {
+            fixed.request_timeout_factor = bad;
+            assert_eq!(
+                fixed.request_deadline(Duration::from_secs(600)),
+                Duration::from_secs(30),
+                "fator {bad}"
+            );
+        }
+        fixed.request_timeout_factor = 1e300;
+        assert_eq!(
+            fixed.request_deadline(Duration::from_secs(600)),
+            fixed.request_timeout_max
+        );
+    }
+
+    #[test]
+    fn duracao_do_audio_vem_do_pcm_e_da_taxa() {
+        let request = SttRequest {
+            session_id: uuid::Uuid::new_v4(),
+            channel: kage_core_bus::AudioChannelSource::LocalMic,
+            sample_rate_hz: 16_000,
+            pcm_samples: vec![0.0; 32_000],
+            language_hint: None,
+            hotwords: vec![],
+        };
+        assert_eq!(audio_duration(&request), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn ociosidade_menor_que_1ms_nunca_vira_zero_que_significa_nunca() {
+        assert_eq!(idle_shutdown_arg_ms(Duration::ZERO), 1);
+        assert_eq!(idle_shutdown_arg_ms(Duration::from_micros(500)), 1);
+        assert_eq!(idle_shutdown_arg_ms(Duration::from_millis(1)), 1);
+        assert_eq!(idle_shutdown_arg_ms(Duration::from_secs(90)), 90_000);
     }
 
     #[tokio::test]
