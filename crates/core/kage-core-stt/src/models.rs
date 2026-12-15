@@ -79,28 +79,74 @@ pub trait ModelManager: Send + Sync {
 /// - `silero-vad-v5`: fonte oficial `snakers4/silero-vad` (o SHA-256 é o do
 ///   `scripts/fetch-vad-assets.sh`, que usa trust-on-first-use gravando `<arquivo>.sha256`; por
 ///   isso o campo vem `None` aqui e é capturado/verificado na primeira execução).
-/// - **Whisper fica fora** por enquanto: não há SHA-256 de fonte oficial verificável sem uma
-///   etapa de download/pin na máquina; o mantenedor decide quando fixar (pendência no MEMORY.md).
+/// - `whisper-large-v3-turbo-q5_0` e `whisper-tiny` (T17): fonte oficial
+///   `ggerganov/whisper.cpp` no Hugging Face (`resolve/main/<arquivo>`). O SHA-256 e o tamanho
+///   foram fixados pelo mantenedor em 2026-12-15 a partir dos ponteiros Git LFS do repositório
+///   (conferidos com a página `blob`); nenhum binário foi baixado para isso. Diferente do silero,
+///   o Whisper **nunca** entra sem SHA-256: `whisper_worker::validate_whisper_entry` recusa.
+///   `languages = ["multilingual"]` indica o modelo multilíngue (não os `.en`).
 pub fn embedded_catalog() -> Vec<ModelCatalogEntry> {
-    vec![ModelCatalogEntry {
-        id: "silero-vad-v5".to_string(),
-        engine: "silero".to_string(),
-        version: "5".to_string(),
-        quantization: "fp32".to_string(),
-        languages: vec![],
-        license: "MIT".to_string(),
-        min_ram_mb: 200,
-        artifacts: vec![ModelArtifactSpec {
-            filename: "silero_vad.onnx".to_string(),
-            url: "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
-                .to_string(),
-            // TOFU: SHA e tamanho fixados a partir do scripts/fetch-vad-assets.sh na primeira
-            // execução (Content-Length no download; SHA gravado em <file>.sha256).
-            sha256: None,
-            size_bytes: 0,
-            unpack_zip: false,
-        }],
-    }]
+    vec![
+        ModelCatalogEntry {
+            id: "silero-vad-v5".to_string(),
+            engine: "silero".to_string(),
+            version: "5".to_string(),
+            quantization: "fp32".to_string(),
+            languages: vec![],
+            license: "MIT".to_string(),
+            min_ram_mb: 200,
+            artifacts: vec![ModelArtifactSpec {
+                filename: "silero_vad.onnx".to_string(),
+                url: "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+                    .to_string(),
+                // TOFU: SHA e tamanho fixados a partir do scripts/fetch-vad-assets.sh na primeira
+                // execução (Content-Length no download; SHA gravado em <file>.sha256).
+                sha256: None,
+                size_bytes: 0,
+                unpack_zip: false,
+            }],
+        },
+        ModelCatalogEntry {
+            id: "whisper-large-v3-turbo-q5_0".to_string(),
+            engine: "whisper".to_string(),
+            version: "large-v3-turbo".to_string(),
+            quantization: "q5_0".to_string(),
+            languages: vec!["multilingual".to_string()],
+            license: "MIT".to_string(),
+            // ~574 MB de pesos + buffers/KV cache; a RFC 02 §4.2 estima ~1,5 GB residentes.
+            min_ram_mb: 2048,
+            artifacts: vec![ModelArtifactSpec {
+                filename: "ggml-large-v3-turbo-q5_0.bin".to_string(),
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+                    .to_string(),
+                sha256: Some(
+                    "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2".to_string(),
+                ),
+                size_bytes: 574_041_195,
+                unpack_zip: false,
+            }],
+        },
+        ModelCatalogEntry {
+            id: "whisper-tiny".to_string(),
+            engine: "whisper".to_string(),
+            version: "tiny".to_string(),
+            quantization: "f16".to_string(),
+            languages: vec!["multilingual".to_string()],
+            license: "MIT".to_string(),
+            // Modelo de testes rápidos (~78 MB de pesos).
+            min_ram_mb: 512,
+            artifacts: vec![ModelArtifactSpec {
+                filename: "ggml-tiny.bin".to_string(),
+                url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin"
+                    .to_string(),
+                sha256: Some(
+                    "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21".to_string(),
+                ),
+                size_bytes: 77_691_713,
+                unpack_zip: false,
+            }],
+        },
+    ]
 }
 
 /// Cataloga por id.

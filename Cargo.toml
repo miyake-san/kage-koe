@@ -7,6 +7,7 @@ members = [
     "crates/core/kage-core-vad",
     "crates/core/kage-core-router",
     "crates/core/kage-core-stt",
+    "crates/core/kage-worker-stt",
     "crates/core/kage-core-diarization",
     "crates/core/kage-core-storage",
     "crates/core/kage-core-cli",

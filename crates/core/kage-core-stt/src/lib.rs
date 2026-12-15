@@ -10,6 +10,11 @@ pub mod apple;
 pub mod models;
 pub mod sequential;
 pub mod streaming;
+pub mod whisper_worker;
+
+pub use whisper_worker::{
+    WhisperConfigError, WhisperWorkerConfig, WhisperWorkerProvider, WorkerError,
+};
 
 #[cfg(feature = "model-download")]
 pub use models::HttpModelManager;
