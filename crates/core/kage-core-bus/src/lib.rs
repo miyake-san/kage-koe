@@ -7,6 +7,10 @@
 //! Contrato consolidado na RFC 07 §2.3: os 5 variantes originais de [`CoreEvent`]
 //! mantêm assinatura idêntica; as extensões são estritamente aditivas.
 
+pub mod artifact_store;
+
+pub use artifact_store::{ArtifactHashStore, ArtifactKey, ArtifactRecord, ArtifactStoreError};
+
 use std::path::PathBuf;
 
 use async_trait::async_trait;

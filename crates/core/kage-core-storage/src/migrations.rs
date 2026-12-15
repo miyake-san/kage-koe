@@ -28,6 +28,11 @@ pub const CORE_MIGRATIONS: &[Migration] = &[
         name: "router_pipeline_summaries",
         sql: include_str!("../migrations/core_storage/0002_router_pipeline_summaries.sql"),
     },
+    Migration {
+        version: 3,
+        name: "export_artifact_hashes",
+        sql: include_str!("../migrations/core_storage/0003_export_artifact_hashes.sql"),
+    },
 ];
 
 const BOOTSTRAP_SQL: &str = "
@@ -82,21 +87,60 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         assert_eq!(
             apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
-            2
+            3
         );
         assert_eq!(
             apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
             0
         );
 
+        // A v3 (T14) acrescenta `export_artifact_hashes`: 7 tabelas da v1/v2 + 1 = 8.
         let tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sessions','transcript_segments','sessions_fts','transcript_fts','router_jobs','pipeline_jobs','summaries')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sessions','transcript_segments','sessions_fts','transcript_fts','router_jobs','pipeline_jobs','summaries','export_artifact_hashes')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 7);
+        assert_eq!(tables, 8);
+    }
+
+    #[test]
+    fn v3_migration_applies_after_v2_preserving_data_and_is_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Banco "antigo": só v1 e v2, com uma fila de router já populada.
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, &CORE_MIGRATIONS[..2]).unwrap(),
+            2
+        );
+        conn.execute(
+            "INSERT INTO router_jobs (id, domain, idempotency_key, privacy_profile, payload_ref_json,
+                status, next_attempt_at_ms, created_at_ms, updated_at_ms)
+             VALUES ('j1', 'llm', 'k1', 'hybrid_with_local_fallback', '{}', 'pending', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            1
+        );
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            0
+        );
+        let jobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM router_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs, 1, "dados da v2 preservados na migração para a v3");
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE component = ?1 AND name = ?2",
+                params![CORE_COMPONENT, "export_artifact_hashes"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 3);
     }
 
     #[test]
@@ -119,7 +163,7 @@ mod tests {
 
         // Aplica a v2 em cima: dados da v1 não podem ser perdidos.
         assert_eq!(
-            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            apply_component(&mut conn, CORE_COMPONENT, &CORE_MIGRATIONS[..2]).unwrap(),
             1
         );
         let preserved: i64 = conn
@@ -132,9 +176,9 @@ mod tests {
             "dados da v1 preservados na migração para a v2"
         );
 
-        // Idempotente: rodar de novo não faz nada nem duplica linhas.
+        // Idempotente: rodar de novo (até a v2) não faz nada nem duplica linhas.
         assert_eq!(
-            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            apply_component(&mut conn, CORE_COMPONENT, &CORE_MIGRATIONS[..2]).unwrap(),
             0
         );
         let version: i64 = conn
@@ -169,6 +213,7 @@ mod tests {
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(rows, 3);
+        // 3 migrações do `core_storage` (v1–v3) + 1 do `mod_demo`.
+        assert_eq!(rows, 4);
     }
 }

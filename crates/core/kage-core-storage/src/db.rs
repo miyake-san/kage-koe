@@ -105,6 +105,36 @@ impl Database {
             .map_err(|e| StorageError::Database(format!("leitor SQLite abortado: {e}")))?
     }
 
+    /// Versão **bloqueante** de [`Database::write`], para portas síncronas (como
+    /// `ArtifactHashStore`) que não podem ser `async`.
+    ///
+    /// Use fora de um runtime tokio ou de dentro de `tokio::task::spawn_blocking`. Chamar direto
+    /// de uma tarefa `async` entra em pânico (regra do `tokio::sync::mpsc::Sender::blocking_send`).
+    pub fn write_blocking<T, F>(&self, f: F) -> Result<T, StorageError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.writer
+            .blocking_send(Box::new(move |conn| {
+                let _ = reply_tx.send(f(conn));
+            }))
+            .map_err(|_| StorageError::Database("ator escritor SQLite encerrado".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| StorageError::Database("job de escrita SQLite abortado (pânico)".into()))?
+    }
+
+    /// Versão **bloqueante** de [`Database::read`] (mesmas restrições de
+    /// [`Database::write_blocking`]; aqui só bloqueia na conexão do pool, sem canal).
+    pub fn read_blocking<T, F>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError>,
+    {
+        self.readers.with_conn(f)
+    }
+
     /// Registra as migrações de um componente externo (`mod_calendar`, `mod_voice_studio`...).
     pub async fn apply_migrations(
         &self,

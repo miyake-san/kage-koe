@@ -30,6 +30,14 @@ pub enum SchedulerError {
     },
 }
 
+impl From<kage_core_bus::ArtifactStoreError> for SchedulerError {
+    fn from(err: kage_core_bus::ArtifactStoreError) -> Self {
+        match err {
+            kage_core_bus::ArtifactStoreError::Backend(msg) => Self::HashStore(msg),
+        }
+    }
+}
+
 impl SchedulerError {
     pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io {

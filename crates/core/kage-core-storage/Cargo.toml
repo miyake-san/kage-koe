@@ -11,6 +11,8 @@ chrono.workspace = true
 claxon = "0.4.3"
 flacenc = { version = "0.5.1", default-features = false }
 kage-core-bus = { path = "../kage-core-bus" }
+# `SqliteRouterJobQueue` implementa `DurableJobQueue` (RFC 07 §1, linha do storage).
+kage-core-router = { path = "../kage-core-router" }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

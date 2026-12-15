@@ -10,6 +10,7 @@ chrono.workspace = true
 chrono-tz = "0.10.4"
 croner = "5.0.2"
 fs2 = "0.4.3"
+kage-core-bus = { path = "../../core/kage-core-bus" }
 kage-core-storage = { path = "../../core/kage-core-storage" }
 kage-mod-converter = { path = "../kage-mod-converter" }
 serde.workspace = true
