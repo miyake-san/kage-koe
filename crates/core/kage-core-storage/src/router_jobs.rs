@@ -8,6 +8,15 @@
 //! **Lease.** Um job `in_progress` cujo `lease_until_ms` já passou (o processo que o reivindicou
 //! morreu ou travou) volta a ser reivindicável. "Já passou" é medido pelo relógio da fila
 //! (injetável), não pelo argumento `lease_until_ms` do `claim`, que é o *novo* prazo do lease.
+//! Se o lease venceu e `attempts >= max_attempts`, o job NÃO é reentregue: vai para `dead_letter`
+//! com `last_error_msg = 'lease expirado'`.
+//!
+//! Limitações conhecidas (não implementadas aqui; dependem do contrato da trait/router):
+//! - o argumento `lease_until_ms` tem duplo uso (limite de vencimento e prazo do lease);
+//! - `mark_*`/`schedule_retry` não têm *fencing*: um worker que perdeu o lease ainda pode
+//!   concluir/reagendar um job já reentregue a outro;
+//! - o router gera `idempotency_key` no formato `exec-{now_ms}`, que pode colidir em duas
+//!   execuções no mesmo milissegundo (o segundo `enqueue` vira no-op).
 //!
 //! Quirk herdado do contrato: o argumento `lease_until_ms` de `claim_due_jobs` também é o limite
 //! de "vencimento" (`next_attempt_at_ms <= lease_until_ms`), exatamente como no `InMemoryJobQueue`.
@@ -203,6 +212,17 @@ impl DurableJobQueue for SqliteRouterJobQueue {
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
+                // Job envenenado: lease vencido com as tentativas esgotadas não é reentregue,
+                // vai para `dead_letter` (senão travaria/derrubaria o worker para sempre).
+                tx.execute(
+                    "UPDATE router_jobs
+                     SET status = 'dead_letter', last_error_msg = 'lease expirado',
+                         lease_until_ms = NULL, updated_at_ms = ?1
+                     WHERE domain = ?2 AND status = 'in_progress'
+                       AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)
+                       AND attempts >= max_attempts",
+                    params![now, domain_str(domain)],
+                )?;
                 let jobs = {
                     // Um único `UPDATE ... WHERE id IN (SELECT ...)` dentro do ator escritor:
                     // seleção e posse acontecem juntas, sem janela para um segundo claim.
@@ -546,6 +566,80 @@ mod tests {
         assert_eq!(b[0].id, a[0].id);
         assert_eq!(b[0].attempts, 2, "cada posse conta como uma tentativa");
         assert_eq!(b[0].lease_until_ms, Some(121_000));
+    }
+
+    #[tokio::test]
+    async fn lease_vencido_com_tentativas_esgotadas_vai_para_dead_letter() {
+        let root = tempfile::tempdir().unwrap();
+        let agora = Arc::new(AtomicI64::new(1_000));
+        let relogio = Arc::clone(&agora);
+        let q = SqliteRouterJobQueue::new(banco(root.path()))
+            .with_clock(Arc::new(move || relogio.load(Ordering::SeqCst)));
+        let envenenado = RouterJob {
+            max_attempts: 2,
+            ..job("veneno", RouteDomain::Llm, 0)
+        };
+        let id = envenenado.id;
+        q.enqueue(envenenado).await.unwrap();
+
+        // Duas posses (attempts 1 e 2) que "morrem" sem concluir; cada lease vence em seguida.
+        for esperado in 1..=2 {
+            let lote = q
+                .claim_due_jobs(RouteDomain::Llm, 1, 1_000_000)
+                .await
+                .unwrap();
+            assert_eq!(lote.len(), 1, "posse {esperado} ainda é permitida");
+            assert_eq!(lote[0].attempts, esperado);
+            agora.store(2_000_000 * i64::from(esperado), Ordering::SeqCst);
+        }
+
+        // Lease vencido e attempts == max_attempts: não é reentregue, vai para dead_letter.
+        let lote = q
+            .claim_due_jobs(RouteDomain::Llm, 1, 9_000_000)
+            .await
+            .unwrap();
+        assert!(lote.is_empty(), "job envenenado não é reentregue");
+        let lido = q.get(id).await.unwrap().unwrap();
+        assert_eq!(lido.status, RouterJobStatus::DeadLetter);
+        assert_eq!(lido.last_error.as_deref(), Some("lease expirado"));
+        assert_eq!(lido.lease_until_ms, None);
+
+        // E continua fora da fila nas próximas chamadas.
+        assert!(q
+            .claim_due_jobs(RouteDomain::Llm, 1, i64::MAX)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_vigente_com_tentativas_esgotadas_nao_vai_para_dead_letter() {
+        let root = tempfile::tempdir().unwrap();
+        let q = SqliteRouterJobQueue::new(banco(root.path())).with_clock(Arc::new(|| 1_000));
+        let ultimo = RouterJob {
+            max_attempts: 1,
+            ..job("ultima", RouteDomain::Llm, 0)
+        };
+        let id = ultimo.id;
+        q.enqueue(ultimo).await.unwrap();
+        assert_eq!(
+            q.claim_due_jobs(RouteDomain::Llm, 1, 61_000)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Lease ainda vigente (relógio 1.000 < 61.000): o job está em andamento, não morto.
+        assert!(q
+            .claim_due_jobs(RouteDomain::Llm, 1, 61_000)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            q.get(id).await.unwrap().unwrap().status,
+            RouterJobStatus::InProgress
+        );
     }
 
     const TOTAL: usize = 40;

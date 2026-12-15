@@ -2,8 +2,10 @@
 //! `export_artifact_hashes` (migração `core_storage` v3; RFC 07 §3.3, RFC 04 §3.4.3).
 //!
 //! A porta é **síncrona** (o agendador é lógica síncrona). Por isso esta implementação usa
-//! [`Database::write_blocking`]/[`Database::read_blocking`]: chame-a fora de um runtime tokio ou
-//! de dentro de `tokio::task::spawn_blocking`, nunca direto de uma tarefa `async`.
+//! [`Database::write_blocking`]/[`Database::read_blocking`]: sem runtime ou em `spawn_blocking`
+//! funciona; numa tarefa `async` de runtime multi-thread usa `block_in_place`; num runtime
+//! `current_thread` devolve erro (use `spawn_blocking`). Nunca a chame de dentro de um closure
+//! de `Database::write` (deadlock).
 //! O agendador não conhece esta crate; quem monta o motor injeta o armazém.
 
 use chrono::{DateTime, SecondsFormat, Utc};

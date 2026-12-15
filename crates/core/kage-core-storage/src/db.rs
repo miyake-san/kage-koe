@@ -108,31 +108,41 @@ impl Database {
     /// Versão **bloqueante** de [`Database::write`], para portas síncronas (como
     /// `ArtifactHashStore`) que não podem ser `async`.
     ///
-    /// Use fora de um runtime tokio ou de dentro de `tokio::task::spawn_blocking`. Chamar direto
-    /// de uma tarefa `async` entra em pânico (regra do `tokio::sync::mpsc::Sender::blocking_send`).
+    /// Comportamento por contexto (nunca entra em pânico por causa do runtime):
+    /// - sem runtime tokio: bloqueia a thread atual;
+    /// - runtime tokio **multi-thread**: usa `tokio::task::block_in_place`;
+    /// - runtime tokio **current_thread**: devolve `StorageError` ("chame via spawn_blocking"),
+    ///   porque ali nem `block_in_place` é permitido. Dentro de `spawn_blocking` de um runtime
+    ///   multi-thread funciona normalmente.
+    ///
+    /// **Nunca** chame esta função (nem [`Database::read_blocking`]) de dentro de um closure
+    /// passado a [`Database::write`] ou `write_blocking`: o closure roda no ator escritor único e
+    /// esperaria por ele mesmo, travando para sempre (deadlock).
     pub fn write_blocking<T, F>(&self, f: F) -> Result<T, StorageError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
     {
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        self.writer
-            .blocking_send(Box::new(move |conn| {
-                let _ = reply_tx.send(f(conn));
-            }))
-            .map_err(|_| StorageError::Database("ator escritor SQLite encerrado".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StorageError::Database("job de escrita SQLite abortado (pânico)".into()))?
+        run_blocking(|| {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            self.writer
+                .blocking_send(Box::new(move |conn| {
+                    let _ = reply_tx.send(f(conn));
+                }))
+                .map_err(|_| StorageError::Database("ator escritor SQLite encerrado".into()))?;
+            reply_rx.recv().map_err(|_| {
+                StorageError::Database("job de escrita SQLite abortado (pânico)".into())
+            })?
+        })
     }
 
-    /// Versão **bloqueante** de [`Database::read`] (mesmas restrições de
-    /// [`Database::write_blocking`]; aqui só bloqueia na conexão do pool, sem canal).
+    /// Versão **bloqueante** de [`Database::read`] (mesmo comportamento por contexto e mesma
+    /// restrição de [`Database::write_blocking`]).
     pub fn read_blocking<T, F>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&Connection) -> Result<T, StorageError>,
     {
-        self.readers.with_conn(f)
+        run_blocking(|| self.readers.with_conn(f))
     }
 
     /// Registra as migrações de um componente externo (`mod_calendar`, `mod_voice_studio`...).
@@ -143,6 +153,23 @@ impl Database {
     ) -> Result<usize, StorageError> {
         self.write(move |conn| migrations::apply_component(conn, component, migrations))
             .await
+    }
+}
+
+/// Executa um trecho bloqueante de forma segura para o runtime tokio do contexto atual.
+fn run_blocking<R>(f: impl FnOnce() -> Result<R, StorageError>) -> Result<R, StorageError> {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    match Handle::try_current() {
+        Err(_) => f(),
+        Ok(handle) => match handle.runtime_flavor() {
+            RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+            _ => Err(StorageError::Database(
+                "chamada bloqueante ao SQLite dentro de um runtime tokio current_thread: \
+                 chame via spawn_blocking"
+                    .into(),
+            )),
+        },
     }
 }
 
@@ -225,6 +252,58 @@ mod tests {
             .read(|c| Ok(c.execute_batch("CREATE TABLE nope (x INTEGER);")?))
             .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_api_works_inside_a_multi_thread_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("index.sqlite"), 1).unwrap();
+
+        // Direto de uma task async (block_in_place).
+        db.write_blocking(|c| Ok(c.execute_batch("CREATE TABLE b (v INTEGER);")?))
+            .unwrap();
+        let n: i64 = db
+            .read_blocking(|c| Ok(c.query_row("SELECT COUNT(*) FROM b", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // E de dentro de spawn_blocking.
+        let db2 = db.clone();
+        tokio::task::spawn_blocking(move || {
+            db2.write_blocking(|c| Ok(c.execute("INSERT INTO b VALUES (1)", [])?))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let n: i64 = db
+            .read_blocking(|c| Ok(c.query_row("SELECT COUNT(*) FROM b", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[tokio::test]
+    async fn blocking_api_returns_error_instead_of_panicking_in_current_thread_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("index.sqlite"), 1).unwrap();
+
+        let escrita = db.write_blocking(|_| Ok(()));
+        let leitura = db.read_blocking(|_| Ok(()));
+        for resultado in [escrita, leitura] {
+            let erro = resultado.expect_err("current_thread não permite bloquear");
+            assert!(erro.to_string().contains("spawn_blocking"), "{erro}");
+        }
+    }
+
+    #[test]
+    fn blocking_api_works_without_a_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("index.sqlite"), 1).unwrap();
+        db.write_blocking(|c| Ok(c.execute_batch("CREATE TABLE s (v INTEGER);")?))
+            .unwrap();
+        db.read_blocking(
+            |c| Ok(c.query_row("SELECT COUNT(*) FROM s", [], |r| r.get::<_, i64>(0))?),
+        )
+        .unwrap();
     }
 
     #[tokio::test]
