@@ -375,7 +375,7 @@ Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
 
 ### T13: Emissor `DocumentIr` → Typst + DOCX + `kage convert` · Marco 2, fatia 3
 
-- **Status:** ⬜ livre · **Lote 4** · **Depende de:** T03 e T04 integradas.
+- **Status:** 🔵 em andamento · **Lote 4** · **Depende de:** T03 e T04 integradas.
 - **Área:**
   - `crates/modules/kage-mod-converter/src/typst_emit.rs` e `src/docx.rs` (novos), mais `tests/emit_*.rs` e `tests/docx_*.rs`;
   - `crates/modules/kage-mod-converter/Cargo.toml` e `src/lib.rs`: só as dependências, os `pub mod` e o `match` de `RustDocumentConverter` para `PdfTypst` e `Docx`;
@@ -396,7 +396,7 @@ Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
 
 ### T14: `SqliteRouterJobQueue` + `ArtifactHashStore` em SQLite · Marco 2, fatias 1 e 4
 
-- **Status:** ⬜ livre · **Lote 4** · **Depende de:** T05, T06 e T08 integradas. Decisão (a) do mantenedor: a trait vai para o core.
+- **Status:** 🔵 em andamento · **Lote 4** · **Depende de:** T05, T06 e T08 integradas. Decisão (a) do mantenedor: a trait vai para o core.
 - **Área:**
   - `crates/core/kage-core-bus/src/` (arquivo novo `artifact_store.rs`, mais `pub mod`/`pub use` no `lib.rs`);
   - `crates/core/kage-core-storage/**`, **exceto** `src/vault/**` e `src/pipeline_jobs.rs` (só leitura);
@@ -419,7 +419,7 @@ Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
 
 ### T17: `kage-worker-stt` com Whisper isolado · Marco 1, fatia 3
 
-- **Status:** ⬜ livre · **Lote 4** · **Depende de:** T02 integrada. Catálogo: SHA-256 oficial decidido (ver acima).
+- **Status:** 🔵 em andamento · **Lote 4** · **Depende de:** T02 integrada. Catálogo: SHA-256 oficial decidido (ver acima).
 - **Área:**
   - `crates/core/kage-worker-stt/**` (crate nova: biblioteca com o protocolo e o binário `kage-worker-stt`);
   - `crates/core/kage-core-stt/src/whisper_worker.rs` (novo: o **cliente** que sobe o worker e implementa `SttProvider`), mais `pub mod` no `lib.rs` e dependências no `Cargo.toml` da crate;
@@ -438,7 +438,7 @@ Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
 
 ### T20: CI mínimo (Linux) e diagramas de arquitetura · Marco 1 (empacotamento) / documentação
 
-- **Status:** ⬜ livre · **Lote 4** · **Depende de:** nada.
+- **Status:** 🔵 em andamento · **Lote 4** · **Depende de:** nada.
 - **Área:** `.github/workflows/**` (novo) e `docs/architecture/diagrams/**` (novo). **Nenhum código Rust ou Swift.**
 - **Exceções:** nenhuma. Se o CI exigir mudar `Cargo.toml`, `cfg` ou código para compilar em Linux, **não mude**: descreva no relatório o que quebra e onde.
 - **Ler:** `.agents/references/github-actions-ci-cd-best-practices.instructions.md`; RFC 07 §2 (fronteiras) e a seção de CI/empacotamento (procure `ci-release`); ADR-0001 e ADR-0004; `scripts/verify-boundaries.sh`; `AGENTS.md` §2 e §3.

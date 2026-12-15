@@ -8,7 +8,9 @@
 
 ---
 
-## Estado atual (2026-12-11)
+## Estado atual (2026-12-15)
+
+- **Onda 2 aberta.** O mantenedor decidiu (2026-12-15): RFC 08 com a **A2** aceita; `ArtifactHashStore` sobe para `kage-core-bus` (opção a); crate dos clientes LLM = `kage-mod-llm`; Whisper com SHA-256 oficial (`ggml-large-v3-turbo-q5_0` e `ggml-tiny`, em `tarefas.md`); perguntas da RFC 08 §6 resolvidas pelo orquestrador. Divisão aprovada: lote 4 = T13, T14, T17, T20; lote 5 = T15, T16, T21; lote 6 = T18, T19, T22, T23. **O lote 4 foi disparado em 2026-12-15** (ver "Em andamento").
 
 - **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `293a78a` (consolidação do lote 3 logo em seguida) · **`origin`:** `28e86ba`, com **20 commits locais ainda não enviados** (lote 2 final e todo o lote 3). O push só acontece com aprovação explícita do mantenedor, e é o único backup fora desta máquina.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
@@ -41,7 +43,10 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Onda 1 concluída (lotes 1–3 integrados e consolidados). A onda 2 só começa depois que o mantenedor aprovar a divisão em lotes e os critérios de cada tarefa forem escritos. |
+| T13 conversor: emissor Typst + DOCX + `kage convert` | 🔵 subagente (worktree a registrar) | 2026-12-15 | **Onda 2, lote 4.** Âncora: tag `onda2-lote4-base` = `909c44a`. Ordem de integração: T14, T17, T13, T20. |
+| T14 `SqliteRouterJobQueue` + `ArtifactHashStore` SQLite (trait no bus) | 🔵 subagente (worktree a registrar) | 2026-12-15 | Mexe no core (`kage-core-bus`, storage) e no scheduler. |
+| T17 `kage-worker-stt` (Whisper isolado) | 🔵 subagente (worktree a registrar) | 2026-12-15 | `whisper-rs` atrás da feature `whisper` (sem `cmake` neste Mac). |
+| T20 CI Linux + diagramas | 🔵 subagente (worktree a registrar) | 2026-12-15 | Só `.github/workflows` e `docs/architecture/diagrams`; nenhum código. |
 
 **Branches de subagentes mantidas** (commits originais, worktrees já removidos): `worktree-agent-a163a15d22bad486c` (T04 `ede15fa`), `worktree-agent-a0eb46fb153b92ad1` (T08 `ebae29c`), `worktree-agent-a75a234272e616b06` (T09 `0393d28`), `worktree-agent-a7e2193df94ee7779` (T10 `b87b6a8`), `worktree-agent-ad126690e6a1b9133` (tentativa abandonada da T04, sem commits). Âncora do lote 3: tag `onda1-lote3-base` = `dfbe24e`. Podem ser apagadas depois do push.
 
@@ -63,7 +68,7 @@
 - **Decisões em aberto:**
   - 4: identidade TCC das CLIs;
   - 1–3 da auditoria: `hud`, diarização em processo × worker, G2P do Kokoro (em [`validation-and-improvements.md`](docs/rfcs/validation-and-improvements.md) §5);
-  - **onda 2:** aprovar a divisão em lotes de 4 e decidir (a) onde mora o `ArtifactHashStore` em SQLite sem o core depender de módulo, (b) o nome e o lugar da crate dos clientes LLM BYOK, (c) a SHA-256 do Whisper, (d) as perguntas em aberto da RFC 08 §6 (detalhes em [`tarefas.md`](docs/handoff/tarefas.md), "Próximo");
+  - **onda 2:** decisões de lotes, `ArtifactHashStore`, `kage-mod-llm`, SHA do Whisper e RFC 08 §6 já tomadas em 2026-12-15 (ver [`tarefas.md`](docs/handoff/tarefas.md)). Para a T17 compilar o Whisper de verdade, o mantenedor precisa de `brew install cmake` (sem ele, a feature `whisper` fica desligada);
   - **aprovar o `opt-level = 3` do `typst`** no `Cargo.toml` da raiz.
 - **Push / PR para `main`:** só com aprovação explícita.
 - **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa.
