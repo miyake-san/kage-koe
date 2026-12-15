@@ -48,7 +48,11 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Onda 2, lote 4 integrado e consolidado (âncora: tag `onda2-lote4-base` = `909c44a`). O lote 5 só abre quando o mantenedor pedir; a ficha de cada tarefa é escrita ao abrir. |
+| T24 | (a registrar) | 2026-12-15 | 🔵 Lote 5 (âncora: tag `onda2-lote5-base` = `60b93c6`). Integração: T24, T25, T21, T16, T15. O mantenedor já aprovou o push ao fim do lote. |
+| T25 | (a registrar) | 2026-12-15 | 🔵 |
+| T21 | (a registrar) | 2026-12-15 | 🔵 |
+| T16 | (a registrar) | 2026-12-15 | 🔵 |
+| T15 | (a registrar) | 2026-12-15 | 🔵 |
 
 **Branches do lote 4 mantidas** (worktrees já removidos): `worktree-agent-a8b0beda57cb8fd8a` (T13 `fbe6e49`), `worktree-agent-a9c07146034cc2e5b` (T14 `02171ad`, `2141556`), `worktree-agent-ac3e08c5591dd8f2c` (T17 `19fffbd`, `b8a6a2d`), `worktree-agent-a8b65fd5bd32d3d20` (T20 `d971857`). Âncora: tag `onda2-lote4-base`. Podem ser apagadas depois do push.
 

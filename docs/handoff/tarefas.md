@@ -371,7 +371,7 @@ O critério é o mesmo da onda 1: nenhuma tarefa de um lote edita o mesmo arquiv
 | Lote  | Tarefas            | Por quê                                                                                                                                                            |
 | ----- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **4** ✅ | T13, T14, T17, T20 | Áreas disjuntas: conversor + `apps/cli` (T13); storage e filas (T14); crate nova do worker STT (T17); CI e docs (T20)                                              |
-| **5** | T15, T16, T21, T24, T25 | T15 mexe no summarizer e na crate nova `kage-mod-llm`; T16 na CLI (`record`); T21 no conversor (depois da T13); T24 só no `kage-core-audio/src/ingest.rs`; T25 no router, em `router_jobs.rs` e no mapeamento de erro do `whisper_worker.rs`. Integração: T24 e T25 primeiro, porque a `ProviderFailure` nova pode exigir ajuste na T15 |
+| **5** 🔵 | T15, T16, T21, T24, T25 | T15 mexe no summarizer e na crate nova `kage-mod-llm`; T16 na CLI (`record`); T21 no conversor (depois da T13); T24 só no `kage-core-audio/src/ingest.rs`; T25 no router, em `router_jobs.rs` e no mapeamento de erro do `whisper_worker.rs`. Integração: T24 e T25 primeiro, porque a `ProviderFailure` nova pode exigir ajuste na T15 |
 | **6** | T18, T19, T22, T23, T26, T27 | T18, T19, T22 e T23 mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6). T26 mexe em stt/worker e T27 no conversor (depois da T21) |
 
 
@@ -396,6 +396,143 @@ Decisões sobre as pendências do lote 4 (2026-12-15, delegadas pelo mantenedor 
 - **Contrato de `DurableJobQueue` e `ProviderFailure`:** corrigir agora, enquanto a fila não tem consumidor (T25).
 - **Dependências fora da tabela da RFC 07:** `libc`, `serde_json` e o protocolo IPC da T17 ficam como estão. O ciclo stt ↔ worker e o `RichDoc` paralelo ao IR são desfeitos (T26 e T27).
 - **`opt-level = 3` do Typst:** **aplicado** no `Cargo.toml` da raiz para 9 crates (`typst-eval`, `-layout`, `-library`, `-realize`, `-pdf`, `-syntax`, `krilla`, `rustybuzz`, `ttf-parser`). `emit_pdf` em debug: de 8,00 s para 0,61 s; o primeiro build fica cerca de 20 s mais longo.
+
+### Lote 5 (aberto em 2026-12-15): fichas
+
+Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core entram primeiro, e a T15 por último, porque depende da `ProviderFailure` da T25.
+
+### T24: Anti-perda no `ingest.rs` (AGENTS.md §3) · Marco 0 (robustez)
+
+- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** nada.
+- **Área:**
+  - `crates/core/kage-core-audio/src/ingest.rs` (código e testes);
+  - `crates/core/kage-core-bus/src/lib.rs`: **só** uma variante nova em `CoreEvent` (por exemplo `AudioAnalysisDisabled { session_id, reason }`).
+- **Exceções:** nenhuma. `recorder.rs`, `lib.rs` do audio e a CLI não mudam. Se precisar, pare e descreva.
+- **Ler:** `AGENTS.md` §3 (texto novo de 2026-12-15); `ingest.rs` inteiro; `recorder.rs` (flush ≤ 1 s, fsync ≤ 5 s); RFC 01 (persistência anti-perda); `kage-core-cli/src/recording.rs` (`SegmentingSink`, só leitura).
+- **Critérios de aceite:**
+  1. **Disco antes da análise.** Nenhuma amostra chega ao `AnalysisSink` antes que o bloco correspondente tenha sido entregue ao `WavPartRecorder` (`write_interleaved`).
+     - No mono, a regra é estrita.
+     - No estéreo, a análise pode esperar o alinhador, com um atraso extra limitado a `max_track_lead_ms` (500 ms).
+     - Teste com um sink que registra, a cada `on_audio`, quantos frames o gravador já recebeu.
+  2. **Pânico isolado.** Um pânico dentro do `AnalysisSink::on_audio` (ou no `Drop` do sink) não derruba a thread de ingestão: a análise é desligada pelo resto da sessão, a gravação continua até o fim e o `.wav.part` fica completo.
+     - Publica um `CoreEvent` novo no bus, quando houver bus.
+     - O `IngestReport` informa que a análise foi desligada.
+     - Teste com um sink que entra em pânico no N-ésimo bloco: o WAV final tem todas as amostras.
+  3. A latência extra da análise em operação normal (as duas trilhas fluindo) vai medida no relatório.
+  4. O doc do módulo deixa de prometer o que o código não faz.
+- **Fora do escopo:** mudar o `recorder.rs`, o VAD, o `SequentialRecognizer` e a CLI.
+
+### T25: Contrato de `DurableJobQueue` + `ProviderFailure::Unavailable` · Marco 2, fatia 1
+
+- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** T14 e T17 integradas.
+- **Área:**
+  - `crates/core/kage-core-router/**`;
+  - `crates/core/kage-core-storage/src/router_jobs.rs`;
+  - em `crates/core/kage-core-storage/src/session_store.rs`, só `requeue_stale_jobs` e os testes dele;
+  - migração nova `core_storage` v4 **só se** for inevitável (aditiva);
+  - em `crates/core/kage-core-stt/src/whisper_worker.rs`, só o mapeamento de erro (fatal → `Unavailable`);
+  - em `crates/core/kage-worker-stt/tests/provider_integration.rs`, só as asserções desse mapeamento.
+- **Exceções:** nenhuma. `pipeline_jobs.rs` não muda. O summarizer e a CLI não mudam: se um `match` fora da área quebrar, pare.
+- **Ler:** RFC 02 §6.2–§6.6 e §7.1; RFC 07 §3.3 (DDL de `router_jobs`); `router_jobs.rs` (doc do módulo lista as limitações); `queue.rs`; `resilient.rs`; ficha e pendências da T14 e da T17 neste arquivo.
+- **Critérios de aceite:**
+  1. **`claim_due_jobs`** recebe `now_ms` (limite de vencimento) separado do prazo do lease. Os testes de contrato compartilhados (memória × SQLite) cobrem o caso em que os dois diferem.
+  2. **Fencing de posse.** `mark_completed`, `schedule_retry` e `mark_dead_letter` só têm efeito se o chamador ainda detém o lease que recebeu no `claim`. A identidade do lease pode ser o próprio `lease_until_ms` + `attempts`, ou um token, à escolha da tarefa, sem migração se possível.
+     - Um dono antigo cujo lease venceu e foi reivindicado por outro recebe um erro próprio (`QueueError::LeaseLost` ou equivalente) e não altera o job.
+     - Teste nas duas implementações.
+  3. **Chave de idempotência.** A chave do `ResilientRouter` não colide: dois jobs criados no mesmo milissegundo têm chaves diferentes (teste com relógio fixo).
+  4. **Teto de tentativas.**
+     - `requeue_stale_jobs` respeita `attempts`/`max_attempts`: um job sem tentativas restantes vai para `dead_letter`, não para `pending` (teste da sequência `claim_due_jobs` → `requeue_stale_jobs` descrita nas pendências do lote 4).
+     - Um único `max_attempts` padrão para o `router_jobs`, documentado: hoje o router usa 5 e o SQL padrão é 12.
+  5. **`ProviderFailure::Unavailable(String)`**, para provedor local ausente ou morto (worker que não sobe, modelo faltando).
+     - Faz failover imediato para o próximo candidato, sem retry no mesmo provedor.
+     - Conta como falha comum no circuit breaker, sem o bloqueio longo de `Auth`.
+     - A falha fatal do worker Whisper passa a usar essa variante.
+     - Testes no router e no mapeamento do `whisper_worker.rs`.
+  6. Nenhum `match` exaustivo sobre `ProviderFailure` fora do router quebra (hoje não há; confira com `grep`).
+- **Fora do escopo:** consumidor da fila (quem chama `claim_due_jobs` em produção), API de reprocesso de `dead_letter`, `pipeline_jobs`.
+
+### T21: Motor PDF num worker encerrável · Marco 2, fatia 3 (RFC 07 risco #7)
+
+- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** T04 e T13 integradas.
+- **Área:**
+  - `crates/modules/kage-mod-converter/src/pdf/**` (por exemplo `pdf/worker.rs` e `pdf/isolated.rs`, novos);
+  - `crates/modules/kage-mod-converter/src/bin/kage-pdf-worker.rs` (novo);
+  - `crates/modules/kage-mod-converter/tests/pdf_worker*.rs` (novos);
+  - `crates/modules/kage-mod-converter/Cargo.toml`;
+  - `crates/modules/kage-mod-converter/src/lib.rs`: dependências, `pub mod`, configuração do `RustDocumentConverter` e o braço `PdfTypst`;
+  - `crates/modules/kage-mod-converter/src/typst_emit.rs`: só o ponto que chama `render_pdf`;
+  - `apps/cli/**`.
+- **Exceções:** nenhuma. `ir.rs`, `markdown.rs`, `docx.rs` e `typst_emit/rich.rs` não mudam (a T27 vem depois).
+- **Ler:** `src/pdf/mod.rs` ("Limites conhecidos"); RFC 07 risco #7 e §6.1.1 (linhas da T04 e da T13); RFC 04 §3.3.2; ADR-0006 (isolamento em workers); `kage-worker-stt` (padrão de worker da T17: quadro com tamanho, dup do stdout, encerramento); `apps/cli/src`.
+- **Critérios de aceite:**
+  1. **Worker.** Um ponto de entrada de biblioteca (por exemplo `pdf::worker::serve(stdin, stdout)`) compila um pedido (fonte Typst + inputs + arquivos) e devolve o PDF ou o erro, com um protocolo enquadrado e teto de tamanho.
+     - O binário `kage-pdf-worker` da crate só chama essa função.
+     - O `kage` (`apps/cli`) a expõe num subcomando oculto (por exemplo `kage __pdf-worker`) e reexecuta o próprio `current_exe()`, para não depender de um segundo binário ao lado.
+  2. **Isolamento.** `render_pdf_isolated(source, inputs, &PdfWorkerConfig)` roda o worker num processo filho, com:
+     - **timeout** (padrão 30 s, configurável), estourado → mata o filho (SIGKILL) e devolve um erro próprio;
+     - **limite de memória** (padrão 1 GiB, configurável): no Linux, `setrlimit(RLIMIT_AS)`; no macOS, onde `RLIMIT_AS` não vale, o pai mede o RSS do filho periodicamente e o mata acima do limite. O relatório diz o mecanismo e o intervalo de medição;
+     - falha, pânico ou morte do worker nunca derrubam o chamador (erro próprio);
+     - `comemo::evict` depois de cada compilação, se o processo for reaproveitado; se for um processo por documento, o relatório justifica.
+  3. **Testes** com o binário `CARGO_BIN_EXE_kage-pdf-worker`:
+     - documento normal → `%PDF-`, mesmos bytes que o caminho em processo;
+     - documento que demora (laço longo) → erro de timeout em ~timeout, filho morto (sem processo órfão);
+     - documento que aloca muito → erro de memória;
+     - worker inexistente → erro claro.
+  4. **`kage convert --to pdf` usa o caminho isolado por padrão.** O caminho em processo continua disponível na biblioteca, para testes e benchmarks.
+  5. **Benchmark** `#[ignore]` em `--release`: o mesmo Markdown de ~5 páginas da T13, pelo worker, com o número no relatório (meta < 300 ms).
+  6. Dependências novas com versão exata (por exemplo `libc =0.2.191`, a mesma do grafo).
+- **Fora do escopo:** promover o `RichDoc` ao IR (T27); fila de PDFs; Windows (só `cfg` que compile).
+
+### T16: Idioma por canal + "bleed gate" · Marco 1 (qualidade da transcrição)
+
+- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** T01 integrada.
+- **Área:**
+  - `crates/core/kage-core-cli/src/{main.rs, record.rs, recording.rs, live.rs, transcribe.rs, transcription.rs}`;
+  - `crates/core/kage-core-cli/src/bleed.rs` (novo) e o `pub mod`/`mod` no `lib.rs` da CLI;
+  - `crates/core/kage-core-cli/examples/live_probe.rs`, se a assinatura mudar.
+- **Exceções:** nenhuma. `kage-core-audio`, `kage-core-stt` e o bus não mudam (a T24 está no `ingest.rs`).
+- **Ler:** RFC 02, item "Mitigação de Bleed" (perto da linha 432); `validation-and-improvements.md` §RFC 02 (fórmula `mic_rms / system_rms < 0.25` e o problema da assinatura); `marcos-0-4.md`, linha "Vazamento acústico sem fone"; `recording.rs` (`SegmentingSink`, `SequentialRecognizer`); `live.rs` (`apple_sequential`).
+- **Critérios de aceite:**
+  1. **Idioma por canal.** `record` e `transcribe` aceitam `--lang` (Você/mic) e `--lang-remote` (Remoto/sistema; padrão = `--lang`).
+     - Cada canal usa o próprio locale no reconhecedor.
+     - `ensure_speech_ready` checa os dois.
+     - O `language_hint` dos segmentos reflete o canal.
+     - Testes de parsing do `clap` e da escolha do locale por canal (sem Apple Speech real).
+  2. **Bleed gate.** Uma fala do mic é descartada (não vai ao reconhecedor e não vira segmento "Você") quando, durante ela, o sistema estava ativo e a razão de energia `mic_rms / system_rms` ficou abaixo de um limiar (padrão 0,25, configurável).
+     - A lógica fica em `bleed.rs`, pura e testável, com janelas e relógio de stream.
+     - Fala simultânea real (mic alto com o sistema ativo) passa.
+     - Testes com sinais sintéticos: eco atenuado é descartado, voz própria passa, silêncio do sistema passa.
+  3. Flag `--no-bleed-gate` para desligar; no `--mic-only` o gate não roda.
+  4. O resumo do `record` (stderr/`--json`) informa quantas falas o gate descartou.
+  5. Roteiro de hardware no relatório (sem `#`): gravar sem fone com vídeo tocando e falar por cima; comparar com `--no-bleed-gate`.
+- **Fora do escopo:** cancelamento de eco (AEC), diarização, Whisper na CLI (T23), mudar o `ingest.rs`.
+
+### T15: Clientes LLM BYOK (`kage-mod-llm`) + resumo persistido · Marco 2, fatia 2
+
+- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** T06, T07 e T11 integradas.
+- **Área:**
+  - `crates/modules/kage-mod-llm/**` (nova);
+  - `crates/modules/kage-mod-summarizer/**`;
+  - no `Cargo.toml` da raiz, só a linha `"crates/modules/kage-mod-llm"` em `members`.
+- **Exceções:** nenhuma. O core não muda. A `ProviderFailure` ganha a variante `Unavailable` na T25, em paralelo: não faça `match` exaustivo sobre ela (use `_`).
+- **Ler:** RFC 02 §6.2–§6.6 (router e failover) e §7.4; RFC 04 §3.2.1–§3.2.3; RFC 06 (cofre e BYOK); `kage-core-bus` (`SecretVault`, `SecretKey::LlmApiKey`, `RedactedSecret`); `kage-core-router/src/resilient.rs` (`RoutedProvider`, `ResilientRouter::execute`, `ProviderFailure::from_http_status`); `kage-core-storage/src/session_store.rs` (`SessionStore::update_summary`, só leitura); `kage-mod-summarizer/src/llm.rs`.
+- **Critérios de aceite:**
+  1. **Crate `kage-mod-llm`** (anel externo), com clientes HTTP (`reqwest` com `rustls`, versão exata) para Anthropic (Messages API), OpenAI (Chat Completions), Gemini (`generateContent`) e Ollama (`/api/chat`, local).
+     - URL base e modelo são configuração obrigatória, sem modelo padrão embutido.
+     - Cada cliente implementa `RoutedProvider` do router para um pedido de chat: Ollama com `locality` local e os demais com `CloudApi`, então `AirGappedLocalOnly` só deixa o Ollama.
+  2. **Segredos.** A chave vem do `SecretVault` (`SecretKey::LlmApiKey("<provedor>")`) a cada chamada.
+     - Nunca aparece em `Debug`, erro nem log.
+     - Teste que formata o erro de uma chamada com chave e não acha o valor.
+     - Cofre sem a chave → `ProviderFailure::Auth`.
+  3. **Erros HTTP** passam por `ProviderFailure::from_http_status`: 429 com `Retry-After`, 401/403 e 5xx.
+     - Tudo testado contra um servidor HTTP local no próprio teste, sem rede real.
+     - Uma resposta malformada vira erro, sem pânico.
+  4. **Adaptador.** O summarizer ganha um `LlmClient` que chama o `ResilientRouter` com a cadeia de clientes (failover Anthropic → OpenAI, por exemplo, testado com o servidor local). O `kage-mod-llm` **não** depende do summarizer.
+  5. **Persistência.** Uma função do summarizer (por exemplo `summarize_and_persist(engine, store: &dyn SessionStore, request)`) gera o resumo e grava com `update_summary(session_id, markdown, template_id)`.
+     - Teste com `SqliteSessionStore` num diretório temporário: `summary.md` no disco e `search` achando um termo do resumo.
+     - Falha do LLM não grava nada.
+  6. `cargo tree -p kage-core-cli` continua sem `reqwest` vindo do `kage-mod-llm` (`verify-boundaries`).
+- **Fora do escopo:** o consumidor do job `summarize_session` da outbox (precisa de uma API de leitura de sessão no storage; tarefa futura); comando `kage summarize`; streaming de tokens; cofre real nos testes (use um cofre em memória).
 
 ### T13: Emissor `DocumentIr` → Typst + DOCX + `kage convert` · Marco 2, fatia 3
 
