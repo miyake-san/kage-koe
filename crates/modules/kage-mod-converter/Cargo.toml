@@ -14,6 +14,14 @@ thiserror.workspace = true
 # 0.15.1 publicada em 2026-07-17 (Apache-2.0, rust-version 1.92).
 typst = "=0.15.1"
 typst-pdf = "=0.15.1"
+# Backend Word (T13). MIT. Sem a feature `image` (padrão): o conversor não embute imagens, então
+# não puxamos o crate `image`. Versão exata: o `docx-rs` ainda é 0.x e muda a API entre patches.
+docx-rs = { version = "=0.4.22", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true
+# Só para os testes lerem o `.docx` (ZIP) gerado; é o mesmo `zip` que o `docx-rs` já usa.
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+# Só para os testes nomearem `PagedDocument` e lerem o layout (texto, fontes, links) do PDF; o
+# `typst` já depende exatamente desta versão, então não entra crate novo na árvore.
+typst-layout = "=0.15.1"

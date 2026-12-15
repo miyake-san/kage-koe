@@ -1,15 +1,18 @@
-//! Conversor universal embutido em Rust puro: Markdown -> HTML/TXT e transcrição -> SRT/VTT.
+//! Conversor universal embutido em Rust puro: Markdown -> PDF/DOCX/HTML/TXT e transcrição ->
+//! SRT/VTT.
 //!
-//! Zero dependência de Pandoc, LaTeX, LibreOffice ou Chromium. PDF/Typst e DOCX ficam para a
-//! parte 2 (T04); aqui devolvem um erro tipado "ainda não suportado". O IR próprio (`DocumentIr`)
-//! desacopla o parser (comrak) dos renderizadores e será reutilizado pelo emitter Typst (T04).
+//! Zero dependência de Pandoc, LaTeX, LibreOffice ou Chromium. HTML/TXT saem do `DocumentIr`
+//! (T03); PDF (motor Typst da T04, via [`typst_emit`]) e DOCX ([`docx`]) saem do `RichDoc`, que
+//! guarda a formatação inline, as listas aninhadas e as notas de rodapé que o `DocumentIr` descarta.
 
+pub mod docx;
 pub mod ir;
 pub mod markdown;
 pub mod pdf;
 pub mod render;
 pub mod subtitles;
 pub mod transcript;
+pub mod typst_emit;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -25,7 +28,7 @@ pub enum ConvertError {
     Render(String),
     #[error("erro de I/O: {0}")]
     Io(#[from] std::io::Error),
-    #[error("formato ainda não suportado nesta parte 1: {0:?}")]
+    #[error("formato ainda não suportado: {0:?}")]
     NotSupported(TargetFormat),
     #[error("dados de chegada ausentes (ex.: `transcript_json` para SRT/VTT): {0}")]
     MissingInput(String),
@@ -59,23 +62,27 @@ pub trait DocumentConverter: Send + Sync {
     fn convert(&self, request: &ConvertRequest) -> Result<PathBuf, ConvertError>;
 }
 
-/// Implementação de referência: HTML, TXT, SRT e VTT; PDF/DOCX -> `NotSupported`.
+/// Implementação de referência: PDF (Typst), DOCX, HTML, TXT, SRT e VTT.
+///
+/// `template_name` só vale para PDF (hoje, `executive-clean`); os demais formatos o ignoram.
 #[derive(Default)]
 pub struct RustDocumentConverter;
 
 impl DocumentConverter for RustDocumentConverter {
     fn convert(&self, request: &ConvertRequest) -> Result<PathBuf, ConvertError> {
-        let content = match request.target {
-            TargetFormat::PdfTypst | TargetFormat::Docx => {
-                return Err(ConvertError::NotSupported(request.target))
-            }
+        let content: Vec<u8> = match request.target {
+            TargetFormat::PdfTypst => typst_emit::markdown_to_pdf(
+                &request.markdown_input,
+                request.template_name.as_deref(),
+            )?,
+            TargetFormat::Docx => docx::markdown_to_docx(&request.markdown_input)?,
             TargetFormat::HtmlStandalone => {
                 let ir = markdown::parse(&request.markdown_input)?;
-                render::render_html(&ir)
+                render::render_html(&ir).into_bytes()
             }
             TargetFormat::PlainText => {
                 let ir = markdown::parse(&request.markdown_input)?;
-                render::render_text(&ir)
+                render::render_text(&ir).into_bytes()
             }
             TargetFormat::Srt | TargetFormat::Vtt => {
                 let json = request
@@ -86,11 +93,12 @@ impl DocumentConverter for RustDocumentConverter {
                     TargetFormat::Srt => subtitles::srt(json)?,
                     _ => subtitles::vtt(json)?,
                 }
+                .into_bytes()
             }
         };
 
         let mut file = std::fs::File::create(&request.output_path)?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(&content)?;
         Ok(request.output_path.clone())
     }
 }
@@ -141,21 +149,26 @@ mod tests {
         assert!(txt.contains("| A | B |"));
     }
 
+    /// Antes da T13 PDF/DOCX devolviam `NotSupported`; agora geram o arquivo.
     #[test]
-    fn pdf_and_docx_report_not_supported() {
+    fn pdf_and_docx_are_supported() {
         let tmp = tempfile::tempdir().unwrap();
-        for t in [TargetFormat::PdfTypst, TargetFormat::Docx] {
+        for (t, magic) in [
+            (TargetFormat::PdfTypst, &b"%PDF-"[..]),
+            (TargetFormat::Docx, &b"PK\x03\x04"[..]),
+        ] {
             let req = ConvertRequest {
-                markdown_input: "# x".into(),
+                markdown_input: "# x\n\ntexto".into(),
                 transcript_json: None,
                 target: t,
                 template_name: None,
-                output_path: tmp.path().join("out"),
+                output_path: tmp.path().join(format!("out.{t:?}")),
             };
-            match converter().convert(&req) {
-                Err(ConvertError::NotSupported(_)) => {}
-                other => panic!("esperado NotSupported para {t:?}, obtido {other:?}"),
-            }
+            let path = converter()
+                .convert(&req)
+                .unwrap_or_else(|e| panic!("{t:?} deveria converter: {e}"));
+            let bytes = std::fs::read(path).unwrap();
+            assert!(bytes.starts_with(magic), "{t:?}: cabeçalho inesperado");
         }
     }
 

@@ -20,6 +20,9 @@ members = [
     "crates/modules/kage-mod-voice-studio",
     "crates/modules/kage-mod-dictation",
     "crates/modules/kage-mod-mcp",
+
+    # === BINÁRIOS DO ANEL EXTERNO ===
+    "apps/cli",
 ]
 exclude = [
     # Descomente ou compile separadamente quando inicializar o frontend/Tauri v2
