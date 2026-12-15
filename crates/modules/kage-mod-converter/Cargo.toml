@@ -18,6 +18,11 @@ typst-pdf = "=0.15.1"
 # não puxamos o crate `image`. Versão exata: o `docx-rs` ainda é 0.x e muda a API entre patches.
 docx-rs = { version = "=0.4.22", default-features = false }
 
+# Worker do PDF (T21): `setrlimit` (Linux), `proc_pid_rusage` (macOS). Mesma versão que o grafo já
+# usa (`kage-core-stt`, `kage-worker-stt`), então nenhum crate novo entra no `Cargo.lock`.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
 [dev-dependencies]
 tempfile.workspace = true
 # Só para os testes lerem o `.docx` (ZIP) gerado; é o mesmo `zip` que o `docx-rs` já usa.

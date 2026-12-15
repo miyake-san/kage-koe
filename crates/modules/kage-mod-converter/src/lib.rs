@@ -4,6 +4,9 @@
 //! Zero dependência de Pandoc, LaTeX, LibreOffice ou Chromium. HTML/TXT saem do `DocumentIr`
 //! (T03); PDF (motor Typst da T04, via [`typst_emit`]) e DOCX ([`docx`]) saem do `RichDoc`, que
 //! guarda a formatação inline, as listas aninhadas e as notas de rodapé que o `DocumentIr` descarta.
+//!
+//! O PDF pode ser compilado no próprio processo ou num worker encerrável, com timeout e limite de
+//! memória ([`pdf::PdfEngine`], [`ConfiguredDocumentConverter`]; T21).
 
 pub mod docx;
 pub mod ir;
@@ -62,45 +65,87 @@ pub trait DocumentConverter: Send + Sync {
     fn convert(&self, request: &ConvertRequest) -> Result<PathBuf, ConvertError>;
 }
 
-/// Implementação de referência: PDF (Typst), DOCX, HTML, TXT, SRT e VTT.
+/// Implementação de referência: PDF (Typst), DOCX, HTML, TXT, SRT e VTT, com o PDF compilado
+/// **no próprio processo** ([`pdf::PdfEngine::InProcess`]: sem timeout nem limite de memória).
+///
+/// Serve para testes, benchmarks e documentos gerados pelo próprio app. Para Markdown de
+/// terceiros, use [`RustDocumentConverter::with_pdf_engine`] com [`pdf::PdfEngine::Isolated`]
+/// (é o que o `kage convert` faz).
 ///
 /// `template_name` só vale para PDF (hoje, `executive-clean`); os demais formatos o ignoram.
 #[derive(Default)]
 pub struct RustDocumentConverter;
 
+impl RustDocumentConverter {
+    /// O mesmo conversor, com o PDF compilado no motor escolhido.
+    #[must_use]
+    pub fn with_pdf_engine(self, pdf_engine: pdf::PdfEngine) -> ConfiguredDocumentConverter {
+        ConfiguredDocumentConverter { pdf_engine }
+    }
+}
+
 impl DocumentConverter for RustDocumentConverter {
     fn convert(&self, request: &ConvertRequest) -> Result<PathBuf, ConvertError> {
-        let content: Vec<u8> = match request.target {
-            TargetFormat::PdfTypst => typst_emit::markdown_to_pdf(
-                &request.markdown_input,
-                request.template_name.as_deref(),
-            )?,
-            TargetFormat::Docx => docx::markdown_to_docx(&request.markdown_input)?,
-            TargetFormat::HtmlStandalone => {
-                let ir = markdown::parse(&request.markdown_input)?;
-                render::render_html(&ir).into_bytes()
-            }
-            TargetFormat::PlainText => {
-                let ir = markdown::parse(&request.markdown_input)?;
-                render::render_text(&ir).into_bytes()
-            }
-            TargetFormat::Srt | TargetFormat::Vtt => {
-                let json = request
-                    .transcript_json
-                    .as_deref()
-                    .ok_or_else(|| ConvertError::MissingInput("transcript_json".into()))?;
-                match request.target {
-                    TargetFormat::Srt => subtitles::srt(json)?,
-                    _ => subtitles::vtt(json)?,
-                }
-                .into_bytes()
-            }
-        };
-
-        let mut file = std::fs::File::create(&request.output_path)?;
-        file.write_all(&content)?;
-        Ok(request.output_path.clone())
+        convert_with(request, &pdf::PdfEngine::InProcess)
     }
+}
+
+/// [`RustDocumentConverter`] com o motor PDF configurado (por exemplo um worker isolado, com
+/// timeout e limite de memória). Os demais formatos não mudam.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfiguredDocumentConverter {
+    pdf_engine: pdf::PdfEngine,
+}
+
+impl ConfiguredDocumentConverter {
+    /// Motor usado pelo braço `PdfTypst`.
+    #[must_use]
+    pub fn pdf_engine(&self) -> &pdf::PdfEngine {
+        &self.pdf_engine
+    }
+}
+
+impl DocumentConverter for ConfiguredDocumentConverter {
+    fn convert(&self, request: &ConvertRequest) -> Result<PathBuf, ConvertError> {
+        convert_with(request, &self.pdf_engine)
+    }
+}
+
+fn convert_with(
+    request: &ConvertRequest,
+    pdf_engine: &pdf::PdfEngine,
+) -> Result<PathBuf, ConvertError> {
+    let content: Vec<u8> = match request.target {
+        TargetFormat::PdfTypst => typst_emit::markdown_to_pdf_with(
+            &request.markdown_input,
+            request.template_name.as_deref(),
+            pdf_engine,
+        )?,
+        TargetFormat::Docx => docx::markdown_to_docx(&request.markdown_input)?,
+        TargetFormat::HtmlStandalone => {
+            let ir = markdown::parse(&request.markdown_input)?;
+            render::render_html(&ir).into_bytes()
+        }
+        TargetFormat::PlainText => {
+            let ir = markdown::parse(&request.markdown_input)?;
+            render::render_text(&ir).into_bytes()
+        }
+        TargetFormat::Srt | TargetFormat::Vtt => {
+            let json = request
+                .transcript_json
+                .as_deref()
+                .ok_or_else(|| ConvertError::MissingInput("transcript_json".into()))?;
+            match request.target {
+                TargetFormat::Srt => subtitles::srt(json)?,
+                _ => subtitles::vtt(json)?,
+            }
+            .into_bytes()
+        }
+    };
+
+    let mut file = std::fs::File::create(&request.output_path)?;
+    file.write_all(&content)?;
+    Ok(request.output_path.clone())
 }
 
 #[cfg(test)]

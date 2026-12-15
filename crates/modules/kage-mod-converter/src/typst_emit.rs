@@ -28,7 +28,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use crate::pdf::{compose, render_pdf, EXECUTIVE_CLEAN_TEMPLATE};
+use crate::pdf::{compose, PdfEngine, EXECUTIVE_CLEAN_TEMPLATE};
 use crate::ConvertError;
 use rich::{
     is_invisible_format, safe_url, Budget, ColAlign, EmitLimits, RichBlock, RichDoc, RichInline,
@@ -147,12 +147,27 @@ pub fn emit_typst_with_limits(doc: &RichDoc, limits: EmitLimits) -> String {
     out
 }
 
-/// Converte Markdown em PDF com o tema pedido (`None` = [`DEFAULT_THEME`]).
+/// Converte Markdown em PDF com o tema pedido (`None` = [`DEFAULT_THEME`]), compilando no próprio
+/// processo ([`PdfEngine::InProcess`]).
 ///
 /// # Erros
 /// - [`ConvertError::Parse`] se o Markdown/frontmatter não puder ser lido;
 /// - [`ConvertError::Render`] para tema desconhecido ou falha do motor Typst.
 pub fn markdown_to_pdf(markdown: &str, template: Option<&str>) -> Result<Vec<u8>, ConvertError> {
+    markdown_to_pdf_with(markdown, template, &PdfEngine::InProcess)
+}
+
+/// Como [`markdown_to_pdf`], compilando no motor escolhido (por exemplo um worker isolado, com
+/// timeout e limite de memória: [`PdfEngine::Isolated`]).
+///
+/// # Erros
+/// Os de [`markdown_to_pdf`]; no modo isolado, timeout, memória e falha do worker também chegam
+/// como [`ConvertError::Render`].
+pub fn markdown_to_pdf_with(
+    markdown: &str,
+    template: Option<&str>,
+    engine: &PdfEngine,
+) -> Result<Vec<u8>, ConvertError> {
     let theme = match template {
         None | Some(DEFAULT_THEME) => EXECUTIVE_CLEAN_TEMPLATE,
         Some(other) => {
@@ -173,7 +188,9 @@ pub fn markdown_to_pdf(markdown: &str, template: Option<&str>) -> Result<Vec<u8>
     if let Some(date) = doc.meta.iso_date() {
         inputs.push(("date", date));
     }
-    render_pdf(&source, inputs).map_err(|e| ConvertError::Render(e.to_string()))
+    engine
+        .render(&source, inputs)
+        .map_err(|e| ConvertError::Render(e.to_string()))
 }
 
 struct Emitter<'a> {

@@ -3,16 +3,25 @@
 //! Só lê o arquivo de entrada e grava o de saída: não abre o banco de sessões nem usa rede. A
 //! conversão em si é do `kage-mod-converter`; aqui ficam a escolha dos caminhos, as validações
 //! e as mensagens de erro.
+//!
+//! O PDF é compilado num worker isolado (T21): o `kage` reexecuta o próprio binário com o
+//! subcomando oculto [`PDF_WORKER_SUBCOMMAND`], com timeout de 30 s e limite de 1 GiB (padrões
+//! de `PdfWorkerConfig`). Um documento que trava ou esgota a memória vira erro, não trava o
+//! `kage`.
 
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
+use kage_mod_converter::pdf::{PdfEngine, PdfWorkerConfig};
 use kage_mod_converter::{
     ConvertError, ConvertRequest, DocumentConverter, RustDocumentConverter, TargetFormat,
 };
 use thiserror::Error;
+
+/// Subcomando oculto do `kage` que roda o worker do PDF.
+pub const PDF_WORKER_SUBCOMMAND: &str = "__pdf-worker";
 
 /// Formato de saída (`--to`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -112,6 +121,16 @@ pub enum CliError {
     },
     #[error("falha na conversão: {0}")]
     Convert(#[from] ConvertError),
+    #[error("não foi possível localizar o executável do `kage` para o worker do PDF: {0}")]
+    WorkerPath(std::io::Error),
+}
+
+/// Motor PDF do `kage convert`: o próprio `kage`, reexecutado como worker isolado.
+fn pdf_engine() -> Result<PdfEngine, CliError> {
+    let exe = std::env::current_exe().map_err(CliError::WorkerPath)?;
+    Ok(PdfEngine::Isolated(
+        PdfWorkerConfig::new(exe).with_args([PDF_WORKER_SUBCOMMAND]),
+    ))
 }
 
 /// Tipo da entrada, decidido pela extensão (`.json` = transcrição; o resto é Markdown).
@@ -214,12 +233,19 @@ pub fn run(args: &ConvertArgs) -> Result<(), CliError> {
     // depois ele é publicado no nome final. Assim a saída final nunca fica pela metade e a
     // checagem "já existe" é atômica (sem corrida entre `exists()` e a escrita, e sem seguir um
     // symlink pendente que apareça no caminho).
+    // Só o PDF passa pelo worker; os outros formatos não usam o motor.
+    let converter = RustDocumentConverter.with_pdf_engine(if args.to == Format::Pdf {
+        pdf_engine()?
+    } else {
+        PdfEngine::InProcess
+    });
+
     let staging = Staging::create(&output)?;
     let staged_request = ConvertRequest {
         output_path: staging.path().to_path_buf(),
         ..request
     };
-    RustDocumentConverter.convert(&staged_request)?;
+    converter.convert(&staged_request)?;
     staging.publish(&output, args.force)?;
     println!("{}", output.display());
     Ok(())
@@ -369,5 +395,22 @@ mod tests {
         ));
         assert!(validate(&args("t.json", Format::Vtt), InputKind::Transcript).is_ok());
         assert!(validate(&args("a.md", Format::Pdf), InputKind::Markdown).is_ok());
+    }
+
+    #[test]
+    fn pdf_engine_reexecutes_the_current_binary_as_an_isolated_worker() {
+        match pdf_engine().unwrap() {
+            PdfEngine::Isolated(config) => {
+                assert_eq!(config.program, std::env::current_exe().unwrap());
+                assert_eq!(
+                    config.args,
+                    vec![std::ffi::OsString::from(PDF_WORKER_SUBCOMMAND)]
+                );
+                let defaults = PdfWorkerConfig::new("x");
+                assert_eq!(config.timeout, defaults.timeout);
+                assert_eq!(config.memory_limit_bytes, defaults.memory_limit_bytes);
+            }
+            PdfEngine::InProcess => panic!("o `kage convert` deve usar o worker isolado"),
+        }
     }
 }

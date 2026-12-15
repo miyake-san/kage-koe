@@ -5,29 +5,40 @@
 //! então a mesma entrada gera sempre os mesmos bytes. Falhas de compilação viram [`PdfError`] e
 //! não afetam captura nem transcrição (AGENTS.md §2).
 //!
-//! # Limites conhecidos (o chamador precisa tratá-los; ver RFC 07, risco #7)
+//! # Limites conhecidos (RFC 07, risco #7) e o caminho isolado (T21)
 //!
 //! - O Typst não impõe limite de tempo nem de memória: um documento hostil pode travar ou esgotar
-//!   a RAM. Rode `render_pdf` num worker/sidecar encerrável, com timeout.
+//!   a RAM. Para conteúdo que não foi gerado pelo próprio app, use [`render_pdf_isolated`]
+//!   (worker encerrável com timeout e limite de memória; ver [`isolated`]) em vez de
+//!   [`render_pdf`]. O `kage convert` já usa o caminho isolado.
 //! - `plugin(bytes(...))` executa WASM vindo do próprio documento (sem I/O, mas sem limite de
-//!   combustível). O emissor `DocumentIr` -> Typst da onda 2 não pode gerar código a partir de
-//!   conteúdo de usuário, só texto escapado.
+//!   combustível; o timeout do worker o interrompe). O emissor `RichDoc` -> Typst só gera texto
+//!   escapado a partir do conteúdo do usuário.
 //! - O interner de `FileId` do Typst é global e tem teto de 65.535 caminhos únicos por processo;
-//!   esgotá-lo causa pânico até reiniciar o processo.
-//! - O cache do `comemo` cresce a cada compilação; processos longos devem chamar
-//!   `typst::comemo::evict`.
+//!   esgotá-lo causa pânico até reiniciar o processo. O caminho isolado usa um processo por
+//!   documento.
+//! - O cache do `comemo` cresce a cada compilação: o worker ([`worker::serve`]) chama
+//!   `typst::comemo::evict` depois de cada uma; quem usa [`render_pdf`] num processo longo
+//!   precisa fazer o mesmo.
 //!
-//! Fora do escopo desta parte: converter `DocumentIr` -> markup Typst (com `escape_typst_text`) e
-//! DOCX. [`compose`] só anexa um corpo já em Typst ao tema.
+//! [`compose`] só anexa um corpo já em Typst ao tema; o emissor fica em `crate::typst_emit`.
 
 mod fonts;
+pub mod isolated;
+pub mod protocol;
+pub mod worker;
 mod world;
+
+use std::time::Duration;
 
 use thiserror::Error;
 use typst::diag::SourceDiagnostic;
 use typst::foundations::Smart;
 use typst_pdf::{PdfOptions, Timestamp};
 
+pub use isolated::{
+    render_pdf_isolated, render_pdf_isolated_with_files, PdfEngine, PdfWorkerConfig,
+};
 pub use world::{KageTypstWorld, DATE_INPUT, MAIN_PATH};
 
 /// Tema `executive-clean` completo (RFC 04 §3.5.2-B), embutido no binário.
@@ -48,6 +59,30 @@ pub enum PdfError {
     /// O documento compilou, mas a exportação para PDF falhou.
     #[error("falha ao exportar o PDF: {0}")]
     Export(String),
+    /// O worker isolado passou do tempo limite e foi morto (`SIGKILL`) e recolhido.
+    #[error(
+        "o motor PDF passou do tempo limite de {} ms; o worker (pid {pid}) foi encerrado",
+        timeout.as_millis()
+    )]
+    Timeout { timeout: Duration, pid: u32 },
+    /// O worker isolado passou do limite de memória e foi morto (macOS: pelo supervisor, com a
+    /// medição em `observed_bytes`; Linux: pelo `RLIMIT_AS`, sem medição).
+    #[error(
+        "o motor PDF passou do limite de memória de {} MiB; o worker (pid {pid}) foi encerrado{}",
+        limit_bytes / (1024 * 1024),
+        observed_bytes.map(|b| format!(" (uso medido: {} MiB)", b / (1024 * 1024))).unwrap_or_default()
+    )]
+    MemoryLimit {
+        limit_bytes: u64,
+        observed_bytes: Option<u64>,
+        pid: u32,
+    },
+    /// O worker isolado não pôde ser iniciado (executável inexistente, sem permissão).
+    #[error("worker do PDF indisponível: {0}")]
+    WorkerUnavailable(String),
+    /// O worker isolado morreu, entrou em pânico ou respondeu fora do protocolo.
+    #[error("falha no worker do PDF: {0}")]
+    WorkerFailed(String),
 }
 
 /// Compila `source` (markup Typst) em PDF, sem arquivos extras.
