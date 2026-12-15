@@ -64,3 +64,32 @@ opt-level = 3
 
 [profile.dev.package.rustfft]
 opt-level = 3
+
+# Motor PDF (Typst) otimizado em debug: sem isso, os testes de `emit_pdf` levavam ~8 s.
+# Cargo não aceita curinga aqui; a lista cobre as crates quentes do layout e da escrita do PDF.
+[profile.dev.package.typst-eval]
+opt-level = 3
+
+[profile.dev.package.typst-layout]
+opt-level = 3
+
+[profile.dev.package.typst-library]
+opt-level = 3
+
+[profile.dev.package.typst-realize]
+opt-level = 3
+
+[profile.dev.package.typst-pdf]
+opt-level = 3
+
+[profile.dev.package.typst-syntax]
+opt-level = 3
+
+[profile.dev.package.krilla]
+opt-level = 3
+
+[profile.dev.package.rustybuzz]
+opt-level = 3
+
+[profile.dev.package.ttf-parser]
+opt-level = 3

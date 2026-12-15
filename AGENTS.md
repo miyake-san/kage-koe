@@ -16,6 +16,7 @@ O repositório é dividido em **dois anéis estritamente separados**:
    - `kage-core-vad` (Silero ONNX VAD)
    - `kage-core-router` (roteamento resiliente com Circuit Breaker e failover)
    - `kage-core-stt` (Apple Speech, Whisper, Parakeet, APIs cloud)
+   - `kage-worker-stt` (worker encerrável de STT local: Whisper via IPC stdin/stdout; o `whisper-rs` só entra com a feature `whisper`)
    - `kage-core-diarization` (canal físico + voiceprints locais)
    - `kage-core-storage` (pastas locais legíveis + índice SQLite FTS5)
    - `kage-core-cli` (binário headless reutilizando o Core)
@@ -29,7 +30,7 @@ O repositório é dividido em **dois anéis estritamente separados**:
 ## 3. Regras de Engenharia e Stealth
 - **Zero-Bot & macOS Audio:** no macOS 14.2+, preferir `AudioHardwareCreateProcessTap` (`CATapDescription`) em vez de `ScreenCaptureKit` para evitar o indicador obrigatório de gravação de tela e capturar daemons de chamada.
 - **Stealth:** manter `LSUIElement = true`, `ActivationPolicy::Accessory`, `set_content_protected(true)` (`WDA_EXCLUDEFROMCAPTURE` no Windows; `NSWindow.sharingType = .none` + `NSPanel` no macOS) e modo 100% headless via atalhos globais + *Panic Hide* / auto-hide para cobrir limitações do `ScreenCaptureKit` no macOS 15+/26.
-- **Persistência Anti-Perda:** o áudio bruto deve ser persistido incrementalmente em disco *antes* de qualquer chamada a STT ou API externa.
+- **Persistência Anti-Perda:** o áudio bruto deve ser persistido incrementalmente em disco *antes* de qualquer chamada a STT ou API externa. Concretamente: no laço de ingestão, cada bloco é escrito no `.wav.part` antes de ser entregue à análise (VAD/STT); o flush acontece em até 1 s e o fsync em até 5 s; e uma falha ou um pânico da análise nunca interrompe nem atrasa a gravação.
 - **Isolamento de Memória:** modelos locais pesados (Whisper/Parakeet/LLMs/Voicebox) devem rodar em workers/sidecars encerráveis para devolver RAM/VRAM ao SO.
 - **Licenciamento:** `Biscotti` usa PolyForm Perimeter 1.0.1 (não copiar código; apenas design *clean-room*). `Humla`, `Voicebox`, `Anarlog` (app) e `Meetily` (Community) são MIT.
 - **Scripts:** todo shell script deve usar `set -euo pipefail` e ser idempotente. Nunca commitar credenciais, chaves de API, certificados privados (`.key`/`.p12`), gravações ou pesos de modelos.

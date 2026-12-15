@@ -331,12 +331,12 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 
 **Lote 4 concluído:** T13 ✅, T14 ✅, T17 ⏳ hardware, T20 ⏳ primeiro run do CI. Checagens verdes na árvore final. **Pendências que o lote deixou** (nenhuma bloqueia o lote 5):
 - **Fila durável sem consumidor:** nenhum código de produção chama `claim`/`claim_due_jobs`; o único produtor real é a outbox `summarize_session`; não há API de reprocesso de `dead_letter`; o SQL de `router_jobs` usa `max_attempts` 12 e o `ResilientRouter` cria jobs com 5; `recover_on_startup` só roda no `kage-core doctor`.
-- **Contrato de `DurableJobQueue`:** `lease_until_ms` com duplo uso, sem fencing de posse nos `mark_*`, chave `exec-{now_ms}` que colide (T14). Decisão do mantenedor se quiser mudar o contrato.
-- **Interação sem teste:** o `claim_due_jobs` manda para `dead_letter` o job com lease esgotado, mas o `requeue_stale_jobs` (via `kage-core doctor`) devolve a `pending` sem olhar `attempts`; em sequência, o job volta e `attempts` passa de `max_attempts`.
-- **`AGENTS.md` §2** não lista `kage-worker-stt` entre as crates do Anel Interno (não editei: é o contrato do repositório; o mantenedor decide). O comentário de `0002_router_pipeline_summaries.sql` ainda diz que o `SqliteRouterJobQueue` "fica para a onda 2" (migração imutável).
-- **`ProviderFailure`** sem variante "indisponível" (a falha fatal do Whisper vira `Transient`); `InvalidRequest` bloqueia o failover (T17).
-- **Estrutura:** `RichDoc` a promover ao `ir.rs` (T13); crate `kage-worker-protocol` para desfazer o ciclo stt ↔ worker e mover `whisper.rs` para o binário (T17).
-- **AGENTS.md §3 × código:** em `ingest.rs::run` o VAD/STT roda na mesma iteração em que o áudio entra no `.part` (flush de até 1 s, fsync a cada 5 s). A garantia real é "o áudio vai ao disco no mesmo laço", não "byte em mídia antes do STT". Vale o mantenedor conferir se esse é o sentido pretendido.
+- **Contrato de `DurableJobQueue`:** `lease_until_ms` com duplo uso, sem fencing de posse nos `mark_*`, chave `exec-{now_ms}` que colide (T14). **→ T25.**
+- **Interação sem teste:** o `claim_due_jobs` manda para `dead_letter` o job com lease esgotado, mas o `requeue_stale_jobs` (via `kage-core doctor`) devolve a `pending` sem olhar `attempts`; em sequência, o job volta e `attempts` passa de `max_attempts`. **→ T25.**
+- **`AGENTS.md` §2** não listava `kage-worker-stt`. **Corrigido em 2026-12-15.** O comentário de `0002_router_pipeline_summaries.sql` ainda diz que o `SqliteRouterJobQueue` "fica para a onda 2" (migração imutável, fica como está).
+- **`ProviderFailure`** sem variante "indisponível" (a falha fatal do Whisper vira `Transient`); `InvalidRequest` bloqueia o failover (T17). **→ T25.**
+- **Estrutura:** `RichDoc` a promover ao `ir.rs` (T13) **→ T27**; crate `kage-worker-protocol` para desfazer o ciclo stt ↔ worker e mover `whisper.rs` para o binário (T17) **→ T26**.
+- **AGENTS.md §3 × código:** em `ingest.rs::run` o bloco chega ao `AnalysisSink` (VAD síncrono, STT enfileirado) antes do `write_interleaved` da mesma iteração, e o sink roda sem `catch_unwind`. **Texto do §3 explicitado em 2026-12-15; o código fica com a T24.**
 - **Manifestos:** 6 dependências declaradas e não usadas (scheduler→storage/converter, voice-studio→stt, dictation→audio/stt, mcp→storage); `.github/dependabot.yml` para as ações; ações por SHA.
 - **Flake observado uma vez:** `session_store::tests::rebuilds_index_from_disk_when_database_is_lost` ("disk I/O error"); passou nas reexecuções e na suíte completa.
 
@@ -358,6 +358,10 @@ Antes de despachar qualquer tarefa, o orquestrador escreve a ficha dela (área d
 | T21 | Isolar o motor PDF num worker/sidecar com timeout, limite de memória e `comemo::evict` (limites do Typst registrados na T04; RFC 07 risco #7)                                                                                                                                   | T04, T13                 |
 | T22 | Follow-ups da T10: subcomando para `install_locale_assets`, mostrar o backend em uso no `live_probe`/`record`, mensagem de `ensure_speech_ready` que cite o analyzer, corrigir o vazamento de `SpeechAnalyzer` quando a finalização falha, e tratar fala vazia como final vazio | T10 validada em hardware |
 | T23 | Ligar o `kage-worker-stt` à CLI: `kage-core transcribe --engine whisper` (e `record`, se couber), com o idioma por canal da T16 | T16, T17 |
+| T24 | Anti-perda no `ingest.rs` (AGENTS.md §3): escrever o bloco no `.wav.part` antes de entregá-lo ao `AnalysisSink`, isolar pânico do sink (`catch_unwind`: a análise é desligada e a gravação continua, com evento no bus) e testes para as duas garantias | — |
+| T25 | Contrato de `DurableJobQueue`: separar `now_ms` do prazo do lease em `claim_due_jobs`, fencing de posse nos `mark_*`, chave de idempotência sem colisão, `requeue_stale_jobs` respeitando `attempts`/`max_attempts` (e um único `max_attempts` padrão), `ProviderFailure::Unavailable` (não abre o circuito por 10 min e não bloqueia o failover) e a falha fatal do Whisper migrada para ela | T14, T17 |
+| T26 | Crate `kage-worker-protocol` (core) com o protocolo IPC: `kage-core-stt` e `kage-worker-stt` dependem dela, o ciclo stt ↔ worker some e o `whisper.rs` fica só no binário do worker | T17 |
+| T27 | Promover o `RichDoc` da T13 ao `ir.rs` (IR estruturado da RFC 04 §3.3.1): `markdown.rs` produz o IR rico, os emissores Typst/DOCX o consomem, sem uma segunda leitura do Markdown | T13, T21 |
 
 ### Divisão em lotes (aprovada pelo mantenedor em 2026-12-15; o lote 4 começa agora)
 
@@ -367,8 +371,8 @@ O critério é o mesmo da onda 1: nenhuma tarefa de um lote edita o mesmo arquiv
 | Lote  | Tarefas            | Por quê                                                                                                                                                            |
 | ----- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **4** ✅ | T13, T14, T17, T20 | Áreas disjuntas: conversor + `apps/cli` (T13); storage e filas (T14); crate nova do worker STT (T17); CI e docs (T20)                                              |
-| **5** | T15, T16, T21      | T15 mexe no summarizer e usa o cofre (só leitura do storage); T16 na CLI (`record`); T21 no conversor (depois da T13)                                              |
-| **6** | T18, T19, T22, T23 | Todas mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6) |
+| **5** | T15, T16, T21, T24, T25 | T15 mexe no summarizer e na crate nova `kage-mod-llm`; T16 na CLI (`record`); T21 no conversor (depois da T13); T24 só no `kage-core-audio/src/ingest.rs`; T25 no router, em `router_jobs.rs` e no mapeamento de erro do `whisper_worker.rs`. Integração: T24 e T25 primeiro, porque a `ProviderFailure` nova pode exigir ajuste na T15 |
+| **6** | T18, T19, T22, T23, T26, T27 | T18, T19, T22 e T23 mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6). T26 mexe em stt/worker e T27 no conversor (depois da T21) |
 
 
 Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
@@ -383,6 +387,15 @@ Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
   - **Decidido:** seguir com a fonte oficial. O SHA-256 foi lido dos ponteiros Git LFS do repositório `ggerganov/whisper.cpp` no Hugging Face e conferido com a página `blob` do mesmo arquivo (2026-12-15; nenhum binário foi baixado): `ggml-large-v3-turbo-q5_0.bin` = `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2`, 574.041.195 bytes; `ggml-tiny.bin` (testes rápidos) = `be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21`, 77.691.713 bytes. URL: `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/<arquivo>`. Entra no catálogo pela T17.
 - **Perguntas em aberto da RFC 08 §6:** escopo da 1ª implementação, schema separado e HMAC de webhook (decide a T14 e a camada de workflows).
   - **Decidido pelo orquestrador, por delegação** (detalhe na RFC 08 §6): 1ª implementação só com o passo `export`; schema JSON separado só quando o motor existir; HMAC opcional no webhook (10 s, 3 tentativas). O motor de workflows não está na onda 2.
+
+Decisões sobre as pendências do lote 4 (2026-12-15, delegadas pelo mantenedor ao orquestrador; registro também na RFC 07 §6.1.1):
+
+- **`AGENTS.md` §2:** passa a listar `kage-worker-stt` no Anel Interno. **Aplicado.**
+- **`AGENTS.md` §3:** a garantia fica explícita ("bloco no `.wav.part` antes da análise; falha ou pânico da análise não para a gravação"). Hoje o `ingest.rs` entrega o bloco ao sink antes do disco, e um pânico do VAD derrubaria a thread de ingestão. **Texto aplicado; o código fica com a T24.**
+- **PDF sem timeout:** a T21 continua no lote 5; até ela, `kage convert` só com Markdown próprio.
+- **Contrato de `DurableJobQueue` e `ProviderFailure`:** corrigir agora, enquanto a fila não tem consumidor (T25).
+- **Dependências fora da tabela da RFC 07:** `libc`, `serde_json` e o protocolo IPC da T17 ficam como estão. O ciclo stt ↔ worker e o `RichDoc` paralelo ao IR são desfeitos (T26 e T27).
+- **`opt-level = 3` do Typst:** **aplicado** no `Cargo.toml` da raiz para 9 crates (`typst-eval`, `-layout`, `-library`, `-realize`, `-pdf`, `-syntax`, `krilla`, `rustybuzz`, `ttf-parser`). `emit_pdf` em debug: de 8,00 s para 0,61 s; o primeiro build fica cerca de 20 s mais longo.
 
 ### T13: Emissor `DocumentIr` → Typst + DOCX + `kage convert` · Marco 2, fatia 3
 
