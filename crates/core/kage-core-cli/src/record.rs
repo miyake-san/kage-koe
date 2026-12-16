@@ -84,6 +84,33 @@ fn backends_json(backends: &live::ChannelBackends) -> serde_json::Value {
         .into()
 }
 
+/// Avisos da análise (VAD/STT) para o resumo final: desligada (pânico do sink ou prazo do fim
+/// estourado) ou trechos descartados porque o sink não acompanhou. Nos dois casos o áudio em
+/// disco está completo; só a transcrição ao vivo perdeu trechos.
+fn analysis_notes(disabled: Option<&str>, dropped_ms: u64) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(reason) = disabled {
+        notes.push(format!("análise desligada: {reason}"));
+    }
+    if dropped_ms > 0 {
+        notes.push(format!(
+            "análise descartada: {dropped_ms} ms (o áudio em disco está completo)"
+        ));
+    }
+    notes
+}
+
+/// Os mesmos dados para o `--json` (`null` quando não houve ingestão).
+fn analysis_json(
+    disabled: Option<&str>,
+    dropped_ms: Option<u64>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut fields = serde_json::Map::new();
+    fields.insert("analysis_disabled".into(), disabled.into());
+    fields.insert("analysis_dropped_ms".into(), dropped_ms.into());
+    fields
+}
+
 /// Apaga a linha de status. O flush importa: avisos vão para o stderr, que não tem buffer, e
 /// sairiam grudados na linha de status ainda pendente no stdout.
 fn clear_line() {
@@ -139,6 +166,10 @@ fn show_bus(events: &mut tokio::sync::broadcast::Receiver<CoreEvent>, quiet: boo
             }) if !quiet => {
                 clear_line();
                 eprintln!("🎙 {}: {device_name}", live::label(channel));
+            }
+            Ok(CoreEvent::AudioAnalysisDisabled { reason, .. }) if !quiet => {
+                clear_line();
+                eprintln!("⚠ análise desligada: {reason}\n  O áudio continua gravando.");
             }
             Ok(_) | Err(TryRecvError::Lagged(_)) => {}
             Err(_) => break,
@@ -309,35 +340,41 @@ pub async fn run(
         .ingest
         .as_ref()
         .map(|i| i.recording.duration_ms() as f64 / 1000.0);
+    let analysis_disabled = outcome
+        .ingest
+        .as_ref()
+        .and_then(|i| i.analysis_disabled.as_deref());
+    let analysis_dropped_ms = outcome.ingest.as_ref().map(|i| i.analysis_dropped_ms);
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "session_id": f.session_id,
-                "session_dir": f.session_dir,
-                "status": f.status.as_str(),
-                "audio_path": f.audio_path,
-                "audio_seconds": audio_secs,
-                "transcript_txt_path": f.transcript_txt_path,
-                "transcript_json_path": f.transcript_json_path,
-                "segments": outcome.segments_saved,
-                "languages": { "mic": languages.mic, "remote": languages.remote },
-                "stt_backends": (!backends.is_empty()).then(|| backends_json(&backends)),
-                "bleed_gate": outcome.bleed_discarded.map(|n| serde_json::json!({
-                    "discarded": n,
-                    "ratio_threshold": bleed_gate.map(|g| g.ratio_threshold),
-                })),
-                "stt": outcome.stt.map(|s| serde_json::json!({
-                    "submitted": s.submitted,
-                    "finals": s.finals,
-                    "live": s.live,
-                    "timeouts": s.timeouts,
-                    "provider_errors": s.provider_errors,
-                })),
-                "dropped_frames": outcome.ingest.as_ref().map(|i| i.dropped_frames),
-                "warnings": outcome.warnings,
-            }))?
-        );
+        let mut doc = serde_json::json!({
+            "session_id": f.session_id,
+            "session_dir": f.session_dir,
+            "status": f.status.as_str(),
+            "audio_path": f.audio_path,
+            "audio_seconds": audio_secs,
+            "transcript_txt_path": f.transcript_txt_path,
+            "transcript_json_path": f.transcript_json_path,
+            "segments": outcome.segments_saved,
+            "languages": { "mic": languages.mic, "remote": languages.remote },
+            "stt_backends": (!backends.is_empty()).then(|| backends_json(&backends)),
+            "bleed_gate": outcome.bleed_discarded.map(|n| serde_json::json!({
+                "discarded": n,
+                "ratio_threshold": bleed_gate.map(|g| g.ratio_threshold),
+            })),
+            "stt": outcome.stt.map(|s| serde_json::json!({
+                "submitted": s.submitted,
+                "finals": s.finals,
+                "live": s.live,
+                "timeouts": s.timeouts,
+                "provider_errors": s.provider_errors,
+            })),
+            "dropped_frames": outcome.ingest.as_ref().map(|i| i.dropped_frames),
+            "warnings": outcome.warnings,
+        });
+        if let Some(fields) = doc.as_object_mut() {
+            fields.extend(analysis_json(analysis_disabled, analysis_dropped_ms));
+        }
+        println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
 
@@ -379,8 +416,42 @@ pub async fn run(
             );
         }
     }
+    for note in analysis_notes(analysis_disabled, analysis_dropped_ms.unwrap_or(0)) {
+        println!("  ⚠ {note}");
+    }
     for w in &outcome.warnings {
         println!("  ⚠ {w}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analysis_notes_show_disabled_reason_and_dropped_ms() {
+        assert!(analysis_notes(None, 0).is_empty());
+        let notes = analysis_notes(Some("pânico no AnalysisSink::on_audio"), 1_250);
+        assert_eq!(
+            notes,
+            vec![
+                "análise desligada: pânico no AnalysisSink::on_audio".to_string(),
+                "análise descartada: 1250 ms (o áudio em disco está completo)".to_string(),
+            ]
+        );
+        assert_eq!(analysis_notes(None, 40).len(), 1);
+    }
+
+    #[test]
+    fn analysis_json_carries_reason_and_dropped_ms() {
+        let fields = analysis_json(Some("prazo estourado"), Some(300));
+        assert_eq!(fields["analysis_disabled"], "prazo estourado");
+        assert_eq!(fields["analysis_dropped_ms"], 300);
+
+        let clean = analysis_json(None, Some(0));
+        assert!(clean["analysis_disabled"].is_null());
+        assert_eq!(clean["analysis_dropped_ms"], 0);
+        assert!(analysis_json(None, None)["analysis_dropped_ms"].is_null());
+    }
 }

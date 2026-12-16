@@ -8,9 +8,9 @@
 //!    (`[mic, sistema]`) no estéreo. O gravador é chamado em **toda** volta do laço, inclusive
 //!    nas ociosas (com um bloco vazio), para que o flush em até 1 s e o fsync em até 5 s
 //!    aconteçam também quando as trilhas param de entregar pacotes.
-//! 2. **Depois a análise:** o áudio de análise fica numa fila por trilha e só é entregue ao
-//!    [`AnalysisSink`] até a posição (no tempo da própria trilha) que o gravador já recebeu.
-//!    - No mono, a regra é estrita: nada chega ao sink antes de o bloco ter passado por
+//! 2. **Depois a análise:** o áudio de análise fica numa fila por trilha e só **entra no canal
+//!    da análise** até a posição (no tempo da própria trilha) que o gravador já recebeu.
+//!    - No mono, a regra é estrita: nada entra no canal antes de o bloco ter passado por
 //!      `write_interleaved`.
 //!    - No estéreo, a trilha que está à frente espera o alinhador. A espera é limitada em
 //!      **tempo de áudio**: cerca de `max_track_lead_ms` (500 ms) mais um bloco do reamostrador
@@ -18,11 +18,26 @@
 //!      completa com silêncio a trilha atrasada além disso.
 //!    - No fim da sessão, o resto da fila sai depois do `finish()` do gravador.
 //!
-//! **Pânico isolado:** cada chamada ao sink (`on_audio` e o `Drop`) roda sob `catch_unwind`. Um
-//! pânico desliga a análise pelo resto da sessão, publica [`CoreEvent::AudioAnalysisDisabled`]
+//! **Análise num thread próprio (RFC 01 §3.3.1, "MPSC VAD bounded"):** o [`AnalysisSink`] roda
+//! no thread `kage-audio-analysis`, alimentado por um canal **limitado**. O laço de ingestão só
+//! escreve no disco e envia com `try_send`; ele nunca espera o sink. A fila tem dois tetos:
+//! [`IngestConfig::analysis_queue_ms`] de áudio por trilha (padrão 5 s) e
+//! `ANALYSIS_QUEUE_MAX_BLOCKS` mensagens. Com a fila cheia, descarta-se o bloco **novo de
+//! análise** (contado em [`IngestReport::analysis_dropped_ms`]), nunca áudio do disco. O sink
+//! enxerga o descarte como um salto no `stream_ms`.
+//!
+//! **Fim da sessão:** depois do `finish()` do gravador, o resto da análise entra no canal (aqui
+//! o envio pode esperar, porque a gravação acabou) e o sink recebe a fila até
+//! [`IngestConfig::analysis_drain_timeout`] (padrão 5 s). Passado o prazo, o que sobrou é
+//! descartado e contado; se o thread de análise ainda estiver preso no sink, ele é abandonado
+//! (fica rodando sozinho até terminar) e o motivo vai em [`IngestReport::analysis_disabled`].
+//!
+//! **Pânico isolado:** cada chamada ao sink (`on_audio` e o `Drop`) roda sob `catch_unwind`,
+//! dentro do thread de análise. Um pânico desliga a análise pelo resto da sessão (o thread de
+//! análise descarta a fila e termina sozinho), publica [`CoreEvent::AudioAnalysisDisabled`]
 //! (quando há bus) e fica em [`IngestReport::analysis_disabled`]; a gravação segue até o fim.
-//! O sink que entrou em pânico **não** é descartado na hora: o `Drop` dele (que pode fazer flush
-//! sobre um estado deixado pela metade, ou travar) só roda depois do `finish()` do gravador.
+//! O `Drop` do sink (que pode fazer flush, ou travar) também roda só no thread de análise,
+//! nunca no thread de gravação.
 //!
 //! Limites do `catch_unwind`: ele não segura o que não é um pânico com unwind, e nesses casos o
 //! processo inteiro cai (o `.wav.part` fica recuperável pelo `doctor`):
@@ -30,16 +45,13 @@
 //! - pânico durante outro pânico (pânico duplo), que aborta;
 //! - falta de memória (OOM) e estouro de pilha;
 //! - um perfil futuro com `panic = "abort"`, que desliga o unwind.
-//!
-//! **Limite conhecido:** o sink roda no mesmo thread. Um sink lento (sem pânico) não atrasa o
-//! bloco já entregue ao gravador, mas atrasa a leitura dos anéis seguintes (que absorvem ~5 s
-//! antes de descartar). Por isso o sink não deve bloquear: o STT já é enfileirado fora dele.
 
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -53,8 +65,10 @@ use crate::AudioError;
 
 /// Recebe áudio mono na taxa de análise, em ordem, por canal físico.
 ///
-/// O bloco recebido já foi entregue ao gravador em disco. Um pânico aqui (ou no `Drop`) desliga a
-/// análise da sessão, sem parar a gravação.
+/// O bloco recebido já foi entregue ao gravador em disco. O sink roda num thread próprio
+/// (`kage-audio-analysis`): pode ser lento sem atrasar a gravação, mas o que não couber na fila
+/// é descartado (salto no `stream_ms`). Um pânico aqui (ou no `Drop`) desliga a análise da
+/// sessão, sem parar a gravação.
 pub trait AnalysisSink: Send {
     /// `stream_ms` = posição do primeiro sample deste bloco desde o início da trilha.
     fn on_audio(&mut self, channel: AudioChannelSource, samples: &[f32], stream_ms: u64);
@@ -82,6 +96,11 @@ pub struct IngestConfig {
     pub max_track_lead_ms: u64,
     pub poll_interval: Duration,
     pub recorder_timing: RecorderTiming,
+    /// Teto da fila do thread de análise, em ms de áudio **por trilha**. Acima disso, o bloco
+    /// novo de análise é descartado (o disco não perde nada).
+    pub analysis_queue_ms: u64,
+    /// Prazo, contado do fim da gravação, para o sink esvaziar a fila e terminar.
+    pub analysis_drain_timeout: Duration,
 }
 
 impl IngestConfig {
@@ -96,6 +115,8 @@ impl IngestConfig {
             max_track_lead_ms: 500,
             poll_interval: Duration::from_millis(5),
             recorder_timing: RecorderTiming::default(),
+            analysis_queue_ms: 5_000,
+            analysis_drain_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -107,10 +128,11 @@ pub struct IngestInputs {
     pub system: Option<PcmConsumer>,
 }
 
-/// Quanto a análise esperou pelo disco (relógio de parede, do bloco pronto até chegar ao sink).
+/// Latência extra da análise (relógio de parede, do bloco pronto até o sink começar a recebê-lo):
+/// a espera pelo disco mais o tempo na fila do thread de análise.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnalysisDelay {
-    /// Frames de análise entregues ao sink (somados entre trilhas).
+    /// Frames de análise entregues ao sink (somados entre trilhas; sem os descartados).
     pub delivered_frames: u64,
     /// Maior espera de um frame, em µs.
     pub max_hold_us: u64,
@@ -132,10 +154,14 @@ pub struct IngestReport {
     pub silence_alerts: Vec<AudioChannelSource>,
     /// `Some(motivo)` quando o sink entrou em pânico: em `on_audio` (a análise foi desligada no
     /// meio da sessão) **ou só no `Drop` final**, depois do fim da gravação (aí a análise rodou
-    /// a sessão inteira, mas o flush final do sink pode ter se perdido).
+    /// a sessão inteira, mas o flush final do sink pode ter se perdido). Também quando o thread
+    /// de análise não terminou dentro de [`IngestConfig::analysis_drain_timeout`].
     pub analysis_disabled: Option<String>,
-    /// Espera extra da análise por causa da regra "disco primeiro".
+    /// Espera extra da análise: regra "disco primeiro" mais a fila do thread de análise.
     pub analysis_delay: AnalysisDelay,
+    /// Análise descartada, em ms de áudio somados entre trilhas: fila cheia durante a sessão
+    /// (sink lento) ou prazo do fim estourado. Só a análise; o arquivo em disco fica completo.
+    pub analysis_dropped_ms: u64,
 }
 
 pub struct AudioIngestWorker {
@@ -144,7 +170,8 @@ pub struct AudioIngestWorker {
 }
 
 impl AudioIngestWorker {
-    /// Cria `audio.wav.part` imediatamente (antes de qualquer áudio) e inicia o thread de ingestão.
+    /// Cria `audio.wav.part` imediatamente (antes de qualquer áudio) e inicia os threads de
+    /// ingestão e de análise.
     pub fn spawn(
         config: IngestConfig,
         inputs: IngestInputs,
@@ -170,12 +197,13 @@ impl AudioIngestWorker {
             if stereo { 2 } else { 1 },
             config.recorder_timing,
         )?;
+        let analysis = Analysis::spawn(sink, &config, tracks.len(), bus.clone())?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("kage-audio-ingest".into())
-            .spawn(move || run(config, tracks, recorder, sink, bus, stop_flag))?;
+            .spawn(move || run(config, tracks, recorder, analysis, bus, stop_flag))?;
         Ok(Self { stop, handle })
     }
 
@@ -439,10 +467,20 @@ struct DelayStats {
 
 impl DelayStats {
     fn record(&mut self, frames: u64, hold: Duration) {
-        let us = u64::try_from(hold.as_micros()).unwrap_or(u64::MAX);
+        let us = duration_us(hold);
         self.frames += frames;
         self.weighted_us += u128::from(frames) * u128::from(us);
         self.max_us = self.max_us.max(us);
+    }
+
+    /// Soma um bloco que chegou ao sink: a espera pelo disco (já medida por frame no laço de
+    /// ingestão) mais o tempo que o bloco inteiro passou na fila.
+    fn record_block(&mut self, block: &AnalysisBlock, queued: Duration) {
+        let frames = block.samples.len() as u64;
+        let queued_us = duration_us(queued);
+        self.frames += frames;
+        self.weighted_us += block.held.weighted_us + u128::from(frames) * u128::from(queued_us);
+        self.max_us = self.max_us.max(block.held.max_us.saturating_add(queued_us));
     }
 
     fn summary(&self) -> AnalysisDelay {
@@ -457,41 +495,158 @@ impl DelayStats {
     }
 }
 
-/// O sink de análise, protegido: todo acesso passa por `catch_unwind`.
-struct Analysis {
-    sink: Option<Box<dyn AnalysisSink>>,
-    /// Sink que entrou em pânico: nunca mais é chamado, e o `Drop` dele espera o `close()`
-    /// (depois do `finish()` do gravador) para não rodar no meio da gravação.
-    poisoned: Option<Box<dyn AnalysisSink>>,
-    disabled: Option<String>,
-    delay: DelayStats,
+fn duration_us(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Teto de mensagens no canal da análise. A fila é limitada de fato pelo tempo de áudio
+/// ([`IngestConfig::analysis_queue_ms`]); este teto só segura blocos minúsculos (em tempo real,
+/// ~400 blocos/s com as duas trilhas, então 5 s cabem com folga).
+const ANALYSIS_QUEUE_MAX_BLOCKS: usize = 4_096;
+
+/// Um bloco de análise a caminho do sink (já entregue ao gravador).
+struct AnalysisBlock {
+    channel: AudioChannelSource,
+    samples: Vec<f32>,
+    stream_ms: u64,
+    /// Espera pelo disco de cada frame do bloco, até o envio.
+    held: DelayStats,
+    sent_at: Instant,
+}
+
+/// Estado da análise visto pelos dois threads. O laço de ingestão só toca os atômicos durante a
+/// gravação; o `Mutex` é do thread de análise (uma trava curta por bloco) e do fechamento.
+struct AnalysisShared {
+    /// Frames enviados e ainda não tirados da fila pelo thread de análise.
+    queued_frames: AtomicU64,
+    /// O sink entrou em pânico: o laço para de enviar.
+    dead: AtomicBool,
+    state: Mutex<AnalysisState>,
     session_id: SessionId,
     bus: Option<EventBus>,
 }
 
-impl Analysis {
-    fn new(sink: Box<dyn AnalysisSink>, session_id: SessionId, bus: Option<EventBus>) -> Self {
-        Self {
-            sink: Some(sink),
-            poisoned: None,
-            disabled: None,
-            delay: DelayStats::default(),
-            session_id,
-            bus,
+#[derive(Default)]
+struct AnalysisState {
+    disabled: Option<String>,
+    delay: DelayStats,
+    /// Frames que o thread de análise descartou (prazo do fim estourado).
+    dropped_frames: u64,
+    /// Fim do prazo para esvaziar a fila (definido no fim da gravação).
+    drain_deadline: Option<Instant>,
+}
+
+impl AnalysisShared {
+    fn state(&self) -> MutexGuard<'_, AnalysisState> {
+        // O sink nunca roda com a trava pega, então ela não fica envenenada; se ficar, o estado
+        // (contadores) continua utilizável.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Desliga a análise e avisa uma vez. Um segundo motivo só completa o primeiro.
+    fn disable(&self, reason: String) {
+        let publish = {
+            let mut state = self.state();
+            match state.disabled.as_mut() {
+                Some(first) => {
+                    first.push_str("; ");
+                    first.push_str(&reason);
+                    false
+                }
+                None => {
+                    state.disabled = Some(reason.clone());
+                    true
+                }
+            }
+        };
+        if publish {
+            if let Some(bus) = &self.bus {
+                bus.publish(CoreEvent::AudioAnalysisDisabled {
+                    session_id: self.session_id,
+                    reason,
+                });
+            }
         }
+    }
+}
+
+/// Lado da ingestão do thread de análise: envia sem esperar e descarta quando a fila enche.
+struct Analysis {
+    /// `None` depois do fechamento ou quando o thread de análise já saiu.
+    tx: Option<SyncSender<AnalysisBlock>>,
+    shared: Arc<AnalysisShared>,
+    handle: Option<JoinHandle<()>>,
+    /// Nunca recebe nada: fica desconectado quando o thread de análise termina.
+    done: Receiver<()>,
+    /// Teto da fila em frames de análise (somados entre trilhas).
+    budget_frames: u64,
+    /// Frames que a ingestão descartou (fila cheia).
+    dropped_frames: u64,
+    analysis_hz: u32,
+    drain_timeout: Duration,
+}
+
+/// Resumo da análise para o [`IngestReport`].
+struct AnalysisSummary {
+    disabled: Option<String>,
+    delay: AnalysisDelay,
+    dropped_ms: u64,
+}
+
+impl Analysis {
+    fn spawn(
+        sink: Box<dyn AnalysisSink>,
+        config: &IngestConfig,
+        tracks: usize,
+        bus: Option<EventBus>,
+    ) -> Result<Self, AudioError> {
+        let shared = Arc::new(AnalysisShared {
+            queued_frames: AtomicU64::new(0),
+            dead: AtomicBool::new(false),
+            state: Mutex::new(AnalysisState::default()),
+            session_id: config.session_id,
+            bus,
+        });
+        let (tx, rx) = mpsc::sync_channel(ANALYSIS_QUEUE_MAX_BLOCKS);
+        let (done_tx, done) = mpsc::channel::<()>();
+        let thread_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("kage-audio-analysis".into())
+            .spawn(move || analysis_thread(sink, rx, &thread_shared, done_tx))?;
+        let per_track = config.analysis_queue_ms * u64::from(config.analysis_sample_rate_hz) / 1000;
+        Ok(Self {
+            tx: Some(tx),
+            shared,
+            handle: Some(handle),
+            done,
+            budget_frames: per_track * tracks as u64,
+            dropped_frames: 0,
+            analysis_hz: config.analysis_sample_rate_hz,
+            drain_timeout: config.analysis_drain_timeout,
+        })
     }
 
     fn enabled(&self) -> bool {
-        self.sink.is_some()
+        self.tx.is_some() && !self.shared.dead.load(Ordering::Acquire)
     }
 
-    /// Entrega a análise de `track` até onde o disco cobre (`disk_frames` = frames reais da
-    /// trilha já no gravador), ou tudo (`None`, quando o disco já terminou).
-    fn deliver(&mut self, track: &mut Track, disk_frames: Option<u64>) {
-        let Some(sink) = self.sink.as_mut() else {
+    /// Envia a análise de `track` até onde o disco cobre (`disk_frames` = frames reais da trilha
+    /// já no gravador), ou tudo (`None`, quando o disco já terminou).
+    ///
+    /// Com `wait_until = None` (durante a gravação) o envio nunca espera: fila cheia descarta o
+    /// bloco. Com um prazo (fim da sessão, gravação já fechada) espera vaga até ele.
+    fn deliver(
+        &mut self,
+        track: &mut Track,
+        disk_frames: Option<u64>,
+        wait_until: Option<Instant>,
+    ) {
+        if !self.enabled() {
             track.discard_analysis();
             return;
-        };
+        }
         let produced = track.analysis_produced();
         let target = disk_frames.map_or(produced, |d| {
             produced.min(track.analysis_covered_by_disk(d))
@@ -500,62 +655,143 @@ impl Analysis {
             return;
         }
         let n = (target - track.analysis_delivered) as usize;
-        let channel = track.channel;
         let stream_ms = track.analysis_delivered * 1000 / u64::from(track.analysis_hz.max(1));
         let now = Instant::now();
-        let block = &track.analysis_pending[..n];
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            sink.on_audio(channel, block, stream_ms);
-        }));
-        track.consume_pending(target, now, &mut self.delay);
-        if let Err(payload) = outcome {
-            track.discard_analysis();
-            self.disable(format!(
-                "pânico no AnalysisSink::on_audio ({channel:?}): {}",
-                panic_message(payload.as_ref())
-            ));
-        }
+        let samples = track.analysis_pending[..n].to_vec();
+        let mut held = DelayStats::default();
+        track.consume_pending(target, now, &mut held);
+        self.send(
+            AnalysisBlock {
+                channel: track.channel,
+                samples,
+                stream_ms,
+                held,
+                sent_at: now,
+            },
+            wait_until,
+        );
     }
 
-    /// Desliga a análise pelo resto da sessão e avisa. O sink sai do caminho, mas o `Drop` dele
-    /// fica para o `close()`: aqui ainda estamos no meio da gravação.
-    fn disable(&mut self, reason: String) {
-        self.poisoned = self.sink.take();
-        self.mark_disabled(reason);
-    }
-
-    /// Fim da sessão, já com o gravador finalizado: descarta o sink (que pode fazer o flush
-    /// final no `Drop`) e devolve o resumo da análise.
-    fn close(mut self) -> (Option<String>, AnalysisDelay) {
-        if let Some(drop_panic) = guarded_drop(self.sink.take()) {
-            self.mark_disabled(format!("pânico no Drop do AnalysisSink: {drop_panic}"));
-        }
-        if let Some(drop_panic) = guarded_drop(self.poisoned.take()) {
-            // A análise já foi desligada (e avisada); só completa o motivo do relatório.
-            if let Some(reason) = self.disabled.as_mut() {
-                reason.push_str("; o Drop do sink também entrou em pânico: ");
-                reason.push_str(&drop_panic);
+    fn send(&mut self, mut block: AnalysisBlock, wait_until: Option<Instant>) {
+        let n = block.samples.len() as u64;
+        loop {
+            let Some(tx) = self.tx.as_ref() else {
+                return;
+            };
+            let queued = self.shared.queued_frames.load(Ordering::Acquire);
+            // Um bloco maior que o teto inteiro ainda passa com a fila vazia.
+            if queued == 0 || queued + n <= self.budget_frames {
+                // Conta antes de enviar: o thread de análise desconta ao receber.
+                self.shared.queued_frames.fetch_add(n, Ordering::AcqRel);
+                match tx.try_send(block) {
+                    Ok(()) => return,
+                    Err(TrySendError::Full(b)) => {
+                        self.shared.queued_frames.fetch_sub(n, Ordering::AcqRel);
+                        block = b;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        // O thread de análise saiu (pânico): análise desligada.
+                        self.shared.queued_frames.fetch_sub(n, Ordering::AcqRel);
+                        self.tx = None;
+                        return;
+                    }
+                }
+            }
+            match wait_until {
+                Some(deadline) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                _ => {
+                    self.dropped_frames += n;
+                    return;
+                }
             }
         }
-        (self.disabled.take(), self.delay.summary())
     }
 
-    fn mark_disabled(&mut self, reason: String) {
-        if let Some(bus) = &self.bus {
-            bus.publish(CoreEvent::AudioAnalysisDisabled {
-                session_id: self.session_id,
-                reason: reason.clone(),
-            });
+    /// Começa o prazo do fim da sessão (gravação já finalizada) e o devolve.
+    fn start_drain(&self) -> Instant {
+        let deadline = Instant::now() + self.drain_timeout;
+        self.shared.state().drain_deadline = Some(deadline);
+        deadline
+    }
+
+    /// Fecha o canal e espera o thread de análise até `deadline`. Se ele não terminar, fica
+    /// abandonado (continua sozinho até sair do sink); o que estava na fila conta como descartado.
+    fn close(mut self, deadline: Instant) -> AnalysisSummary {
+        drop(self.tx.take());
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let finished = !matches!(self.done.recv_timeout(wait), Err(RecvTimeoutError::Timeout));
+        let mut stranded = 0;
+        if finished {
+            if let Some(handle) = self.handle.take() {
+                if handle.join().is_err() {
+                    self.shared
+                        .disable("o thread de análise caiu fora do catch_unwind".into());
+                }
+            }
+        } else {
+            stranded = self.shared.queued_frames.load(Ordering::Acquire);
+            self.shared.disable(format!(
+                "a análise não terminou em {} ms depois do fim da gravação (sink lento ou \
+                 travado); o thread de análise foi abandonado",
+                self.drain_timeout.as_millis()
+            ));
         }
-        self.disabled = Some(reason);
+        let state = self.shared.state();
+        let dropped = self.dropped_frames + state.dropped_frames + stranded;
+        AnalysisSummary {
+            disabled: state.disabled.clone(),
+            delay: state.delay.summary(),
+            dropped_ms: dropped * 1000 / u64::from(self.analysis_hz.max(1)),
+        }
     }
 }
 
-impl Drop for Analysis {
-    /// Rede de segurança para as saídas por erro de I/O: o `Drop` do sink nunca derruba o thread.
-    fn drop(&mut self) {
-        let _ = guarded_drop(self.sink.take());
-        let _ = guarded_drop(self.poisoned.take());
+/// O thread de análise: entrega a fila ao sink, sob `catch_unwind`, e descarta o sink no fim.
+/// O `Drop` do sink roda sempre aqui, nunca no thread de gravação.
+fn analysis_thread(
+    sink: Box<dyn AnalysisSink>,
+    rx: Receiver<AnalysisBlock>,
+    shared: &AnalysisShared,
+    done: mpsc::Sender<()>,
+) {
+    // Descartado ao sair (inclusive por unwind): o `close()` vê o canal desconectado.
+    let _done = done;
+    let mut sink = sink;
+    let mut rx = Some(rx);
+    while let Some(block) = rx.as_ref().and_then(|r| r.recv().ok()) {
+        let n = block.samples.len() as u64;
+        let now = Instant::now();
+        {
+            let mut state = shared.state();
+            shared.queued_frames.fetch_sub(n, Ordering::AcqRel);
+            if state.drain_deadline.is_some_and(|d| now >= d) {
+                state.dropped_frames += n;
+                continue;
+            }
+            state
+                .delay
+                .record_block(&block, now.saturating_duration_since(block.sent_at));
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            sink.on_audio(block.channel, &block.samples, block.stream_ms);
+        }));
+        if let Err(payload) = outcome {
+            shared.dead.store(true, Ordering::Release);
+            shared.disable(format!(
+                "pânico no AnalysisSink::on_audio ({:?}): {}",
+                block.channel,
+                panic_message(payload.as_ref())
+            ));
+            // Solta a fila primeiro: a ingestão para de enviar e a memória volta já.
+            drop(rx.take());
+            break;
+        }
+    }
+    drop(rx);
+    if let Some(drop_panic) = guarded_drop(Some(sink)) {
+        shared.disable(format!("pânico no Drop do AnalysisSink: {drop_panic}"));
     }
 }
 
@@ -581,7 +817,7 @@ fn run(
     config: IngestConfig,
     mut tracks: Vec<Track>,
     mut recorder: WavPartRecorder,
-    sink: Box<dyn AnalysisSink>,
+    mut analysis: Analysis,
     bus: Option<EventBus>,
     stop: Arc<AtomicBool>,
 ) -> Result<IngestReport, AudioError> {
@@ -589,7 +825,6 @@ fn run(
     let lead_frames =
         (config.max_track_lead_ms * u64::from(config.disk_sample_rate_hz) / 1000) as usize;
     let mut disk = DiskPath::new(stereo, lead_frames);
-    let mut analysis = Analysis::new(sink, config.session_id, bus.clone());
     let mut alerts = Vec::new();
 
     loop {
@@ -619,9 +854,9 @@ fn run(
         // 1. Disco primeiro.
         disk.drain(false);
         disk.write(&mut recorder)?;
-        // 2. Análise só até onde o disco já cobre.
+        // 2. Análise só até onde o disco já cobre; o envio nunca espera o sink.
         for (idx, track) in tracks.iter_mut().enumerate() {
-            analysis.deliver(track, Some(disk.written(idx)));
+            analysis.deliver(track, Some(disk.written(idx)), None);
         }
 
         let drained = tracks.iter().all(|t| t.consumer.is_finished());
@@ -641,11 +876,13 @@ fn run(
     disk.drain(true);
     disk.write(&mut recorder)?;
     let recording = recorder.finish()?;
-    // O arquivo está completo: o resto da análise sai inteiro, e o sink é descartado por último.
+    // O arquivo está completo: o resto da análise vai para a fila (aqui o envio pode esperar
+    // vaga) e o sink a esvazia até o prazo; depois ele é descartado no próprio thread.
+    let deadline = analysis.start_drain();
     for track in tracks.iter_mut() {
-        analysis.deliver(track, None);
+        analysis.deliver(track, None, Some(deadline));
     }
-    let (analysis_disabled, analysis_delay) = analysis.close();
+    let summary = analysis.close(deadline);
 
     let received = |ch: AudioChannelSource| {
         tracks
@@ -665,8 +902,9 @@ fn run(
         padded_frames: disk.padded_frames(),
         gap_filled_ms: tracks.iter().map(|t| t.gap_filled_ms).sum(),
         silence_alerts: alerts,
-        analysis_disabled,
-        analysis_delay,
+        analysis_disabled: summary.disabled,
+        analysis_delay: summary.delay,
+        analysis_dropped_ms: summary.dropped_ms,
     })
 }
 
@@ -1091,6 +1329,12 @@ mod tests {
                 d.mean_hold_us, d.max_hold_us, d.delivered_frames
             );
             assert!(d.delivered_frames >= 60_000, "{d:?}");
+            assert_eq!(
+                report.analysis_dropped_ms, 0,
+                "sink rápido não perde análise"
+            );
+            // Meta da T28: média < 20 ms (disco + fila). O teto aqui tem margem para CI lento.
+            assert!(d.mean_hold_us <= 100_000, "média alta demais: {d:?}");
             // O teto de verdade é em tempo de áudio (max_track_lead_ms = 500 ms); este é relógio
             // de parede, então leva margem para CI lento.
             assert!(
@@ -1101,9 +1345,10 @@ mod tests {
     }
 
     #[test]
-    fn poisoned_sink_drop_runs_only_after_the_recording_is_finished() {
-        // Anel pequeno (64 pacotes ≈ 0,64 s): se o Drop do sink (que dorme 2 s) rodasse no meio
-        // da sessão, o laço pararia de drenar e o anel descartaria áudio.
+    fn poisoned_sink_drop_never_stalls_the_recording() {
+        // Anel pequeno (64 pacotes ≈ 0,64 s): se o Drop do sink (que dorme 2 s) rodasse no thread
+        // de gravação, o laço pararia de drenar e o anel descartaria áudio. Ele roda no thread
+        // de análise, logo depois do pânico.
         let dir = tempfile::tempdir().unwrap();
         let (mic_p, mic_c) = pcm_ring(64);
         let (sink, calls) = PanicSink::boxed_with_sleep(Some(5), false, Duration::from_secs(2));
@@ -1184,5 +1429,251 @@ mod tests {
         drop(p);
         let report = worker.stop().unwrap();
         assert_eq!(report.recording.frames, 4_800);
+    }
+
+    // ---- T28: análise num thread próprio -------------------------------------------------
+
+    #[derive(Default)]
+    struct SlowLog {
+        frames: AtomicU64,
+        /// Threads em que o sink rodou (`on_audio` e `Drop`), sem repetição.
+        threads: Mutex<Vec<String>>,
+        dropped: AtomicBool,
+    }
+
+    impl SlowLog {
+        fn note_thread(&self) {
+            let name = std::thread::current().name().unwrap_or("?").to_string();
+            let mut threads = self.threads.lock().unwrap();
+            if !threads.contains(&name) {
+                threads.push(name);
+            }
+        }
+    }
+
+    /// Sink que leva `factor`× o tempo real de cada bloco (a 16 kHz); o `Drop` dorme `drop_sleep`.
+    struct SlowSink {
+        factor: u32,
+        drop_sleep: Duration,
+        log: Arc<SlowLog>,
+    }
+
+    impl SlowSink {
+        fn boxed(factor: u32, drop_sleep: Duration) -> (Box<dyn AnalysisSink>, Arc<SlowLog>) {
+            let log = Arc::new(SlowLog::default());
+            let sink = Self {
+                factor,
+                drop_sleep,
+                log: Arc::clone(&log),
+            };
+            (Box::new(sink), log)
+        }
+    }
+
+    impl AnalysisSink for SlowSink {
+        fn on_audio(&mut self, _: AudioChannelSource, samples: &[f32], _: u64) {
+            self.log.note_thread();
+            self.log
+                .frames
+                .fetch_add(samples.len() as u64, Ordering::SeqCst);
+            let block = Duration::from_micros(samples.len() as u64 * 1_000_000 / ANALYSIS_HZ);
+            std::thread::sleep(block * self.factor);
+        }
+    }
+
+    impl Drop for SlowSink {
+        fn drop(&mut self) {
+            std::thread::sleep(self.drop_sleep);
+            self.log.note_thread();
+            self.log.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Sessão em tempo real (mic 48 kHz; no dual-track, sistema 48 kHz estéreo) com anéis de
+    /// `ring_packets`. Devolve também quanto o `stop()` levou.
+    fn timed_session(
+        ring_packets: usize,
+        dual: bool,
+        secs: u64,
+        drain_timeout: Duration,
+        sink: Box<dyn AnalysisSink>,
+        bus: Option<EventBus>,
+    ) -> (tempfile::TempDir, IngestReport, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mic_p, mic_c) = pcm_ring(ring_packets);
+        let (sys_p, sys_c) = pcm_ring(ring_packets);
+        let mode = if dual {
+            CaptureMode::MeetingDualTrack
+        } else {
+            CaptureMode::MicOnly
+        };
+        let mut cfg = config(dir.path(), mode);
+        cfg.analysis_drain_timeout = drain_timeout;
+        let inputs = IngestInputs {
+            mic: Some(mic_c),
+            system: dual.then_some(sys_c),
+        };
+        let worker = AudioIngestWorker::spawn(cfg, inputs, sink, bus).unwrap();
+        let mut backend = MockAudioBackend::new(
+            Some(sine(48_000, 1)),
+            dual.then(|| sine(48_000, 2)),
+            Duration::from_secs(secs),
+        );
+        backend.realtime = true;
+        let sinks = CaptureSinks {
+            mic: Some(mic_p),
+            system: dual.then_some(sys_p),
+            events: None,
+        };
+        backend.start(&CaptureConfig::default(), sinks).unwrap();
+        backend.wait_finished();
+        backend.stop().unwrap();
+        let t = Instant::now();
+        let report = worker.stop().unwrap();
+        (dir, report, t.elapsed())
+    }
+
+    fn delivered_ms(report: &IngestReport) -> u64 {
+        report.analysis_delay.delivered_frames * 1000 / ANALYSIS_HZ
+    }
+
+    fn assert_wav_complete(dir: &Path, report: &IngestReport, frames: u64, channels: u64) {
+        assert_eq!(report.dropped_frames, 0, "o anel não pode descartar áudio");
+        assert_eq!(report.mic_frames_received, frames);
+        assert_eq!(
+            report.recording.frames, frames,
+            "o WAV tem todas as amostras"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join(FINAL_FILE)).unwrap().len(),
+            44 + frames * 2 * channels
+        );
+    }
+
+    /// Critério 2 da T28: sink 10× mais lento que o tempo real, anéis pequenos (64 pacotes ≈
+    /// 0,64 s). Com o sink no thread de ingestão, os anéis transbordariam em menos de 1 s.
+    #[test]
+    fn slow_sink_never_delays_the_recording() {
+        let (sink, log) = SlowSink::boxed(10, Duration::ZERO);
+        let (dir, report, stop_took) =
+            timed_session(64, true, 3, Duration::from_millis(500), sink, None);
+
+        assert_wav_complete(dir.path(), &report, 144_000, 2);
+        assert!(
+            report.analysis_dropped_ms > 0,
+            "um sink 10× lento precisa perder análise: {report:?}"
+        );
+        // Nada some sem conta: entregue + descartado = o que as duas trilhas produziram (2 × 3 s).
+        let accounted = delivered_ms(&report) + report.analysis_dropped_ms;
+        assert!(
+            (accounted as i64 - 6_000).abs() <= 150,
+            "entregue {} ms + descartado {} ms",
+            delivered_ms(&report),
+            report.analysis_dropped_ms
+        );
+        assert!(log.frames.load(Ordering::SeqCst) <= report.analysis_delay.delivered_frames);
+        // Prazo do fim (0,5 s) + margem para CI lento.
+        assert!(
+            stop_took < Duration::from_secs(3),
+            "stop() levou {stop_took:?}"
+        );
+    }
+
+    /// Critérios 3 e 4 da T28: no fim, o sink recebe toda a fila (dentro do prazo), e tanto o
+    /// `on_audio` quanto o `Drop` rodam no thread de análise.
+    #[test]
+    fn end_of_session_drains_the_queue_into_the_sink_on_the_analysis_thread() {
+        // 3× o tempo real: em 1 s de gravação sobra ~0,7 s de fila, que leva ~2 s para esvaziar.
+        let (sink, log) = SlowSink::boxed(3, Duration::from_millis(100));
+        let (dir, report, _) = timed_session(
+            DEFAULT_RING_PACKETS,
+            false,
+            1,
+            Duration::from_secs(20),
+            sink,
+            None,
+        );
+
+        assert_wav_complete(dir.path(), &report, 48_000, 1);
+        assert_eq!(report.analysis_dropped_ms, 0, "{report:?}");
+        assert_eq!(report.analysis_disabled, None);
+        let sunk = log.frames.load(Ordering::SeqCst);
+        assert_eq!(sunk, report.analysis_delay.delivered_frames);
+        assert!((sunk as i64 - 16_000).abs() <= 1_200, "{sunk}");
+        assert!(
+            log.dropped.load(Ordering::SeqCst),
+            "o Drop do sink roda antes de o stop() voltar"
+        );
+        assert_eq!(
+            *log.threads.lock().unwrap(),
+            vec!["kage-audio-analysis".to_string()]
+        );
+    }
+
+    /// Critério 4 da T28: passado o prazo, o resto da fila é descartado e contado.
+    #[test]
+    fn end_of_session_deadline_discards_and_counts_the_rest() {
+        let (sink, _log) = SlowSink::boxed(10, Duration::ZERO);
+        let (dir, report, stop_took) = timed_session(
+            DEFAULT_RING_PACKETS,
+            false,
+            1,
+            Duration::from_millis(300),
+            sink,
+            None,
+        );
+
+        assert_wav_complete(dir.path(), &report, 48_000, 1);
+        assert!(report.analysis_dropped_ms > 0, "{report:?}");
+        let accounted = delivered_ms(&report) + report.analysis_dropped_ms;
+        assert!((accounted as i64 - 1_000).abs() <= 100, "{report:?}");
+        assert!(
+            stop_took < Duration::from_secs(3),
+            "stop() levou {stop_took:?}"
+        );
+    }
+
+    /// Critério 4 da T28: um sink travado (aqui, no `Drop`) não segura o fim da sessão além do
+    /// prazo; o thread de análise é abandonado e o motivo sai no relatório e no bus.
+    #[test]
+    fn stuck_sink_is_abandoned_after_the_drain_deadline() {
+        let bus = EventBus::new(16);
+        let mut rx = bus.subscribe();
+        let (sink, log) = SlowSink::boxed(0, Duration::from_secs(4));
+        let (dir, report, stop_took) = timed_session(
+            DEFAULT_RING_PACKETS,
+            false,
+            1,
+            Duration::from_millis(300),
+            sink,
+            Some(bus),
+        );
+
+        assert_wav_complete(dir.path(), &report, 48_000, 1);
+        assert!(
+            stop_took < Duration::from_millis(2_500),
+            "stop() levou {stop_took:?}"
+        );
+        assert!(
+            !log.dropped.load(Ordering::SeqCst),
+            "o Drop ainda está preso"
+        );
+        let reason = report.analysis_disabled.expect("prazo estourado informado");
+        assert!(reason.contains("abandonado"), "{reason}");
+        match rx.try_recv() {
+            Ok(CoreEvent::AudioAnalysisDisabled { reason: r, .. }) => assert_eq!(r, reason),
+            other => panic!("evento esperado, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn panicking_sink_runs_on_the_analysis_thread_and_frees_the_queue() {
+        let (dir, report, calls, events) = panicking_session(Some(2), false);
+
+        assert_recording_complete(dir.path(), &report);
+        assert_eq!(calls, 2);
+        assert_eq!(events.len(), 1);
+        // Depois do pânico a análise está desligada: nada é contado como descartado.
+        assert_eq!(report.analysis_dropped_ms, 0);
     }
 }
