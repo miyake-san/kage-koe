@@ -5,8 +5,21 @@
 # Segurança (AGENTS.md §3, DoD §2): sem segredos, sem `pull_request_target`, nenhum passo envia o
 # código a serviço externo; o token do repositório é somente leitura.
 #
+# Checkout sem `actions/checkout` (T30): o repositório usa `objectformat = sha256`. O
+# `actions/checkout@v4` sempre faz `git init` em SHA-1 e depois `git fetch origin +<sha-256>`, que
+# falha com "couldn't find remote ref" (1º run, 49834538613). Por isso os dois jobs fazem o checkout
+# com passos `git` explícitos (`git init --object-format=sha256`, `git remote add`,
+# `git fetch --depth=1` do commit e `git checkout --detach FETCH_HEAD`):
+#   - autenticação pelo `github.token` (somente leitura) num `http.<servidor>/.extraheader` passado
+#     por variáveis `GIT_CONFIG_*` só ao processo do `git fetch`: o token nunca vai para o
+#     `.git/config`, para a linha de comando nem para o log (o cabeçalho é mascarado);
+#   - em `push`, o commit é o `github.sha`; em `pull_request`, é a ponta do PR
+#     (`github.event.pull_request.head.sha`), e não o merge de teste `refs/pull/N/merge` que o
+#     `actions/checkout` usaria: o CI valida o commit do PR como ele está, sem a base atual.
+#   - os dois jobs repetem o mesmo passo; se mudar um, mude o outro.
+# Quando o `actions/checkout` aceitar repositórios SHA-256, este passo pode voltar a ser a ação.
+#
 # Ações usadas (todas oficiais da organização `actions/`, fixadas na tag major):
-#   - actions/checkout@v4
 #   - actions/cache@v4
 # A toolchain Rust vem do `rustup` já instalado nos runners (sem ação de terceiros).
 name: CI
@@ -40,10 +53,30 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      # Checkout manual num repositório SHA-256 (ver o topo do arquivo). Igual nos dois jobs.
+      - name: Checkout (git, SHA-256)
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+          CHECKOUT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          repo_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${CHECKOUT_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet --object-format=sha256 .
+          if git remote get-url origin >/dev/null 2>&1; then
+            git remote set-url origin "${repo_url}"
+          else
+            git remote add origin "${repo_url}"
+          fi
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git fetch --depth=1 --no-tags origin "${CHECKOUT_SHA}"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${CHECKOUT_SHA}"
+          git log -1 --format='Checkout: %H %s'
 
       # `libdbus-sys` (keyring `sync-secret-service`, usado por `kage-core-storage`) exige
       # `pkg-config` e os headers do libdbus para compilar em Linux.
@@ -91,10 +124,30 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      # Checkout manual num repositório SHA-256 (ver o topo do arquivo). Igual nos dois jobs.
+      - name: Checkout (git, SHA-256)
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+          CHECKOUT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          repo_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${CHECKOUT_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet --object-format=sha256 .
+          if git remote get-url origin >/dev/null 2>&1; then
+            git remote set-url origin "${repo_url}"
+          else
+            git remote add origin "${repo_url}"
+          fi
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git fetch --depth=1 --no-tags origin "${CHECKOUT_SHA}"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${CHECKOUT_SHA}"
+          git log -1 --format='Checkout: %H %s'
 
       - name: Toolchain Rust (stable, clippy)
         run: |
