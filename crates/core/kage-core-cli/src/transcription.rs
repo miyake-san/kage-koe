@@ -1,4 +1,5 @@
-//! Orquestrador de transcrição em lote de um arquivo (`kage-core transcribe`).
+//! Orquestrador de transcrição em lote de um arquivo (`kage-core transcribe`) e da retranscrição
+//! de uma sessão existente (`kage-core transcribe --session <id>`, [`retranscribe_session`]).
 //!
 //! Independente de SO e de provedor: recebe o arquivo de áudio (`.wav`/`.flac`), o store, um motor
 //! de STT **por injeção** e um detector de VAD por canal. A lógica (_decode → split de canais →
@@ -19,7 +20,7 @@ use chrono::{DateTime, Utc};
 use kage_core_bus::{
     AudioChannelSource, CaptureMode, SessionId, SessionMetadata, TranscriptSegment,
 };
-use kage_core_storage::{SessionStore, StorageError};
+use kage_core_storage::{SessionStatus, SessionStore, StorageError, TranscriptFile};
 use kage_core_vad::{SpeechSegmenter, VadConfig, VadSpeechChunk, VoiceActivityDetector};
 use thiserror::Error;
 use uuid::Uuid;
@@ -45,6 +46,17 @@ pub enum TranscribeError {
     Unsupported(String),
     #[error("tarefa interna abortada: {0}")]
     Join(String),
+    #[error("nenhuma sessão com o id `{0}` (veja os ids com `kage-core sessions --json`)")]
+    SessionNotFound(String),
+    #[error("o prefixo `{prefix}` serve para mais de uma sessão ({}); use mais caracteres do id", .matches.join(", "))]
+    AmbiguousSession {
+        prefix: String,
+        matches: Vec<String>,
+    },
+    #[error("a sessão {0} ainda não terminou: {1}")]
+    SessionActive(String, String),
+    #[error("a sessão {0} não tem áudio para retranscrever (procurei `audio.flac` e `audio.wav` em {1})")]
+    NoAudio(String, String),
 }
 
 /// Áudio decodificado em PCM interleaved `f32` (canal em `channels`, taxa original).
@@ -304,6 +316,211 @@ pub async fn transcribe_with(
     let wav_path = dir.join("audio.wav");
     write_pcm16_wav(&wav_path, &decoded)?;
 
+    let (segments, bleed_discarded) = transcribe_tracks(
+        session_id,
+        &decoded,
+        &tracks,
+        &languages,
+        gate.as_mut(),
+        engine.as_ref(),
+        vads,
+    )?;
+
+    if !segments.is_empty() {
+        store.append_segments(&segments).await?;
+    }
+
+    let finalized = store.finalize_session(session_id, Utc::now()).await?;
+
+    Ok(TranscribeOutcome {
+        session_id,
+        session_dir: dir,
+        segment_count: finalized.segment_count,
+        bleed_discarded: gate.is_some().then_some(bleed_discarded),
+        audio_path: finalized.audio_path,
+        transcript_txt_path: finalized.transcript_txt_path,
+        transcript_json_path: finalized.transcript_json_path,
+    })
+}
+
+/// Arquivos de áudio final de uma sessão, na ordem de preferência para retranscrever: o FLAC
+/// verificado; o WAV quando a conversão falhou (ou o formato final configurado é WAV).
+const SESSION_AUDIO_FILES: [&str; 2] = ["audio.flac", "audio.wav"];
+
+/// Uma sessão encerrada pronta para retranscrever (`kage-core transcribe --session <id>`).
+#[derive(Debug, Clone)]
+pub struct SessionAudio {
+    pub session_id: SessionId,
+    pub session_dir: PathBuf,
+    /// `audio.flac`, ou `audio.wav` se a conversão para FLAC falhou.
+    pub audio_path: PathBuf,
+    /// O canal de todos os segmentos do transcript atual, quando é um só (`None` se misturado ou
+    /// vazio). Serve de padrão para o `--channel` de um áudio mono: retranscrever um
+    /// `record --mic-only` mantém "Você".
+    pub previous_channel: Option<AudioChannelSource>,
+}
+
+/// Acha a sessão pelo id ou por um prefixo único dele e confere que ela pode ser retranscrita:
+/// existe, já terminou (sem `status = recording` e sem `*.part` na pasta) e tem áudio final.
+pub async fn find_session_audio(
+    store: &dyn SessionStore,
+    id_or_prefix: &str,
+) -> Result<SessionAudio, TranscribeError> {
+    let wanted = id_or_prefix.trim();
+    // Até 6 candidatos bastam para dizer "ambíguo" e listar alguns.
+    let found = store.find_sessions_by_id_prefix(wanted, 6).await?;
+    let session = match found.as_slice() {
+        [] => return Err(TranscribeError::SessionNotFound(wanted.to_string())),
+        [one] => one,
+        many => {
+            // Um id completo nunca é ambíguo (é prefixo só de si mesmo); aqui é sempre prefixo.
+            return Err(TranscribeError::AmbiguousSession {
+                prefix: wanted.to_string(),
+                matches: many.iter().map(|s| s.session_id.to_string()).collect(),
+            });
+        }
+    };
+    let id = session.session_id.to_string();
+    let dir = session.dir_path.clone();
+    if session.status == SessionStatus::Recording {
+        return Err(TranscribeError::SessionActive(
+            id,
+            "ela está em gravação (se o processo morreu, rode `kage-core doctor` antes)".into(),
+        ));
+    }
+    if let Some(part) = part_file_in(&dir)? {
+        return Err(TranscribeError::SessionActive(
+            id,
+            format!("há uma gravação em andamento ({})", part.display()),
+        ));
+    }
+    let audio_path = SESSION_AUDIO_FILES
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+        .ok_or_else(|| TranscribeError::NoAudio(id.clone(), dir.display().to_string()))?;
+    Ok(SessionAudio {
+        session_id: session.session_id,
+        previous_channel: previous_channel(&dir),
+        session_dir: dir,
+        audio_path,
+    })
+}
+
+/// O primeiro `*.part` da pasta (áudio que outro processo ainda grava).
+fn part_file_in(dir: &Path) -> Result<Option<PathBuf>, TranscribeError> {
+    let mut parts: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "part"))
+        .collect();
+    parts.sort();
+    Ok(parts.into_iter().next())
+}
+
+/// O canal único dos segmentos do `transcript.json` atual (`None` se não há arquivo, segmento ou
+/// se há mais de um canal).
+fn previous_channel(dir: &Path) -> Option<AudioChannelSource> {
+    let bytes = std::fs::read(dir.join("transcript.json")).ok()?;
+    let file: TranscriptFile = serde_json::from_slice(&bytes).ok()?;
+    let first = file.segments.first()?.channel;
+    file.segments
+        .iter()
+        .all(|s| s.channel == first)
+        .then_some(first)
+}
+
+/// Pedido de retranscrição de uma sessão (as mesmas opções do `transcribe` de arquivo, menos
+/// título e etiquetas, que já são da sessão).
+#[derive(Debug, Clone)]
+pub struct RetranscribeRequest {
+    /// Idioma do mic ("Você"); o do sistema vem de [`TranscribeOptions::language_remote`].
+    pub language: String,
+    /// Canal usado quando o áudio da sessão é mono.
+    pub mono_channel: AudioChannelSource,
+}
+
+/// Resultado da retranscrição.
+#[derive(Debug)]
+pub struct RetranscribeOutcome {
+    pub session_id: SessionId,
+    pub session_dir: PathBuf,
+    /// O áudio relido (`audio.flac` ou `audio.wav`).
+    pub audio_path: PathBuf,
+    pub segment_count: usize,
+    /// Falas do mic descartadas pelo bleed gate (`None` = gate desligado ou áudio mono).
+    pub bleed_discarded: Option<u64>,
+    pub transcript_txt_path: PathBuf,
+    pub transcript_json_path: PathBuf,
+    /// `transcript.prev.json`, com o transcript que foi trocado.
+    pub previous_transcript_path: Option<PathBuf>,
+}
+
+/// Retranscreve o áudio final de uma sessão encerrada e troca o transcript dela
+/// ([`SessionStore::replace_transcript`]: atômico, o anterior fica em `transcript.prev.json`).
+///
+/// Mesmo pipeline do `transcribe` de arquivo (VAD por canal, bleed gate no estéreo, idioma por
+/// canal); o áudio, os metadados e o resumo da sessão não mudam. Se a decodificação ou o STT
+/// falharem, o transcript antigo fica intacto.
+pub async fn retranscribe_session(
+    store: Arc<dyn SessionStore>,
+    engine: Arc<dyn SttEngine>,
+    target: &SessionAudio,
+    req: RetranscribeRequest,
+    options: TranscribeOptions,
+    vads: Vec<(AudioChannelSource, Box<dyn VoiceActivityDetector>)>,
+) -> Result<RetranscribeOutcome, TranscribeError> {
+    let decoded = decode_audio(&target.audio_path)?;
+    if decoded.interleaved.is_empty() {
+        return Err(TranscribeError::Empty(format!(
+            "{}",
+            target.audio_path.display()
+        )));
+    }
+    let (mode, tracks) = split_channels(&decoded, req.mono_channel);
+    let languages = ChannelLanguages::new(req.language, options.language_remote);
+    let mut gate = options
+        .bleed_gate
+        .filter(|_| mode == CaptureMode::MeetingDualTrack)
+        .map(|config| BleedGate::new(config, VadConfig::meeting_default().sample_rate_hz));
+
+    let (segments, bleed_discarded) = transcribe_tracks(
+        target.session_id,
+        &decoded,
+        &tracks,
+        &languages,
+        gate.as_mut(),
+        engine.as_ref(),
+        vads,
+    )?;
+    let replaced = store
+        .replace_transcript(target.session_id, &segments)
+        .await?;
+
+    Ok(RetranscribeOutcome {
+        session_id: target.session_id,
+        session_dir: replaced.session_dir,
+        audio_path: target.audio_path.clone(),
+        segment_count: replaced.segment_count,
+        bleed_discarded: gate.is_some().then_some(bleed_discarded),
+        transcript_txt_path: replaced.transcript_txt_path,
+        transcript_json_path: replaced.transcript_json_path,
+        previous_transcript_path: replaced.previous_transcript_path,
+    })
+}
+
+/// O miolo comum ao `transcribe` de arquivo e à retranscrição de sessão: VAD por canal (16 kHz),
+/// bleed gate nas falas do mic, STT e segmentos finais em ordem de tempo, cada um com o idioma do
+/// seu canal. Devolve os segmentos e quantas falas do mic o gate descartou (0 sem gate).
+fn transcribe_tracks(
+    session_id: SessionId,
+    decoded: &DecodedAudio,
+    tracks: &[ChannelTrack],
+    languages: &ChannelLanguages,
+    mut gate: Option<&mut BleedGate>,
+    engine: &dyn SttEngine,
+    vads: Vec<(AudioChannelSource, Box<dyn VoiceActivityDetector>)>,
+) -> Result<(Vec<TranscriptSegment>, u64), TranscribeError> {
     // Um VAD por canal.
     let vad_config = VadConfig::meeting_default();
     type DetectionTrack = (
@@ -400,22 +617,7 @@ pub async fn transcribe_with(
         .collect();
     // Ordem de tempo da sessão, independente da ordem em que o motor devolveu.
     segments.sort_by_key(|s| (s.start_ms, s.end_ms));
-
-    if !segments.is_empty() {
-        store.append_segments(&segments).await?;
-    }
-
-    let finalized = store.finalize_session(session_id, Utc::now()).await?;
-
-    Ok(TranscribeOutcome {
-        session_id,
-        session_dir: dir,
-        segment_count: finalized.segment_count,
-        bleed_discarded: gate.is_some().then_some(bleed_discarded),
-        audio_path: finalized.audio_path,
-        transcript_txt_path: finalized.transcript_txt_path,
-        transcript_json_path: finalized.transcript_json_path,
-    })
+    Ok((segments, bleed_discarded))
 }
 
 /// Grava PCM interleaved `f32` como WAV PCM 16-bit, mantendo taxa e canais originais.
@@ -515,12 +717,18 @@ mod tests {
     struct FakeCollector {
         chunks: Mutex<Vec<VadSpeechChunk>>,
         n: AtomicUsize,
+        /// Texto de cada fala: `<prefixo>-<n>`.
+        prefix: &'static str,
     }
     impl FakeCollector {
         fn new() -> Arc<Self> {
+            Self::with_prefix("síntese")
+        }
+        fn with_prefix(prefix: &'static str) -> Arc<Self> {
             Arc::new(Self {
                 chunks: Mutex::new(Vec::new()),
                 n: AtomicUsize::new(0),
+                prefix,
             })
         }
     }
@@ -539,7 +747,7 @@ mod tests {
                     channel: c.channel,
                     start_ms: c.start_ms,
                     end_ms: c.end_ms,
-                    text: format!("síntese-{n}"),
+                    text: format!("{}-{n}", self.prefix),
                     provider: "fake".into(),
                 });
             }
@@ -904,5 +1112,307 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rec, 0, "nenhuma sessão em `recording` após erro de entrada");
+    }
+
+    // --- Retranscrição (`transcribe --session`) -------------------------------------------
+
+    /// Retranscreve `target` com o motor falso `<prefix>-<n>`, montando os VADs pelos canais do
+    /// áudio da sessão (como o `transcribe.rs` faz).
+    async fn retranscribe_with(
+        store: Arc<dyn SessionStore>,
+        target: &SessionAudio,
+        prefix: &'static str,
+        mono_channel: AudioChannelSource,
+        options: TranscribeOptions,
+    ) -> Result<RetranscribeOutcome, TranscribeError> {
+        let decoded = decode_audio(&target.audio_path)?;
+        let (_mode, tracks) = split_channels(&decoded, mono_channel);
+        let sources: Vec<AudioChannelSource> = tracks.into_iter().map(|t| t.source).collect();
+        retranscribe_session(
+            store,
+            FakeCollector::with_prefix(prefix),
+            target,
+            RetranscribeRequest {
+                language: "pt-BR".into(),
+                mono_channel,
+            },
+            options,
+            energy_vads(&sources),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn retranscribe_session_replaces_the_transcript_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        // Você em 0,2–1,0 s e Remoto em 2,0–3,0 s, transcritos antes pelo motor "síntese".
+        let mut left = burst(48_000, 0.2, 1.0);
+        left.extend(std::iter::repeat_n(3e-4, 48_000 * 2));
+        let right = burst(48_000, 2.0, 3.0);
+        let wav = write_wav(&root.path().join("reuniao.wav"), 48_000, 2, &[left, right]);
+        let first = transcribe_wav(
+            root.path(),
+            FakeCollector::new(),
+            &wav,
+            AudioChannelSource::SystemAudio,
+        )
+        .await
+        .unwrap();
+        let meta_before = std::fs::read(first.session_dir.join("metadata.json")).unwrap();
+        let json_before = std::fs::read(&first.transcript_json_path).unwrap();
+
+        // Prefixo do id (8 caracteres), como o usuário copiaria do `sessions --json`.
+        let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+        let prefix = first.session_id.to_string()[..8].to_string();
+        let target = find_session_audio(store.as_ref(), &prefix).await.unwrap();
+        assert_eq!(target.session_id, first.session_id);
+        assert!(target.audio_path.ends_with("audio.flac"));
+        assert_eq!(target.previous_channel, None, "dois canais no transcript");
+
+        let options = TranscribeOptions {
+            language_remote: Some("en-US".into()),
+            bleed_gate: None,
+        };
+        let out = retranscribe_with(
+            store.clone(),
+            &target,
+            "refeito",
+            AudioChannelSource::SystemAudio,
+            options,
+        )
+        .await
+        .unwrap();
+
+        // Mesma sessão, mesma pasta; nenhuma sessão nova.
+        assert_eq!(out.session_id, first.session_id);
+        assert_eq!(out.session_dir, first.session_dir);
+        assert_eq!(out.segment_count, 2);
+        assert_eq!(store.list_sessions(10, 0).await.unwrap().len(), 1);
+
+        // A busca acha o transcript novo e não o antigo.
+        let hits = store.search_fts("refeito", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, first.session_id);
+        assert!(store.search_fts("sintese", 10).await.unwrap().is_empty());
+
+        // Disco: o anterior em `transcript.prev.json`, o novo com o idioma de cada canal.
+        assert_eq!(
+            std::fs::read(out.previous_transcript_path.as_ref().unwrap()).unwrap(),
+            json_before
+        );
+        let txt = std::fs::read_to_string(&out.transcript_txt_path).unwrap();
+        assert!(txt.contains("Você: refeito-") && txt.contains("Remoto: refeito-"));
+        assert!(!txt.contains("síntese"), "{txt}");
+        let file: kage_core_storage::TranscriptFile =
+            serde_json::from_slice(&std::fs::read(&out.transcript_json_path).unwrap()).unwrap();
+        let langs: Vec<_> = file
+            .segments
+            .iter()
+            .map(|s| (s.channel, s.language.as_deref()))
+            .collect();
+        assert_eq!(
+            langs,
+            [
+                (AudioChannelSource::LocalMic, Some("pt-BR")),
+                (AudioChannelSource::SystemAudio, Some("en-US")),
+            ]
+        );
+
+        // Áudio e metadados da sessão não mudam.
+        assert_eq!(
+            std::fs::read(first.session_dir.join("metadata.json")).unwrap(),
+            meta_before
+        );
+        assert!(out.audio_path.ends_with("audio.flac"));
+    }
+
+    #[tokio::test]
+    async fn retranscribe_runs_the_bleed_gate_on_stereo_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let wav = echo_wav(root.path());
+        let first = transcribe_wav_with(
+            root.path(),
+            &wav,
+            AudioChannelSource::SystemAudio,
+            TranscribeOptions {
+                bleed_gate: None,
+                ..TranscribeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(first.segment_count, 2, "sem gate, o eco virou \"Você\"");
+
+        let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+        let target = find_session_audio(store.as_ref(), &first.session_id.to_string())
+            .await
+            .unwrap();
+        let out = retranscribe_with(
+            store,
+            &target,
+            "limpo",
+            AudioChannelSource::SystemAudio,
+            TranscribeOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.bleed_discarded, Some(1));
+        assert_eq!(out.segment_count, 1);
+        let txt = std::fs::read_to_string(&out.transcript_txt_path).unwrap();
+        assert!(txt.contains("Remoto:") && !txt.contains("Você:"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn retranscribe_falls_back_to_wav_and_keeps_the_mono_channel() {
+        let root = tempfile::tempdir().unwrap();
+        // Formato final WAV: a sessão fica só com `audio.wav` (o caso "a conversão falhou").
+        let wav_store = |root: &Path| -> Arc<dyn SessionStore> {
+            Arc::new(store(root).with_final_audio_format(kage_core_storage::FinalAudioFormat::Wav))
+        };
+        let mono = write_wav(
+            &root.path().join("so-mic.wav"),
+            16_000,
+            1,
+            &[burst(16_000, 0.3, 1.5)],
+        );
+        let first = transcribe_with(
+            wav_store(root.path()),
+            FakeCollector::new(),
+            TranscribeRequest {
+                input_path: mono,
+                title: Some("Só mic".into()),
+                tags: Vec::new(),
+                language: "pt-BR".into(),
+                mono_channel: AudioChannelSource::LocalMic,
+                started_at: Utc::now(),
+            },
+            TranscribeOptions::default(),
+            energy_vads(&[AudioChannelSource::LocalMic]),
+        )
+        .await
+        .unwrap();
+        assert!(first.audio_path.as_ref().unwrap().ends_with("audio.wav"));
+
+        let store = wav_store(root.path());
+        let target = find_session_audio(store.as_ref(), &first.session_id.to_string())
+            .await
+            .unwrap();
+        assert!(target.audio_path.ends_with("audio.wav"));
+        assert_eq!(target.previous_channel, Some(AudioChannelSource::LocalMic));
+
+        let mono_channel = target
+            .previous_channel
+            .unwrap_or(AudioChannelSource::SystemAudio);
+        let out = retranscribe_with(
+            store,
+            &target,
+            "outra",
+            mono_channel,
+            TranscribeOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.bleed_discarded, None, "mono: sem gate");
+        let txt = std::fs::read_to_string(&out.transcript_txt_path).unwrap();
+        assert!(txt.contains("Você: outra-0"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn find_session_audio_rejects_unknown_ambiguous_active_or_silent_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let sqlite = store(root.path());
+        let store: &dyn SessionStore = &sqlite;
+
+        let err = find_session_audio(store, "0badc0de").await.unwrap_err();
+        assert!(matches!(err, TranscribeError::SessionNotFound(_)), "{err}");
+        let err = find_session_audio(store, "não-é-id").await.unwrap_err();
+        assert!(matches!(err, TranscribeError::SessionNotFound(_)), "{err}");
+
+        // Dois ids com o mesmo começo, ainda gravando.
+        let a: SessionId = "abcdef01-2345-4678-9abc-000000000001".parse().unwrap();
+        let b: SessionId = "abcdef01-2345-4678-9abc-000000000002".parse().unwrap();
+        for id in [a, b] {
+            store
+                .create_session(
+                    id,
+                    CaptureMode::MicOnly,
+                    Utc::now(),
+                    &SessionMetadata::default(),
+                )
+                .await
+                .unwrap();
+        }
+        let err = find_session_audio(store, "abcdef01").await.unwrap_err();
+        assert!(
+            matches!(&err, TranscribeError::AmbiguousSession { matches, .. } if matches.len() == 2),
+            "{err}"
+        );
+        assert!(err.to_string().contains(&a.to_string()), "{err}");
+
+        // O id completo desfaz a ambiguidade; a sessão ainda grava.
+        let err = find_session_audio(store, &a.to_string()).await.unwrap_err();
+        assert!(matches!(err, TranscribeError::SessionActive(..)), "{err}");
+        assert!(err.to_string().contains("doctor"), "{err}");
+
+        // Encerrada, mas sem áudio.
+        let dir = store
+            .finalize_session(a, Utc::now())
+            .await
+            .unwrap()
+            .session_dir;
+        let err = find_session_audio(store, &a.to_string()).await.unwrap_err();
+        assert!(matches!(err, TranscribeError::NoAudio(..)), "{err}");
+
+        // Encerrada no índice, mas outro processo ainda grava um `.part` na pasta.
+        std::fs::write(dir.join("audio.wav"), b"RIFF").unwrap();
+        std::fs::write(dir.join("audio.wav.part"), b"RIFF").unwrap();
+        let err = find_session_audio(store, &a.to_string()).await.unwrap_err();
+        assert!(
+            matches!(&err, TranscribeError::SessionActive(_, why) if why.contains("audio.wav.part")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_retranscription_keeps_the_old_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let mono = write_wav(
+            &root.path().join("m.wav"),
+            16_000,
+            1,
+            &[burst(16_000, 0.3, 1.5)],
+        );
+        let first = transcribe_wav(
+            root.path(),
+            FakeCollector::new(),
+            &mono,
+            AudioChannelSource::SystemAudio,
+        )
+        .await
+        .unwrap();
+        let json_before = std::fs::read(&first.transcript_json_path).unwrap();
+
+        // O FLAC da sessão corrompido: a decodificação falha antes de qualquer troca.
+        std::fs::write(first.audio_path.as_ref().unwrap(), b"fLaC lixo").unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+        let target = find_session_audio(store.as_ref(), &first.session_id.to_string())
+            .await
+            .unwrap();
+        let err = retranscribe_with(
+            store.clone(),
+            &target,
+            "nunca",
+            AudioChannelSource::SystemAudio,
+            TranscribeOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TranscribeError::InvalidInput(_)), "{err}");
+
+        assert_eq!(
+            std::fs::read(&first.transcript_json_path).unwrap(),
+            json_before
+        );
+        assert!(!first.session_dir.join("transcript.prev.json").exists());
+        assert_eq!(store.search_fts("sintese", 10).await.unwrap().len(), 1);
     }
 }

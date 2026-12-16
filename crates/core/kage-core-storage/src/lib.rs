@@ -4,7 +4,7 @@
 //! `<workspace>/recordings/YYYY/MM/YYYY-MM-DD_HH-MM_<slug>/`
 //!   - `metadata.json` (contrato canônico, `schema_version = 1`)
 //!   - `audio.opus` (ou `.wav`; `.part` durante a gravação, recuperável após crash)
-//!   - `transcript.txt` / `transcript.json`
+//!   - `transcript.txt` / `transcript.json` (e `transcript.prev.json` depois de uma retranscrição)
 //!   - `notes.md` (nunca sobrescrito sem ação explícita)
 //!   - `summary.md`, `exports/`
 //!
@@ -51,9 +51,9 @@ pub use paths::{
 pub use pipeline_jobs::{JobStatus, PipelineJob, PipelineJobQueue, SqlitePipelineJobQueue};
 pub use router_jobs::SqliteRouterJobQueue;
 pub use session_store::{
-    AudioFileInfo, FinalAudioFormat, FinalizedSession, IndexStats, RecoveryReport, SearchHit,
-    SessionMetadataFile, SessionStatus, SessionStore, SessionSummary, SqliteSessionStore,
-    TranscriptFile, METADATA_SCHEMA_VERSION,
+    AudioFileInfo, FinalAudioFormat, FinalizedSession, IndexStats, RecoveryReport,
+    ReplacedTranscript, SearchHit, SessionMetadataFile, SessionStatus, SessionStore,
+    SessionSummary, SqliteSessionStore, TranscriptFile, METADATA_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Error)]

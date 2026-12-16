@@ -65,9 +65,12 @@ enum Command {
     },
     /// Grava uma sessão (mic + áudio do sistema) com transcrição ao vivo. Ctrl+C encerra.
     Record(RecordArgs),
-    /// Transcreve um arquivo de áudio (`audio.wav`/`audio.flac`) numa nova sessão `completed`.
+    /// Transcreve um arquivo de áudio (`audio.wav`/`audio.flac`) numa nova sessão `completed`, ou
+    /// retranscreve uma sessão existente com `--session <id>`.
     Transcribe {
-        path: PathBuf,
+        /// Arquivo `.wav`/`.flac` (não use junto com `--session`).
+        #[arg(required_unless_present = "session", conflicts_with = "session")]
+        path: Option<PathBuf>,
         #[command(flatten)]
         args: TranscribeArgs,
     },
@@ -113,8 +116,12 @@ fn parse_bleed_ratio(s: &str) -> Result<f32, String> {
 
 #[derive(Args, Debug)]
 pub struct TranscribeArgs {
-    /// Título da sessão (nome da pasta e busca).
-    #[arg(long)]
+    /// Retranscreve o áudio final de uma sessão (id ou prefixo único dele) e troca o transcript
+    /// dela; o anterior fica em `transcript.prev.json`.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Título da sessão (nome da pasta e busca). Só para arquivo.
+    #[arg(long, conflicts_with = "session")]
     pub title: Option<String>,
     /// Idioma do mic, "Você" (Apple Speech on-device). Também o do canal mono `mic`.
     #[arg(long, default_value = "pt-BR")]
@@ -122,12 +129,13 @@ pub struct TranscribeArgs {
     /// Idioma do áudio do sistema, "Remoto". Padrão: o mesmo de `--lang`.
     #[arg(long, value_name = "LOCALE")]
     pub lang_remote: Option<String>,
-    /// Etiquetas da sessão (repetível).
-    #[arg(long = "tag", value_name = "TAG")]
+    /// Etiquetas da sessão (repetível). Só para arquivo.
+    #[arg(long = "tag", value_name = "TAG", conflicts_with = "session")]
     pub tags: Vec<String>,
-    /// Canal usado quando o áudio é mono: `mic` (Você) ou `system` (Remoto; padrão).
-    #[arg(long, default_value = "system", value_name = "mic|system")]
-    pub channel: String,
+    /// Canal usado quando o áudio é mono: `mic` (Você) ou `system` (Remoto). Padrão: `system`
+    /// para arquivo; com `--session`, o canal do transcript atual (se for um só).
+    #[arg(long, value_name = "mic|system")]
+    pub channel: Option<String>,
     /// Não descarta as falas do mic que são só o alto-falante vazando (arquivos estéreo).
     #[arg(long)]
     pub no_bleed_gate: bool,
@@ -228,25 +236,41 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
         }
         #[cfg(all(target_os = "macos", feature = "macos-live"))]
         Command::Transcribe { path, args } => {
-            let mono = match args.channel.as_str() {
-                "mic" => AudioChannelSource::LocalMic,
-                "system" => AudioChannelSource::SystemAudio,
-                other => {
+            let mono = match args.channel.as_deref() {
+                None => None,
+                Some("mic") => Some(AudioChannelSource::LocalMic),
+                Some("system") => Some(AudioChannelSource::SystemAudio),
+                Some(other) => {
                     return Err(format!("--channel inválido: `{other}` (use mic|system)").into())
                 }
             };
-            let ta = kage_core_cli::transcribe::TranscribeArgs {
-                input: path,
-                title: args.title,
-                tags: args.tags,
-                languages: kage_core_cli::recording::ChannelLanguages::new(
-                    args.lang,
-                    args.lang_remote,
-                ),
-                channel: mono,
-                bleed_gate: BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?,
-            };
-            kage_core_cli::transcribe::run(Arc::new(store), ta, cli.json).await?;
+            let languages =
+                kage_core_cli::recording::ChannelLanguages::new(args.lang, args.lang_remote);
+            let bleed_gate = BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?;
+            match (path, args.session) {
+                (Some(input), None) => {
+                    let ta = kage_core_cli::transcribe::TranscribeArgs {
+                        input,
+                        title: args.title,
+                        tags: args.tags,
+                        languages,
+                        channel: mono.unwrap_or(AudioChannelSource::SystemAudio),
+                        bleed_gate,
+                    };
+                    kage_core_cli::transcribe::run(Arc::new(store), ta, cli.json).await?;
+                }
+                (None, Some(session)) => {
+                    let ra = kage_core_cli::transcribe::RetranscribeArgs {
+                        session,
+                        languages,
+                        channel: mono,
+                        bleed_gate,
+                    };
+                    kage_core_cli::transcribe::run_session(Arc::new(store), ra, cli.json).await?;
+                }
+                // O `clap` já recusa os dois juntos e a falta dos dois; isto é só defesa.
+                _ => return Err("use um arquivo de áudio ou `--session <id>` (não os dois)".into()),
+            }
         }
         Command::Models(args) => {
             let action = match args.action {
@@ -523,6 +547,62 @@ mod tests {
         let content = std::fs::read_to_string(init.log_file.unwrap()).unwrap();
         assert!(content.contains(r#""command":"search""#), "{content}");
         assert!(!content.contains("pauta-sigilosa") && !content.contains("orçamento"));
+    }
+
+    /// `kage-core transcribe <argv...>`: o arquivo (se houver) e os argumentos.
+    fn try_transcribe(argv: &[&str]) -> Result<(Option<PathBuf>, TranscribeArgs), clap::Error> {
+        let argv = ["kage-core", "transcribe"].iter().chain(argv);
+        match Cli::try_parse_from(argv)?.command {
+            Command::Transcribe { path, args } => Ok((path, args)),
+            _ => unreachable!("subcomando transcribe"),
+        }
+    }
+
+    #[test]
+    fn transcribe_session_takes_the_file_options_but_not_the_file() {
+        let (path, a) = try_transcribe(&[
+            "--session",
+            "1a2b3c4d",
+            "--lang",
+            "en-US",
+            "--lang-remote",
+            "ja-JP",
+            "--channel",
+            "mic",
+            "--no-bleed-gate",
+            "--bleed-ratio",
+            "0.3",
+        ])
+        .unwrap();
+        assert_eq!(path, None);
+        assert_eq!(a.session.as_deref(), Some("1a2b3c4d"));
+        assert_eq!(
+            (a.lang.as_str(), a.lang_remote.as_deref()),
+            ("en-US", Some("ja-JP"))
+        );
+        assert_eq!(a.channel.as_deref(), Some("mic"));
+        assert!(a.no_bleed_gate);
+        assert_eq!(a.bleed_ratio, 0.3);
+
+        // Sem `--channel`, nada é presumido aqui (arquivo: `system`; sessão: o canal anterior).
+        let (path, a) = try_transcribe(&["a.flac"]).unwrap();
+        assert_eq!(path, Some(PathBuf::from("a.flac")));
+        assert_eq!((a.session, a.channel), (None, None));
+    }
+
+    #[test]
+    fn transcribe_file_and_session_are_mutually_exclusive() {
+        use clap::error::ErrorKind;
+        let err = try_transcribe(&["a.flac", "--session", "1a2b"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{err}");
+        let err = try_transcribe(&[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument, "{err}");
+        // Título e etiquetas são da sessão nova: não valem na retranscrição.
+        for extra in [["--title", "x"], ["--tag", "y"]] {
+            let argv = ["--session", "1a2b", extra[0], extra[1]];
+            let err = try_transcribe(&argv).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{extra:?}: {err}");
+        }
     }
 
     #[test]

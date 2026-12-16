@@ -31,6 +31,8 @@ pub const DEFAULT_PRIVACY_PROFILE: &str = "HybridWithLocalFallback";
 const METADATA_FILE: &str = "metadata.json";
 const TRANSCRIPT_TXT: &str = "transcript.txt";
 const TRANSCRIPT_JSON: &str = "transcript.json";
+/// Cópia do `transcript.json` trocado pela última [`SessionStore::replace_transcript`].
+const TRANSCRIPT_PREV_JSON: &str = "transcript.prev.json";
 const NOTES_FILE: &str = "notes.md";
 const SUMMARY_FILE: &str = "summary.md";
 const WAV_FILE: &str = "audio.wav";
@@ -154,6 +156,19 @@ pub struct FinalizedSession {
     pub audio_conversion_error: Option<String>,
 }
 
+/// Resultado de [`SessionStore::replace_transcript`].
+#[derive(Debug, Clone)]
+pub struct ReplacedTranscript {
+    pub session_id: SessionId,
+    pub session_dir: PathBuf,
+    pub transcript_txt_path: PathBuf,
+    pub transcript_json_path: PathBuf,
+    /// `transcript.prev.json`, a cópia do `transcript.json` trocado (`None` se não havia um).
+    pub previous_transcript_path: Option<PathBuf>,
+    /// Segmentos finais gravados (os não finais são ignorados, como em `append_segments`).
+    pub segment_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub session_id: SessionId,
@@ -238,6 +253,132 @@ pub trait SessionStore: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<SessionSummary>, StorageError>;
+    /// Sessões cujo id começa por `prefix` (com ou sem hífens, sem diferenciar maiúsculas), da
+    /// mais recente para a mais antiga, até `limit`. Um prefixo vazio ou com caracteres fora de
+    /// `[0-9a-fA-F-]` não acha nada.
+    async fn find_sessions_by_id_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>, StorageError>;
+    /// Troca todo o transcript de uma sessão encerrada (retranscrição).
+    ///
+    /// Grava `transcript.json`/`transcript.txt` novos (disco primeiro) e troca os segmentos no
+    /// índice (linhas, `transcript_fts` e `sessions_fts`) numa única transação. O `transcript.json`
+    /// anterior fica em `transcript.prev.json` (só o último). **Atômico:** se qualquer passo
+    /// falhar, os três arquivos voltam ao conteúdo anterior e a transação não é confirmada, então o
+    /// transcript antigo continua intacto no disco e no índice.
+    ///
+    /// Limite: a garantia vale para erros devolvidos. Se o **processo morrer** entre a escrita dos
+    /// arquivos e o `commit`, cada arquivo fica inteiro (escrita atômica), mas o disco (fonte da
+    /// verdade) pode ficar com o `transcript.json` novo, e o índice com o antigo, até a próxima
+    /// troca ou reconstrução do índice; o `transcript.prev.json` guarda o antigo.
+    ///
+    /// Recusa (`StorageError::Conflict`) sessão em gravação (`status = recording` ou um `*.part`
+    /// na pasta) e segmentos de outra sessão. Só os segmentos `is_final` são gravados.
+    async fn replace_transcript(
+        &self,
+        session_id: SessionId,
+        segments: &[TranscriptSegment],
+    ) -> Result<ReplacedTranscript, StorageError>;
+}
+
+/// Pontos de falha injetada de `replace_transcript` (só os testes usam um valor diferente de `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplaceStep {
+    /// `transcript.prev.json` gravado.
+    PrevSaved,
+    /// `transcript.json` novo gravado; o `transcript.txt` ainda é o antigo.
+    JsonWritten,
+    /// Os dois arquivos novos gravados; o índice ainda é o antigo.
+    FilesWritten,
+    /// Dentro da transação do índice, depois de trocar os segmentos e antes do `commit`.
+    IndexWritten,
+}
+
+/// Os três arquivos que `replace_transcript` reescreve, com o conteúdo anterior a ela.
+struct TranscriptSnapshot {
+    files: [(PathBuf, Option<Vec<u8>>); 3],
+}
+
+impl TranscriptSnapshot {
+    fn read(dir: &Path) -> Result<Self, StorageError> {
+        let read = |name: &str| -> Result<(PathBuf, Option<Vec<u8>>), StorageError> {
+            let path = dir.join(name);
+            match fs::read(&path) {
+                Ok(bytes) => Ok((path, Some(bytes))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((path, None)),
+                Err(e) => Err(e.into()),
+            }
+        };
+        Ok(Self {
+            files: [
+                read(TRANSCRIPT_JSON)?,
+                read(TRANSCRIPT_TXT)?,
+                read(TRANSCRIPT_PREV_JSON)?,
+            ],
+        })
+    }
+
+    fn json(&self) -> Option<&[u8]> {
+        self.files[0].1.as_deref()
+    }
+
+    /// Devolve os três arquivos ao conteúdo anterior (cada um por escrita atômica; o que não
+    /// existia é removido) e devolve `cause`. Se a restauração também falhar, as duas causas vão
+    /// numa `StorageError::Recovery`.
+    fn restore(&self, cause: StorageError) -> StorageError {
+        let mut failures = Vec::new();
+        for (path, bytes) in &self.files {
+            let result = match bytes {
+                Some(bytes) => atomic_write_bytes(path, bytes).map(drop),
+                None => match fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                    _ => Ok(()),
+                },
+            };
+            if let Err(e) = result {
+                failures.push(format!("{}: {e}", path.display()));
+            }
+        }
+        if failures.is_empty() {
+            cause
+        } else {
+            StorageError::Recovery(format!(
+                "{cause}; e a restauração do transcript anterior falhou ({})",
+                failures.join("; ")
+            ))
+        }
+    }
+}
+
+/// Uma sessão só pode ter o transcript trocado depois de encerrada.
+fn ensure_not_recording(dir: &Path, meta: &SessionMetadataFile) -> Result<(), StorageError> {
+    if meta.status == SessionStatus::Recording {
+        return Err(StorageError::Conflict(format!(
+            "a sessão {} ainda está em gravação (status `recording`)",
+            meta.session_id
+        )));
+    }
+    if let Some(part) = active_part_file(dir)? {
+        return Err(StorageError::Conflict(format!(
+            "a sessão {} tem gravação ativa ({})",
+            meta.session_id,
+            part.display()
+        )));
+    }
+    Ok(())
+}
+
+/// O primeiro `*.part` (áudio ainda sendo gravado) da pasta da sessão, se houver.
+fn active_part_file(dir: &Path) -> Result<Option<PathBuf>, StorageError> {
+    let mut parts: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "part"))
+        .collect();
+    parts.sort();
+    Ok(parts.into_iter().next())
 }
 
 /// Implementação de referência sobre o workspace local + `_system/index.sqlite`.
@@ -541,6 +682,114 @@ impl SqliteSessionStore {
             .and_then(|t| SystemTime::now().duration_since(t).ok())
             .is_some_and(|age| age < self.active_part_grace)
     }
+
+    /// [`SessionStore::replace_transcript`] com um ponto de falha injetada (`None` em produção).
+    ///
+    /// Ordem: (1) valida e monta os arquivos novos em memória; (2) guarda o conteúdo atual dos
+    /// três arquivos; (3) disco primeiro: `transcript.prev.json`, `transcript.json` e
+    /// `transcript.txt`, cada um por escrita atômica; (4) índice numa transação (apaga os
+    /// segmentos, insere os novos, atualiza `transcript_text`; os gatilhos mantêm os dois FTS).
+    /// Falha em (3) ou (4) devolve os arquivos ao conteúdo de (2); em (4) a transação não chega ao
+    /// `commit`. O `commit` é o último passo que pode falhar.
+    async fn replace_transcript_inner(
+        &self,
+        session_id: SessionId,
+        segments: &[TranscriptSegment],
+        fail_at: Option<ReplaceStep>,
+    ) -> Result<ReplacedTranscript, StorageError> {
+        let dir = self.session_dir_of(session_id).await?;
+        let meta = read_metadata(&dir)?;
+        ensure_not_recording(&dir, &meta)?;
+        if let Some(other) = segments.iter().find(|s| s.session_id != session_id) {
+            return Err(StorageError::Conflict(format!(
+                "segmento da sessão {} entregue para trocar o transcript da sessão {session_id}",
+                other.session_id
+            )));
+        }
+        let mut finals: Vec<TranscriptSegment> =
+            segments.iter().filter(|s| s.is_final).cloned().collect();
+        // Ordenação estável por início: a mesma ordem que `load_segments` (start_ms, seq) devolve.
+        finals.sort_by_key(|s| s.start_ms);
+        let transcript_txt = render_transcript_txt(&meta, &finals);
+        let transcript_json = serde_json::to_vec_pretty(&TranscriptFile {
+            schema_version: TRANSCRIPT_SCHEMA_VERSION,
+            session_id,
+            speakers: meta.speakers.clone(),
+            segments: finals.clone(),
+        })?;
+
+        let snapshot = TranscriptSnapshot::read(&dir)?;
+        let (txt_path, json_path, prev_path) = (
+            dir.join(TRANSCRIPT_TXT),
+            dir.join(TRANSCRIPT_JSON),
+            dir.join(TRANSCRIPT_PREV_JSON),
+        );
+        let injected = |step: ReplaceStep| -> Result<(), StorageError> {
+            if fail_at == Some(step) {
+                return Err(StorageError::Database(format!(
+                    "falha injetada em {step:?}"
+                )));
+            }
+            Ok(())
+        };
+
+        // Disco primeiro (fonte da verdade).
+        let written = (|| -> Result<(), StorageError> {
+            if let Some(old) = snapshot.json() {
+                atomic_write_bytes(&prev_path, old)?;
+            }
+            injected(ReplaceStep::PrevSaved)?;
+            atomic_write_bytes(&json_path, &transcript_json)?;
+            injected(ReplaceStep::JsonWritten)?;
+            atomic_write_bytes(&txt_path, transcript_txt.as_bytes())?;
+            injected(ReplaceStep::FilesWritten)
+        })();
+        if let Err(err) = written {
+            return Err(snapshot.restore(err));
+        }
+
+        // Índice: tudo ou nada numa transação.
+        let segment_count = finals.len();
+        let transcript_text = plain_transcript_text(&finals);
+        let fail_in_tx = fail_at == Some(ReplaceStep::IndexWritten);
+        let id = session_id.to_string();
+        let indexed = self
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "DELETE FROM transcript_segments WHERE session_id = ?1",
+                    params![id],
+                )?;
+                insert_segments(&tx, &finals)?;
+                tx.execute(
+                    "UPDATE sessions SET transcript_text = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, transcript_text, now_rfc3339()],
+                )?;
+                if fail_in_tx {
+                    // Sem `commit`: o `drop` da transação desfaz o DELETE e os INSERTs.
+                    return Err(StorageError::Database(format!(
+                        "falha injetada em {:?}",
+                        ReplaceStep::IndexWritten
+                    )));
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await;
+        if let Err(err) = indexed {
+            return Err(snapshot.restore(err));
+        }
+
+        Ok(ReplacedTranscript {
+            session_id,
+            session_dir: dir,
+            transcript_txt_path: txt_path,
+            transcript_json_path: json_path,
+            previous_transcript_path: snapshot.json().is_some().then_some(prev_path),
+            segment_count,
+        })
+    }
 }
 
 #[async_trait]
@@ -805,42 +1054,94 @@ impl SessionStore for SqliteSessionStore {
         let root = self.paths.root_dir.clone();
         self.db
             .read(move |c| {
-                let mut stmt = c.prepare(
-                    "SELECT s.id, s.title, s.started_at, s.ended_at, s.duration_ms, s.capture_mode, s.status, s.dir_path,
-                            (SELECT COUNT(*) FROM transcript_segments t WHERE t.session_id = s.id)
-                     FROM sessions s ORDER BY s.started_at DESC LIMIT ?1 OFFSET ?2",
-                )?;
-                let rows = stmt.query_map(params![limit as i64, offset as i64], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, i64>(8)?,
-                    ))
-                })?;
-                rows.map(|row| {
-                    let (id, title, started, ended, duration, mode, status, dir, segs) = row?;
-                    Ok(SessionSummary {
-                        session_id: parse_uuid(&id)?,
-                        title,
-                        started_at: parse_ts(&started)?,
-                        ended_at: ended.as_deref().map(parse_ts).transpose()?,
-                        duration_ms: duration.max(0) as u64,
-                        capture_mode: mode,
-                        status: SessionStatus::parse(&status),
-                        dir_path: root.join(dir),
-                        segment_count: segs.max(0) as u64,
-                    })
-                })
-                .collect()
+                query_session_summaries(
+                    c,
+                    "ORDER BY s.started_at DESC LIMIT ?1 OFFSET ?2",
+                    params![limit as i64, offset as i64],
+                    &root,
+                )
             })
             .await
     }
+
+    async fn find_sessions_by_id_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>, StorageError> {
+        let hex: String = prefix
+            .trim()
+            .chars()
+            .filter(|c| *c != '-')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        // Só dígitos hexadecimais: nada de curingas do `LIKE` (`%`, `_`) vindos do usuário.
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(Vec::new());
+        }
+        let root = self.paths.root_dir.clone();
+        self.db
+            .read(move |c| {
+                query_session_summaries(
+                    c,
+                    "WHERE replace(s.id, '-', '') LIKE ?1 ORDER BY s.started_at DESC LIMIT ?2",
+                    params![format!("{hex}%"), limit as i64],
+                    &root,
+                )
+            })
+            .await
+    }
+
+    async fn replace_transcript(
+        &self,
+        session_id: SessionId,
+        segments: &[TranscriptSegment],
+    ) -> Result<ReplacedTranscript, StorageError> {
+        self.replace_transcript_inner(session_id, segments, None)
+            .await
+    }
+}
+
+/// `SessionSummary` das linhas de `sessions s` que passam por `tail` (`WHERE`/`ORDER BY`/`LIMIT`).
+fn query_session_summaries(
+    c: &Connection,
+    tail: &str,
+    params: impl rusqlite::Params,
+    root: &Path,
+) -> Result<Vec<SessionSummary>, StorageError> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT s.id, s.title, s.started_at, s.ended_at, s.duration_ms, s.capture_mode, s.status, s.dir_path,
+                (SELECT COUNT(*) FROM transcript_segments t WHERE t.session_id = s.id)
+         FROM sessions s {tail}"
+    ))?;
+    let rows = stmt.query_map(params, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, i64>(8)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, title, started, ended, duration, mode, status, dir, segs) = row?;
+        Ok(SessionSummary {
+            session_id: parse_uuid(&id)?,
+            title,
+            started_at: parse_ts(&started)?,
+            ended_at: ended.as_deref().map(parse_ts).transpose()?,
+            duration_ms: duration.max(0) as u64,
+            capture_mode: mode,
+            status: SessionStatus::parse(&status),
+            dir_path: root.join(dir),
+            segment_count: segs.max(0) as u64,
+        })
+    })
+    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1504,6 +1805,380 @@ mod tests {
         assert_eq!(indexed[0].text, "transcrição de antes do idioma");
         assert_eq!(indexed[0].language, None);
         assert_eq!(store.search_fts("transcricao", 10).await.unwrap().len(), 1);
+    }
+
+    /// Sessão encerrada com um transcript de dois segmentos (`antigos`).
+    async fn finalized_session(
+        store: &SqliteSessionStore,
+        id: SessionId,
+        antigos: [&str; 2],
+    ) -> PathBuf {
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 15, 0, 0).unwrap();
+        store
+            .create_session(
+                id,
+                CaptureMode::MeetingDualTrack,
+                started,
+                &meta("Retranscrever"),
+            )
+            .await
+            .unwrap();
+        store
+            .append_segments(&[
+                seg(id, 1_000, AudioChannelSource::LocalMic, antigos[0], true),
+                seg(id, 4_000, AudioChannelSource::SystemAudio, antigos[1], true),
+            ])
+            .await
+            .unwrap();
+        store
+            .finalize_session(id, started + chrono::Duration::minutes(5))
+            .await
+            .unwrap()
+            .session_dir
+    }
+
+    /// Tudo o que `replace_transcript` pode mudar: os três arquivos e o índice (textos dos
+    /// segmentos, `transcript_text` e as linhas dos dois FTS).
+    #[derive(Debug, PartialEq)]
+    struct TranscriptState {
+        json: Option<Vec<u8>>,
+        txt: Option<Vec<u8>>,
+        prev: Option<Vec<u8>>,
+        segments: Vec<String>,
+        transcript_text: String,
+        transcript_fts_rows: i64,
+    }
+
+    async fn transcript_state(
+        store: &SqliteSessionStore,
+        dir: &Path,
+        id: SessionId,
+    ) -> TranscriptState {
+        let id_text = id.to_string();
+        let (transcript_text, transcript_fts_rows) = store
+            .database()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT transcript_text,
+                            (SELECT COUNT(*) FROM transcript_fts WHERE session_id = ?1)
+                     FROM sessions WHERE id = ?1",
+                    params![id_text],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        TranscriptState {
+            json: fs::read(dir.join(TRANSCRIPT_JSON)).ok(),
+            txt: fs::read(dir.join(TRANSCRIPT_TXT)).ok(),
+            prev: fs::read(dir.join(TRANSCRIPT_PREV_JSON)).ok(),
+            segments: indexed_segments(store, id)
+                .await
+                .into_iter()
+                .map(|s| s.text)
+                .collect(),
+            transcript_text,
+            transcript_fts_rows,
+        }
+    }
+
+    fn temp_files_in(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(TEMP_MARKER))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_swaps_index_files_and_search() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let dir = finalized_session(
+            &store,
+            id,
+            ["Revisamos o conversor antigo.", "Orçamento aprovado."],
+        )
+        .await;
+        let old_json = fs::read(dir.join(TRANSCRIPT_JSON)).unwrap();
+        assert_eq!(store.search_fts("conversor", 10).await.unwrap().len(), 1);
+
+        let novos = [
+            seg_in(
+                id,
+                9_000,
+                AudioChannelSource::SystemAudio,
+                "Cronograma do trimestre.",
+                Some("en-US"),
+            ),
+            seg_in(
+                id,
+                2_000,
+                AudioChannelSource::LocalMic,
+                "Orçamento revisado.",
+                Some("pt-BR"),
+            ),
+            seg(id, 3_000, AudioChannelSource::LocalMic, "parcial", false),
+        ];
+        let out = store.replace_transcript(id, &novos).await.unwrap();
+
+        assert_eq!(out.segment_count, 2, "o segmento não final fica de fora");
+        assert_eq!(out.session_dir, dir);
+        assert_eq!(
+            out.previous_transcript_path.as_deref(),
+            Some(dir.join(TRANSCRIPT_PREV_JSON).as_path())
+        );
+        assert_eq!(fs::read(dir.join(TRANSCRIPT_PREV_JSON)).unwrap(), old_json);
+
+        // Disco: em ordem de tempo, com o idioma no JSON e sem ele no TXT.
+        let txt = fs::read_to_string(&out.transcript_txt_path).unwrap();
+        assert_eq!(
+            txt,
+            "# Retranscrever (2026-12-16 15:00 UTC)\n\n\
+             [00:00:02] Você: Orçamento revisado.\n\
+             [00:00:09] Remoto: Cronograma do trimestre.\n"
+        );
+        let tjson: TranscriptFile =
+            serde_json::from_slice(&fs::read(&out.transcript_json_path).unwrap()).unwrap();
+        assert_eq!(
+            languages_of(&tjson.segments),
+            vec![Some("pt-BR"), Some("en-US")]
+        );
+
+        // Índice: segmentos, contagem e as duas buscas (sessão e segmento).
+        let state = transcript_state(&store, &dir, id).await;
+        assert_eq!(
+            state.segments,
+            ["Orçamento revisado.", "Cronograma do trimestre."]
+        );
+        assert_eq!(state.transcript_fts_rows, 2);
+        assert_eq!(
+            store.list_sessions(10, 0).await.unwrap()[0].segment_count,
+            2
+        );
+        let hits = store.search_fts("cronograma", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched_start_ms, Some(9_000));
+        let hits = store.search_fts("orcamento", 10).await.unwrap();
+        assert_eq!(hits[0].matched_start_ms, Some(2_000), "o segmento novo");
+        assert!(
+            store.search_fts("conversor", 10).await.unwrap().is_empty(),
+            "termo que só existia no transcript antigo"
+        );
+
+        // A sessão continua encerrada, e não sobra temporário.
+        assert_eq!(
+            read_metadata(&dir).unwrap().status,
+            SessionStatus::Completed
+        );
+        assert!(temp_files_in(&dir).is_empty());
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_keeps_only_the_last_previous_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let dir = finalized_session(&store, id, ["versão um", "ainda um"]).await;
+
+        store
+            .replace_transcript(
+                id,
+                &[seg(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "versão dois",
+                    true,
+                )],
+            )
+            .await
+            .unwrap();
+        let second_json = fs::read(dir.join(TRANSCRIPT_JSON)).unwrap();
+        store
+            .replace_transcript(
+                id,
+                &[seg(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "versão três",
+                    true,
+                )],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs::read(dir.join(TRANSCRIPT_PREV_JSON)).unwrap(),
+            second_json
+        );
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("transcript"))
+            .collect();
+        assert_eq!(names.len(), 3, "só um anterior: {names:?}");
+
+        // Transcript vazio também é um transcript (retranscrição sem fala).
+        store.replace_transcript(id, &[]).await.unwrap();
+        assert!(indexed_segments(&store, id).await.is_empty());
+        assert!(store.search_fts("tres", 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_failure_at_any_step_keeps_the_old_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let dir = finalized_session(&store, id, ["pauta antiga", "decisão antiga"]).await;
+        // Um `transcript.prev.json` já existente também precisa sobreviver à falha.
+        store
+            .replace_transcript(
+                id,
+                &[seg(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "vigente atual",
+                    true,
+                )],
+            )
+            .await
+            .unwrap();
+        let before = transcript_state(&store, &dir, id).await;
+        assert!(before.prev.is_some());
+
+        for step in [
+            ReplaceStep::PrevSaved,
+            ReplaceStep::JsonWritten,
+            ReplaceStep::FilesWritten,
+            ReplaceStep::IndexWritten,
+        ] {
+            let novos = [seg(
+                id,
+                7_000,
+                AudioChannelSource::SystemAudio,
+                "substituto rejeitado",
+                true,
+            )];
+            let err = store
+                .replace_transcript_inner(id, &novos, Some(step))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("falha injetada"),
+                "{step:?}: {err}"
+            );
+
+            assert_eq!(
+                transcript_state(&store, &dir, id).await,
+                before,
+                "{step:?}: o transcript antigo mudou"
+            );
+            assert_eq!(store.search_fts("vigente", 10).await.unwrap().len(), 1);
+            assert!(store.search_fts("substituto", 10).await.unwrap().is_empty());
+            assert!(temp_files_in(&dir).is_empty(), "{step:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_refuses_active_unknown_or_foreign_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+
+        let unknown = Uuid::new_v4();
+        assert!(matches!(
+            store.replace_transcript(unknown, &[]).await,
+            Err(StorageError::SessionNotFound(id)) if id == unknown
+        ));
+
+        // Ainda gravando (sem `finalize_session`).
+        let recording = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 16, 0, 0).unwrap();
+        store
+            .create_session(recording, CaptureMode::MicOnly, started, &meta("Ao vivo"))
+            .await
+            .unwrap();
+        let err = store.replace_transcript(recording, &[]).await.unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Conflict(m) if m.contains("gravação")),
+            "{err}"
+        );
+
+        // Encerrada no índice, mas com um `.part` sendo escrito na pasta.
+        let id = Uuid::new_v4();
+        let dir = finalized_session(&store, id, ["um", "dois"]).await;
+        let before = transcript_state(&store, &dir, id).await;
+        fs::write(dir.join("audio.wav.part"), b"RIFF").unwrap();
+        let err = store.replace_transcript(id, &[]).await.unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Conflict(m) if m.contains("audio.wav.part")),
+            "{err}"
+        );
+        fs::remove_file(dir.join("audio.wav.part")).unwrap();
+
+        // Segmento de outra sessão.
+        let alheio = seg(Uuid::new_v4(), 0, AudioChannelSource::LocalMic, "x", true);
+        let err = store.replace_transcript(id, &[alheio]).await.unwrap_err();
+        assert!(matches!(err, StorageError::Conflict(_)), "{err}");
+
+        assert_eq!(transcript_state(&store, &dir, id).await, before);
+    }
+
+    #[tokio::test]
+    async fn finds_sessions_by_id_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 17, 0, 0).unwrap();
+        let a: SessionId = "abcdef01-2345-4678-9abc-000000000001".parse().unwrap();
+        let b: SessionId = "abcdef01-2345-4678-9abc-000000000002".parse().unwrap();
+        let c: SessionId = "12345678-0000-4000-8000-000000000000".parse().unwrap();
+        for (i, id) in [a, b, c].into_iter().enumerate() {
+            store
+                .create_session(
+                    id,
+                    CaptureMode::MicOnly,
+                    started + chrono::Duration::minutes(i as i64),
+                    &meta("Prefixo"),
+                )
+                .await
+                .unwrap();
+        }
+        let found = |prefix: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .find_sessions_by_id_prefix(prefix, 10)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.session_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(
+            found("abcdef01").await,
+            [b, a],
+            "ambíguo, mais recente antes"
+        );
+        assert_eq!(found("ABCDEF01-2345-4678-9abc-0000000000").await, [b, a]);
+        assert_eq!(found("abcdef0123454678").await, [b, a], "sem hífens");
+        assert_eq!(found("abcdef01-2345-4678-9abc-000000000001").await, [a]);
+        assert_eq!(found(" 1234 ").await, [c]);
+        assert!(found("ffff").await.is_empty());
+        for bad in ["", "-", "%", "abc_", "12345678%", "zz"] {
+            assert!(found(bad).await.is_empty(), "{bad:?}");
+        }
+        let limited = store
+            .find_sessions_by_id_prefix("abcdef01", 1)
+            .await
+            .unwrap();
+        assert_eq!(limited.len(), 1);
     }
 
     fn meta(title: &str) -> SessionMetadata {

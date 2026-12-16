@@ -2,7 +2,8 @@
 //!
 //! Monta o motor real de Apple Speech (`SequentialRecognizer`, `partials = false`) e um detector
 //! de VAD por canal (`live::make_vad`: Silero se configurado, senão energia), e delega a lógica
-//! independente de SO para [`super::transcription::transcribe`].
+//! independente de SO para [`super::transcription::transcribe`] (arquivo → sessão nova) e
+//! [`super::transcription::retranscribe_session`] (`--session <id>` → troca o transcript).
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -12,8 +13,8 @@ use crate::bleed::BleedGateConfig;
 use crate::live;
 use crate::recording::ChannelLanguages;
 use crate::transcription::{
-    self, SttEngine, SttEvent, TranscribeError, TranscribeOptions, TranscribeOutcome,
-    TranscribeRequest,
+    self, RetranscribeOutcome, RetranscribeRequest, SttEngine, SttEvent, TranscribeError,
+    TranscribeOptions, TranscribeOutcome, TranscribeRequest,
 };
 use chrono::Utc;
 use kage_core_bus::AudioChannelSource;
@@ -178,6 +179,90 @@ pub async fn run(
         }
     }
     Ok(win)
+}
+
+/// Argumentos de `kage-core transcribe --session <id>`.
+pub struct RetranscribeArgs {
+    /// Id da sessão ou um prefixo único dele.
+    pub session: String,
+    /// Idioma do mic ("Você") e do sistema ("Remoto").
+    pub languages: ChannelLanguages,
+    /// Canal do áudio mono; `None` = o canal do transcript atual (se for um só), senão `system`.
+    pub channel: Option<AudioChannelSource>,
+    /// Bleed gate das falas do mic (`None` = desligado; só roda em áudio estéreo).
+    pub bleed_gate: Option<BleedGateConfig>,
+}
+
+/// Retranscreve o áudio final de uma sessão encerrada com o Apple Speech e troca o transcript
+/// dela (o anterior fica em `transcript.prev.json`).
+pub async fn run_session(
+    store: Arc<dyn SessionStore>,
+    args: RetranscribeArgs,
+    json: bool,
+) -> Result<RetranscribeOutcome, TranscribeError> {
+    // Valida a sessão antes de montar o reconhecedor: erro claro e rápido, sem STT.
+    let target = transcription::find_session_audio(store.as_ref(), &args.session).await?;
+    let mono = args
+        .channel
+        .or(target.previous_channel)
+        .unwrap_or(AudioChannelSource::SystemAudio);
+    let sources = channels_of(&target.audio_path, mono)?;
+    if sources.is_empty() {
+        return Err(TranscribeError::Empty(format!(
+            "{}",
+            target.audio_path.display()
+        )));
+    }
+    live::ensure_speech_ready_for(&args.languages, &sources)
+        .map_err(TranscribeError::InvalidInput)?;
+    let engine: Arc<dyn SttEngine> = Arc::new(
+        AppleBatchStt::with_languages(&args.languages, &sources)
+            .map_err(TranscribeError::InvalidInput)?,
+    );
+    let vads = make_vads(&sources);
+
+    let languages = args.languages;
+    let req = RetranscribeRequest {
+        language: languages.mic.clone(),
+        mono_channel: mono,
+    };
+    let options = TranscribeOptions {
+        language_remote: Some(languages.remote.clone()),
+        bleed_gate: args.bleed_gate,
+    };
+    let out =
+        transcription::retranscribe_session(store, engine, &target, req, options, vads).await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "session_id": out.session_id,
+                "session_dir": out.session_dir,
+                "segment_count": out.segment_count,
+                "audio_path": out.audio_path,
+                "transcript_txt": out.transcript_txt_path,
+                "previous_transcript": out.previous_transcript_path,
+                "languages": { "mic": languages.mic, "remote": languages.remote },
+                "bleed_gate": out.bleed_discarded.map(|n| serde_json::json!({ "discarded": n })),
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!("✓ Sessão retranscrita: {}", out.session_dir.display());
+        println!(
+            "  {} segmentos | áudio: {} | transcrição: {}",
+            out.segment_count,
+            out.audio_path.display(),
+            out.transcript_txt_path.display()
+        );
+        if let Some(prev) = &out.previous_transcript_path {
+            println!("  transcrição anterior: {}", prev.display());
+        }
+        if let Some(n) = out.bleed_discarded {
+            println!("  bleed gate: {n} falas do mic descartadas (eco do alto-falante)");
+        }
+    }
+    Ok(out)
 }
 
 // Alias público usado pelo exemplo `batch_transcribe` (mesma construção do comando).
