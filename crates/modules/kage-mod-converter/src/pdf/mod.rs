@@ -12,7 +12,7 @@
 //!   (worker encerrável com timeout e limite de memória; ver [`isolated`]) em vez de
 //!   [`render_pdf`]. O `kage convert` já usa o caminho isolado.
 //! - `plugin(bytes(...))` executa WASM vindo do próprio documento (sem I/O, mas sem limite de
-//!   combustível; o timeout do worker o interrompe). O emissor `RichDoc` -> Typst só gera texto
+//!   combustível; o timeout do worker o interrompe). O emissor `DocumentIr` -> Typst só gera texto
 //!   escapado a partir do conteúdo do usuário.
 //! - O interner de `FileId` do Typst é global e tem teto de 65.535 caminhos únicos por processo;
 //!   esgotá-lo causa pânico até reiniciar o processo. O caminho isolado usa um processo por

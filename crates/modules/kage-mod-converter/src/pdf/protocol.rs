@@ -1,6 +1,6 @@
 //! Protocolo entre o chamador e o worker do PDF (`stdin`/`stdout`, sem portas TCP).
 //!
-//! Mesmo formato de quadro do `kage-worker-stt` (T17):
+//! Mesmo formato de quadro do protocolo do worker de STT (`kage-worker-protocol`, T17/T26):
 //!
 //! ```text
 //! +----------------+-----------+------------------------+

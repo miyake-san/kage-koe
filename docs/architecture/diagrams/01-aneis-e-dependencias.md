@@ -29,6 +29,7 @@ flowchart LR
         router["kage-core-router"]
         stt["kage-core-stt"]
         wstt["kage-worker-stt<br/>(binario worker, processo filho)"]
+        wproto["kage-worker-protocol<br/>(protocolo IPC, folha)"]
         diar["kage-core-diarization"]
         storage["kage-core-storage"]
         cli["kage-core-cli<br/>(binario kage-core)"]
@@ -53,8 +54,9 @@ flowchart LR
     stt --> bus
     stt --> router
     stt --> vad
-    stt --> wstt
-    wstt -.->|"dev-dependency: ciclo so de teste<br/>(testes de integracao usam o cliente)"| stt
+    stt --> wproto
+    wstt --> wproto
+    wstt -.->|"dev-dependency<br/>(testes de integracao usam o cliente)"| stt
     wstt -.->|"dev-dependency"| bus
     wstt -.->|"dev-dependency"| router
     storage --> bus
@@ -75,6 +77,7 @@ flowchart LR
     llm --> bus
     llm --> router
     kagecli --> conv
+    kagecli -->|"logs (T19)"| cli
     sched --> bus
     sched -.->|"declarada, sem uso"| storage
     sched -.->|"declarada, sem uso"| conv
@@ -87,7 +90,7 @@ flowchart LR
     desktop --> storage
 ```
 
-Folhas sem dependência interna (em `[dependencies]`): `kage-core-bus`, `kage-core-router`, `kage-core-diarization`, `kage-worker-stt`, `kage-mod-converter`, `kage-mod-calendar`. O `kage-worker-stt` só cita crates `kage-core-*` em `[dev-dependencies]` (o ciclo com `kage-core-stt` existe apenas em teste; o Cargo o permite).
+Folhas sem dependência interna (em `[dependencies]`): `kage-core-bus`, `kage-core-router`, `kage-core-diarization`, `kage-worker-protocol`, `kage-mod-converter`, `kage-mod-calendar`. Desde a T26 (2026-12-16), o `kage-core-stt` e o `kage-worker-stt` dependem só do `kage-worker-protocol`; o worker cita `kage-core-stt` apenas em `[dev-dependencies]` (testes de integração), e o ciclo deixou de existir. Desde a T19, o `kage` (apps/cli) depende da lib `kage-core-cli` para o módulo de logs.
 
 ### O que o diagrama mostra (e que vale lembrar)
 

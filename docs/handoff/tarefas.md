@@ -375,7 +375,7 @@ O critério é o mesmo da onda 1: nenhuma tarefa de um lote edita o mesmo arquiv
 | ----- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **4** ✅ | T13, T14, T17, T20 | Áreas disjuntas: conversor + `apps/cli` (T13); storage e filas (T14); crate nova do worker STT (T17); CI e docs (T20)                                              |
 | **5** ✅ | T15, T16, T21, T24, T25 | T15 mexe no summarizer e na crate nova `kage-mod-llm`; T16 na CLI (`record`); T21 no conversor (depois da T13); T24 só no `kage-core-audio/src/ingest.rs`; T25 no router, em `router_jobs.rs` e no mapeamento de erro do `whisper_worker.rs`. Integração: T24 e T25 primeiro, porque a `ProviderFailure` nova pode exigir ajuste na T15 |
-| **6** 🔵 | T18, T19, T22, T23, T26, T27, T28 (+ T29, T30) | T18, T19, T22 e T23 mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6). T26 mexe em stt/worker e T27 no conversor (depois da T21) |
+| **6** ✅ | T18, T19, T22, T23, T26, T27, T28 (+ T29, T30) | T18, T19, T22 e T23 mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6). T26 mexe em stt/worker e T27 no conversor (depois da T21) |
 
 
 Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
@@ -408,17 +408,26 @@ O mantenedor pediu o lote 6 e o campo `language` no `TranscriptSegment` (T29). V
 |---|---|---|
 | **6a** ✅ | T29, T27, T19, T30 | A T29 mexe no bus, no storage e em todo ponto que constrói `TranscriptSegment`; as outras não encostam nesses arquivos |
 | **6b** ✅ | T18, T22, T26 | Partem do campo `language` integrado. T18: `transcribe.rs`/`transcription.rs` + storage; T22: `apple.rs`, ponte Swift, `live.rs`; T26: crate nova + `whisper_worker.rs`. `main.rs` (T18 e T22) tem conflito só de adição |
-| **6c** 🔵 | T23, T28 | T23 mexe no `transcribe` depois da T18; T28 no `ingest.rs` e no `record.rs` |
+| **6c** ✅ | T23, T28 | T23 mexe no `transcribe` depois da T18; T28 no `ingest.rs` e no `record.rs` |
 
 As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integração do 6a: **T30, T29, T27, T19**.
 
 **Sublote 6a integrado (2026-12-16):** T30 `7795dde`, T29 `c9d9785`+`d4a4ce9`, T27 `96e38b9`, T19 `db4e9ec`+`3dff339`. Checagens verdes (616 testes, 0 falhas, 7 ignorados). Ordem de integração do **6b: T26, T22, T18**.
 
+**Lote 6 concluído (2026-12-16):** 6a, 6b e 6c integrados; checagens verdes na árvore final (657 testes passaram, 0 falharam, 9 ignorados; `swift build` ok). ✅ T19, T26, T27, T28; ⏳ hardware T18, T22, T23, T29; ⏳ GitHub T30. Sem revisores independentes neste lote (o limite de uso apertou; os subagentes cobriram os critérios com testes e o orquestrador conferiu a migração v4 e o escape do HTML da T27). **Pendências que o lote deixou:**
+- **CI:** o checkout novo (T30) e o código só-Linux da T21 só rodam depois do push; o job `macos` depende de runner disponível.
+- **Whisper real:** o `WhisperEngine` nunca compilou (sem `cmake`); T17, T26 e T23 dependem do roteiro §2k/§2s.
+- **Testes com `macos-live`:** o binário de teste não acha `libswift_Concurrency.dylib` (falta `-rpath /usr/lib/swift` no `build.rs` da `kage-core-cli`); hoje roda com `DYLD_FALLBACK_LIBRARY_PATH=/usr/lib/swift`.
+- **Retranscrição:** não reagenda o resumo; um crash no meio da troca pode deixar disco e índice divergentes até a reindexação (`doctor` não avisa).
+- **Whisper:** marcadores como `[BLANK_AUDIO]` não são filtrados; o worker só é procurado ao lado do executável (não em `target/release` quando roda de `target/debug`).
+- **Apple Speech:** uma `CancellationError` externa no analyzer não emite final (a fila espera o prazo).
+- **Logs:** só a CLI está instrumentada; `record`/`transcribe` sem ids de sessão e contagens.
+
 **Sublote 6b integrado (2026-12-16):** T26 `7981475`, T18 `0e4c45b`, T22 `a0aa7e5` (conflito de adição no `main.rs` resolvido pelo orquestrador). Checagens verdes (635 testes, 0 falhas, 7 ignorados; `swift build` ok). Ordem de integração do **6c: T28, T23**.
 
 ### T28: Análise num thread próprio · Marco 0 (robustez, AGENTS.md §3)
 
-- **Status:** 🔵 em andamento · **Lote 6c** · **Depende de:** T24 integrada.
+- **Status:** ✅ concluída · **Lote 6c** · **Depende de:** T24 integrada. · **Commit:** `08ac3d2` (integrado em `675acd6`). Sink no thread `kage-audio-analysis` com `sync_channel` limitado (5 s de áudio por trilha, teto de 4.096 blocos); fila cheia descarta o bloco **novo** de análise (`IngestReport.analysis_dropped_ms`), nunca áudio; fim da sessão drena com prazo de 5 s. Sink 10× mais lento que o tempo real: `dropped_frames == 0` e WAV completo. Latência extra: média 0,3–7 ms, máximo 5–42 ms. `record` mostra "análise desligada"/"análise descartada", também no `--json`. **Desvio:** o disco continua síncrono no laço (só a análise ganhou canal; RFC 01 §3.3.1 previa dois MPSC). Sem revisor independente.
 - **Área:** `crates/core/kage-core-audio/src/ingest.rs`; em `crates/core/kage-core-cli/src/record.rs`, só a exibição de `analysis_disabled`/eventos `AudioAnalysisDisabled` no resumo, no `--json` e no `show_bus`.
 - **Exceções:** nenhuma. `recorder.rs`, `lib.rs` do audio, `recording.rs` e o bus não mudam.
 - **Ler:** `AGENTS.md` §3; ficha e status da T24 (revisão incluída); `ingest.rs` inteiro; RFC 01 §3.3 (canais de disco e análise); `kage-core-cli/src/record.rs`.
@@ -433,7 +442,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T23: `transcribe --engine whisper` · Marco 1
 
-- **Status:** 🔵 em andamento · **Lote 6c** · **Depende de:** T16, T17, T18, T26 e T29 integradas.
+- **Status:** ⏳ hardware (Whisper real exige `cmake`) · **Lote 6c** · **Depende de:** T16, T17, T18, T26 e T29 integradas. · **Commit:** `1413ec1` (integrado em `3dcb5e0`). `transcribe --engine apple|whisper [--model] [--worker]`; worker por `--worker` > `KAGE_WORKER_STT` > ao lado do `current_exe()`; modelo verificado no diretório do `ModelManager`; o worker é aquecido (1 s de silêncio) antes de criar a sessão, o que pega o worker compilado sem a feature `whisper`. Sem TCC e sem `macos-live`. `SttEngine::failure`: falha do STT não grava transcript parcial (arquivo: sessão fechada sem transcript; sessão: transcript antigo intacto). 2 testes `#[ignore]` com o worker real + `FakeEngine` (rodados pelo subagente). Sem revisor independente.
 - **Área:** `crates/core/kage-core-cli/src/{transcribe.rs, transcription.rs}`; em `main.rs`, só os argumentos do `transcribe`; `crates/core/kage-core-cli/Cargo.toml` (se precisar de feature).
 - **Exceções:** nenhuma. `record` com Whisper fica fora (a T28 mexe no `record.rs`).
 - **Ler:** fichas da T17, T18, T26 e T29; `kage-core-stt/src/whisper_worker.rs` (`WhisperWorkerConfig`, `WhisperWorkerProvider`) e `src/models.rs` (catálogo: `whisper-large-v3-turbo-q5_0`, `whisper-tiny`); `transcription.rs` (`retranscribe_session`, motor falso); `como-testar.md` §2k.
@@ -448,7 +457,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T26: Crate `kage-worker-protocol` · Marco 1 (estrutura)
 
-- **Status:** 🔵 em andamento · **Lote 6b** · **Depende de:** T17 e T25 integradas.
+- **Status:** ✅ concluída · **Lote 6b** · **Depende de:** T17 e T25 integradas. · **Commit:** `9eaff67` (integrado em `7981475`). `cargo tree -p kage-core-stt --all-features` não mostra mais `kage-worker-stt` nem `whisper-rs`; o worker mantém `kage-core-stt` só em `[dev-dependencies]`. O `whisper.rs` virou módulo do binário (nunca compilado aqui, sem `cmake`).
 - **Área:**
   - `crates/core/kage-worker-protocol/**` (nova);
   - `crates/core/kage-worker-stt/**`;
@@ -465,7 +474,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T22: Pendências da T10 (Apple Speech) · Marco 1
 
-- **Status:** 🔵 em andamento · **Lote 6b** · **Depende de:** T10 integrada (a validação em hardware da T10 continua pendente; esta tarefa não depende do resultado).
+- **Status:** ⏳ hardware · **Lote 6b** · **Depende de:** T10 integrada (a validação em hardware da T10 continua pendente; esta tarefa não depende do resultado). · **Commit:** `9e26c2f` (integrado em `a0aa7e5`, conflito de adição no `main.rs` resolvido pelo orquestrador). `kage-core speech status|install <locale>`; backend visível no `record`/`live_probe`; mensagens citam o comando; `teardown` do analyzer em toda falha (Swift); "nenhuma fala detectada" (`kAFAssistantErrorDomain` 1110 e 203) vira final vazio via `KAGE_SPEECH_ERR_NO_SPEECH = -8` (**ABI do Speech v3**). Achado: o binário de teste com `macos-live` não acha `libswift_Concurrency.dylib` (falta rpath em `build.rs`); rodar com `DYLD_FALLBACK_LIBRARY_PATH=/usr/lib/swift`.
 - **Área:**
   - `crates/core/kage-core-stt/src/**`, **exceto** `whisper_worker.rs` e `Cargo.toml` (T26);
   - `native/macos-bridge/**`;
@@ -483,7 +492,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T18: `kage-core transcribe --session <id>` (retranscrever) · Marco 1
 
-- **Status:** 🔵 em andamento · **Lote 6b** · **Depende de:** T01, T06, T16 e T29 integradas.
+- **Status:** ⏳ hardware · **Lote 6b** · **Depende de:** T01, T06, T16 e T29 integradas. · **Commit:** `e3caf64` (integrado em `0e4c45b`). `SessionStore::replace_transcript` (valida tudo antes, grava os arquivos por escrita atômica, troca o índice numa transação; em erro devolvido, restaura os 3 arquivos) e `find_sessions_by_id_prefix`. Falha injetada em 4 pontos testada. **Limite documentado:** se o processo morrer entre os arquivos e o commit, disco e índice podem divergir até a próxima troca/reindexação (`transcript.prev.json` guarda o antigo). Retranscrever não muda `metadata.json` nem reagenda o resumo.
 - **Área:**
   - `crates/core/kage-core-cli/src/{transcribe.rs, transcription.rs}` e, em `main.rs`, só os argumentos do `transcribe`;
   - `crates/core/kage-core-storage/src/session_store.rs` (API nova de substituição do transcript) e `src/lib.rs` (reexport, se preciso).
@@ -499,7 +508,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T29: Campo `language` no `TranscriptSegment` · Marco 1 (decisão do mantenedor, 2026-12-16)
 
-- **Status:** 🔵 em andamento · **Lote 6a** · **Depende de:** T16 integrada.
+- **Status:** ⏳ hardware (`record` real) · **Lote 6a** · **Depende de:** T16 integrada. · **Commits:** `156ca0a` + `6be4fd7` (integrados em `c9d9785` e `d4a4ce9`; o segundo com exceção de área para uma chamada no `record.rs`, omissão da ficha). Migração `core_storage` v4: `ALTER TABLE transcript_segments ADD COLUMN language TEXT`. `SttStreamEvent` não ganhou idioma: ele vem de quem monta a sessão do canal (`to_segment_in`). Whisper: idioma do pedido, senão o da configuração, senão `None`.
 - **Área:**
   - `crates/core/kage-core-bus/src/lib.rs`: só o `TranscriptSegment` (e testes de serde dele);
   - `crates/core/kage-core-storage/**`, exceto `src/vault/**`, `src/router_jobs.rs` e `src/pipeline_jobs.rs`; migração nova `core_storage` v4 (`0004_…sql`);
@@ -520,7 +529,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T30: Checkout do CI num repositório SHA-256 · Marco 1 (empacotamento)
 
-- **Status:** 🔵 em andamento · **Lote 6a** · **Depende de:** T20 integrada.
+- **Status:** ⏳ primeiro run no GitHub · **Lote 6a** · **Depende de:** T20 integrada. · **Commit:** `d4e877b` (integrado em `7795dde`). Checkout por `git` explícito (`--object-format=sha256`, fetch do commit, token só no processo do fetch via `GIT_CONFIG_*` e mascarado); em PR, testa o `head.sha`. Testado localmente num repositório SHA-256 via `file://`; o header HTTPS real só roda no GitHub.
 - **Área:** `.github/workflows/ci.yml`.
 - **Exceções:** nenhuma.
 - **Contexto:** o 1º run (49834538613, 2026-12-16) falhou no checkout do job `linux`: o repositório usa `objectformat = sha256`, e o `actions/checkout@v4` faz `git init` em SHA-1 e depois `git fetch origin +<sha-256>`, que responde "couldn't find remote ref". O job `macos` não conseguiu runner (capacidade do GitHub).
@@ -535,7 +544,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T27: Promover o `RichDoc` ao `ir.rs` · Marco 2, fatia 3
 
-- **Status:** 🔵 em andamento · **Lote 6a** · **Depende de:** T13 e T21 integradas.
+- **Status:** ✅ concluída · **Lote 6a** · **Depende de:** T13 e T21 integradas. · **Commit:** `c37e2fc` (integrado em `96e38b9`). `DocumentIr` com `IrBlock`/`IrInline`/`DocumentMeta`; `rich.rs` removido; `emit.rs` concentra `safe_url`, `Budget` e limites. PDF de referência idêntico byte a byte (69.042 bytes), fonte Typst e XML do DOCX iguais. HTML/TXT ganharam a estrutura (links só com `safe_url`). Corrigidos de passagem: injeção de atributo na linguagem do bloco de código no HTML e pânico com frontmatter fechado no fim do arquivo. **Desvios da RFC 04 §3.3.1:** tarefa é `ListItem.checked`, imagem é inline, sem `TimestampRef`/`timed_segments`.
 - **Área:** `crates/modules/kage-mod-converter/**`, exceto `src/pdf/**` (T04/T21) e `src/bin/**`.
 - **Exceções:** nenhuma.
 - **Ler:** RFC 04 §3.3.1–§3.3.4; `src/ir.rs`, `src/markdown.rs`, `src/typst_emit.rs`, `src/typst_emit/rich.rs`, `src/docx.rs`, `src/render.rs`; ficha e status da T13.
@@ -549,7 +558,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T19: Logs estruturados com redação de segredos · Marco 1
 
-- **Status:** 🔵 em andamento · **Lote 6a** · **Depende de:** nada.
+- **Status:** ✅ concluída · **Lote 6a** · **Depende de:** nada. · **Commits:** `37e2f85` + `59733bb` (integrados em `db4e9ec` e `3dff339`). `kage_core_cli::logging`: JSON por linha em `<logs_dir>/<app>.AAAA-MM-DD.jsonl` (modo 0600, rotação diária UTC, 14 arquivos), redação campo a campo (`RedactingLayer`), stderr só com `-v`/`RUST_LOG`, cai para stderr se o diretório falhar; nenhum argumento de comando é logado. Deps: `tracing =0.1.44`, `tracing-subscriber =0.3.23`, `regex =1.13.2`. O `kage` passa a depender de `kage-core-cli` (lib). Os testes do `kage` gravam o log num diretório temporário.
 - **Área:**
   - `crates/core/kage-core-cli/src/logging.rs` (novo), `src/main.rs` (só a inicialização e as flags de log), `src/lib.rs` (só o `pub mod`), `Cargo.toml`;
   - `apps/cli/src/main.rs` (só a inicialização) e `apps/cli/Cargo.toml`.

@@ -293,6 +293,105 @@ cargo test -p kage-mod-summarizer --test live_llm -- --ignored --nocapture
 ```
 Esperado: o resumo em Markdown impresso, com `template_id: executive-minutes` e o provedor que respondeu no frontmatter, e o teste ok. Na 1ª leitura, o macOS pode pedir para liberar o acesso ao item do Keychain.
 
+### 2p. Apple Speech: `speech status|install`, backend visível e fala vazia (T22; pede permissão de fala)
+
+Substitui o passo "peça ao orquestrador um mini-exemplo" da §2j. Tudo no mesmo terminal, na raiz do repositório:
+```bash
+cargo build -p kage-core-cli --features macos-live
+```
+```bash
+./target/debug/kage-core speech status pt-BR
+```
+```bash
+./target/debug/kage-core speech install pt-BR
+```
+Esperado: a permissão, as linhas do SpeechAnalyzer e do SFSpeechRecognizer e "em uso (KAGE_APPLE_SPEECH_BACKEND=auto)"; o `install` pode baixar centenas de MB e termina com "✓ assets instalados". Mensagem para um idioma sem assets (deve citar "SpeechAnalyzer" e "kage-core speech install ja-JP"):
+```bash
+export KAGE_APPLE_SPEECH_BACKEND=analyzer
+```
+```bash
+./target/debug/kage-core record --lang ja-JP --duration 5
+```
+Backend e silêncio no `live_probe` (fique uns 10 s calado; não deve aparecer `[erro 1110…]` nem linhas vazias no transcript). Repita com `legacy`:
+```bash
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
+```
+```bash
+export KAGE_APPLE_SPEECH_BACKEND=legacy
+```
+```bash
+cargo run -p kage-core-cli --features macos-live --example live_probe -- 60
+```
+Num terminal novo (sem a variável), idiomas diferentes por canal; a linha "Gravando" deve mostrar o backend de cada canal, e o `transcript.json` da sessão deve ter `"language": "pt-BR"` nos segmentos LocalMic e `"en-US"` nos SystemAudio (T29). Depois, uns 2 min com falas curtas e silêncios para conferir que a memória do `kage-core` não cresce entre falas (Monitor de Atividade):
+```bash
+./target/debug/kage-core record --lang pt-BR --lang-remote en-US --duration 20
+```
+```bash
+./target/debug/kage-core --json record --duration 120
+```
+No `--json`, `analysis_disabled` deve sair `null` e `analysis_dropped_ms` `0` (T28). Cole qualquer `[erro N: … (domínio código)]` que aparecer.
+
+### 2q. Retranscrever uma sessão (T18; pede permissão de fala)
+
+Troque `<ID>` pelos 8 primeiros caracteres de um `session_id` do `sessions --json`, e `<termo>` por uma palavra do `transcript.txt` atual:
+```bash
+./target/debug/kage-core sessions --limit 3 --json
+```
+```bash
+./target/debug/kage-core transcribe --session <ID> --lang pt-BR
+```
+```bash
+./target/debug/kage-core search <termo>
+```
+```bash
+./target/debug/kage-core transcribe --session ffffffff
+```
+Esperado: a pasta da sessão ganha `transcript.prev.json` (igual ao `transcript.json` de antes), o `search` acha a mesma sessão, o número de sessões não muda e o id inexistente dá "nenhuma sessão com o id" com código 1.
+
+### 2r. Whisper na CLI (T17, T26, T23; sem permissão do macOS, precisa de `cmake`)
+
+Substitui a §2k para quem quiser testar pela CLI. O `WhisperEngine` nunca foi compilado: se o build falhar, cole o erro.
+```bash
+brew install cmake
+```
+```bash
+cargo build -p kage-worker-stt --features whisper-metal --release
+```
+```bash
+cargo build -p kage-core-cli --features model-download --release
+```
+```bash
+./target/release/kage-core models download whisper-tiny
+```
+Troque o caminho por um `.wav` PCM 16 bits ou um `audio.flac` de sessão, e `COLE_O_ID` por um id do `sessions --json`:
+```bash
+./target/release/kage-core transcribe "/caminho/do/audio.flac" --engine whisper --model whisper-tiny --lang pt-BR --lang-remote en-US
+```
+```bash
+./target/release/kage-core transcribe --session COLE_O_ID --engine whisper --model whisper-tiny
+```
+```bash
+ps aux | grep kage-worker-stt
+```
+Cole: se compilou, o `transcript.txt`, o tempo total, se o macOS pediu alguma permissão (não deveria) e se o `ps` mostra o worker ainda vivo depois do comando (não deveria).
+
+### 2s. Logs (T19; sem permissão do macOS)
+
+Os logs ficam em `~/Library/Logs/dev.miyake.kagekoe/<app>.AAAA-MM-DD.jsonl` (no modo portátil, em `<raiz>/_system/logs`). Teste num diretório temporário:
+```bash
+export KAGE_KOE_DATA_DIR=/tmp/kk-t19
+```
+```bash
+cargo run -q -p kage-core-cli --bin kage-core -- -v search reuniao
+```
+```bash
+ls -l /tmp/kk-t19/_system/logs
+```
+```bash
+cat /tmp/kk-t19/_system/logs/kage-core.*.jsonl
+```
+Esperado: `-v` mostra "comando iniciado"/"comando concluído", o arquivo tem permissão `-rw-------` e não contém o termo `reuniao`.
+
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 
 Depois de uma sessão real de `record` (que gera `audio.flac` + `transcript.txt`), transcreva o `audio.flac` de novo com o `transcribe` e compare o resultado com o `transcript.txt` original. Use um workspace descartável e rode no **mesmo terminal**:

@@ -16,6 +16,7 @@ O repositório é dividido em **dois anéis estritamente separados**:
    - `kage-core-vad` (Silero ONNX VAD)
    - `kage-core-router` (roteamento resiliente com Circuit Breaker e failover)
    - `kage-core-stt` (Apple Speech, Whisper, Parakeet, APIs cloud)
+   - `kage-worker-protocol` (protocolo IPC do worker de STT: quadros, tipos e tetos; folha sem dependências `kage-*`)
    - `kage-worker-stt` (worker encerrável de STT local: Whisper via IPC stdin/stdout; o `whisper-rs` só entra com a feature `whisper`)
    - `kage-core-diarization` (canal físico + voiceprints locais)
    - `kage-core-storage` (pastas locais legíveis + índice SQLite FTS5)
