@@ -1,0 +1,13 @@
+[package]
+name = "kage-worker-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Protocolo IPC binário (stdin/stdout) entre o cliente STT e o kage-worker-stt."
+
+# Folha do grafo de propósito: nada de `whisper-rs`, `tokio` ou outra crate `kage-*`. Assim o
+# cliente (`kage-core-stt`) e o worker (`kage-worker-stt`) dependem desta crate, e não um do outro.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

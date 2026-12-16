@@ -5,7 +5,7 @@
 
 use thiserror::Error;
 
-use crate::protocol::{ErrorKind, InitParams, WorkerSegment};
+use kage_worker_protocol::{ErrorKind, InitParams, WorkerSegment};
 
 /// Áudio de um pedido.
 #[derive(Debug, Clone, Copy)]

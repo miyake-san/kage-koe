@@ -2479,7 +2479,7 @@ dependencies = [
  "kage-core-bus",
  "kage-core-router",
  "kage-core-vad",
- "kage-worker-stt",
+ "kage-worker-protocol",
  "libc",
  "reqwest",
  "serde",
@@ -2623,15 +2623,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kage-worker-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kage-worker-stt"
 version = "0.1.0"
 dependencies = [
  "kage-core-bus",
  "kage-core-router",
  "kage-core-stt",
+ "kage-worker-protocol",
  "libc",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

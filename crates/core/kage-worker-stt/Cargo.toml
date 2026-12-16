@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Worker STT isolado (processo filho, IPC binário por stdin/stdout) para modelos locais pesados."
 
+# A biblioteca (motor genérico, `FakeEngine` e o laço `serve`) existe para o binário e para os testes
+# deste pacote; o cliente (`kage-core-stt`) não depende dela, só de `kage-worker-protocol`. O motor
+# Whisper (`src/whisper.rs`) é módulo do binário, não da biblioteca (T26).
 [lib]
 name = "kage_worker_stt"
 path = "src/lib.rs"
@@ -25,8 +28,8 @@ whisper-metal = ["whisper", "whisper-rs/metal"]
 whisper-coreml = ["whisper", "whisper-rs/coreml"]
 
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
+# Quadros, tipos e tetos do IPC (folha do grafo, compartilhada com o cliente em `kage-core-stt`).
+kage-worker-protocol = { path = "../kage-worker-protocol" }
 thiserror.workspace = true
 # Bindings do whisper.cpp (licença Unlicense). Versão exata: o ABI muda entre minors.
 whisper-rs = { version = "=0.16.0", optional = true }
@@ -36,8 +39,9 @@ whisper-rs = { version = "=0.16.0", optional = true }
 libc = "=0.2.191"
 
 [dev-dependencies]
-# Dependência cíclica só de teste (permitida pelo Cargo): os testes de integração usam o cliente
-# (`WhisperWorkerProvider`) contra o binário `kage-worker-stt` deste pacote (`CARGO_BIN_EXE_…`).
+# Só para os testes de integração: o cliente (`WhisperWorkerProvider`) contra o binário
+# `kage-worker-stt` deste pacote (`CARGO_BIN_EXE_…`). Não há ciclo: `kage-core-stt` depende só de
+# `kage-worker-protocol`, nunca deste pacote (T26).
 kage-core-stt = { path = "../kage-core-stt" }
 kage-core-bus = { path = "../kage-core-bus" }
 kage-core-router = { path = "../kage-core-router" }

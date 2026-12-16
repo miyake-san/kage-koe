@@ -1,4 +1,9 @@
-//! Protocolo IPC binário entre o cliente (`kage-core-stt`) e o worker (`stdin`/`stdout`).
+//! `kage-worker-protocol`: protocolo IPC binário entre o cliente (`kage-core-stt`, módulo
+//! `whisper_worker`) e o worker (`kage-worker-stt`), por `stdin`/`stdout` (RFC 02 §4.1, ADR-0006).
+//!
+//! Esta crate é uma folha do grafo: depende só de `serde`, `serde_json` e `thiserror`, sem
+//! `whisper-rs`, sem `tokio` e sem outra crate `kage-*`. O cliente e o worker dependem dela, e não
+//! um do outro, então não há ciclo `kage-core-stt` ↔ `kage-worker-stt` (T26).
 //!
 //! Zero portas TCP. Cada mensagem é um **quadro**:
 //!

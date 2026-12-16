@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use crate::engine::{AudioChunk, EngineError, SttEngine};
-use crate::protocol::{InitParams, WorkerSegment};
+use kage_worker_protocol::{InitParams, WorkerSegment};
 
 /// Comportamento do `FakeEngine` ao transcrever.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -186,7 +186,7 @@ mod tests {
         )
         .err()
         .expect("deve falhar");
-        assert_eq!(err.kind, crate::protocol::ErrorKind::Fatal);
+        assert_eq!(err.kind, kage_worker_protocol::ErrorKind::Fatal);
     }
 
     #[test]

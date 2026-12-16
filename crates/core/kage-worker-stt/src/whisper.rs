@@ -1,5 +1,8 @@
 //! `WhisperEngine`: whisper.cpp via `whisper-rs` (feature `whisper`).
 //!
+//! Módulo do **binário** `kage-worker-stt` (declarado em `main.rs`), não da biblioteca: nenhum
+//! outro pacote alcança o `whisper-rs` por aqui (T26).
+//!
 //! **Não compilado nesta máquina de desenvolvimento** (sem `cmake`): foi escrito contra o código
 //! fonte do `whisper-rs` 0.16.0 e precisa de `cargo build -p kage-worker-stt --features whisper`
 //! no Mac do mantenedor (roteiro no relatório da T17).
@@ -12,8 +15,8 @@ use std::path::Path;
 
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-use crate::engine::{AudioChunk, EngineError, SttEngine};
-use crate::protocol::{InitParams, WorkerSegment};
+use kage_worker_protocol::{InitParams, WorkerSegment};
+use kage_worker_stt::engine::{AudioChunk, EngineError, SttEngine};
 
 /// Whisper exige PCM mono de 16 kHz.
 const WHISPER_SAMPLE_RATE_HZ: u32 = 16_000;

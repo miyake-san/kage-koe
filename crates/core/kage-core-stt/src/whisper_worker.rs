@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use kage_core_bus::TranscriptSegment;
 use kage_core_router::ProviderFailure;
-use kage_worker_stt::protocol::{
+use kage_worker_protocol::{
     ErrorKind, FrameHeader, InitParams, Message, ProtocolError, TranscribeRequest, WorkerSegment,
     HEADER_LEN, MAX_PAYLOAD_BYTES,
 };

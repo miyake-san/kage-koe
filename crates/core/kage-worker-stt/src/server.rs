@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::engine::{AudioChunk, EngineFactory, SttEngine};
-use crate::protocol::{read_message, write_message, ErrorKind, Message, ProtocolError};
+use kage_worker_protocol::{read_message, write_message, ErrorKind, Message, ProtocolError};
 
 /// Configuração do laço.
 #[derive(Debug, Clone, Copy, Default)]
@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     use crate::engine::EngineError;
     use crate::fake::{FakeBehavior, FakeEngine};
-    use crate::protocol::{InitParams, TranscribeRequest};
+    use kage_worker_protocol::{InitParams, TranscribeRequest};
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
@@ -377,7 +377,7 @@ mod tests {
             fn transcribe(
                 &mut self,
                 _: AudioChunk<'_>,
-            ) -> Result<Vec<crate::protocol::WorkerSegment>, EngineError> {
+            ) -> Result<Vec<kage_worker_protocol::WorkerSegment>, EngineError> {
                 Err(EngineError::retryable("inferência falhou"))
             }
         }

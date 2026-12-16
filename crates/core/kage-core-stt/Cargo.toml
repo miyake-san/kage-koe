@@ -17,8 +17,9 @@ async-trait.workspace = true
 kage-core-bus = { path = "../kage-core-bus" }
 kage-core-router = { path = "../kage-core-router" }
 kage-core-vad = { path = "../kage-core-vad" }
-# Protocolo IPC do worker (o `whisper-rs` fica só lá, atrás da feature `whisper`, desligada).
-kage-worker-stt = { path = "../kage-worker-stt" }
+# Protocolo IPC do worker (crate folha). O cliente NÃO depende de `kage-worker-stt`: o binário do
+# worker (e o `whisper-rs`, atrás da feature `whisper`) fica fora da árvore desta crate (T26).
+kage-worker-protocol = { path = "../kage-worker-protocol" }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

@@ -10,7 +10,7 @@ use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kage_worker_stt::protocol::{
+use kage_worker_protocol::{
     read_message, write_message, ErrorKind, InitParams, Message, TranscribeRequest,
 };
 use tempfile::NamedTempFile;

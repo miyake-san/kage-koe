@@ -16,10 +16,15 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use kage_worker_protocol::InitParams;
 use kage_worker_stt::engine::{EngineFactory, SttEngine};
 use kage_worker_stt::fake::{FakeBehavior, FakeEngine, MangleResponses};
-use kage_worker_stt::protocol::InitParams;
 use kage_worker_stt::server::{serve, ExitReason, ServerConfig};
+
+/// Motor Whisper real: só no binário (a biblioteca do worker não o expõe), atrás da feature
+/// `whisper`, desligada por padrão.
+#[cfg(feature = "whisper")]
+mod whisper;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EngineKind {
@@ -76,8 +81,7 @@ fn engine_factory(kind: EngineKind, fake_behavior: FakeBehavior) -> EngineFactor
         }),
         #[cfg(feature = "whisper")]
         EngineKind::Whisper => Box::new(|params: &InitParams| {
-            kage_worker_stt::whisper::WhisperEngine::load(params)
-                .map(|e| Box::new(e) as Box<dyn SttEngine>)
+            whisper::WhisperEngine::load(params).map(|e| Box::new(e) as Box<dyn SttEngine>)
         }),
         #[cfg(not(feature = "whisper"))]
         EngineKind::Whisper => Box::new(|_: &InitParams| {
