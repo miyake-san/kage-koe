@@ -406,11 +406,64 @@ O mantenedor pediu o lote 6 e o campo `language` no `TranscriptSegment` (T29). V
 
 | Sublote | Tarefas | Por quê |
 |---|---|---|
-| **6a** 🔵 | T29, T27, T19, T30 | A T29 mexe no bus, no storage e em todo ponto que constrói `TranscriptSegment`; as outras não encostam nesses arquivos |
-| **6b** | T18, T22, T26 | Partem do campo `language` integrado. T18: `transcribe.rs`/`transcription.rs` + storage; T22: `apple.rs`, ponte Swift, `live.rs`; T26: crate nova + `whisper_worker.rs`. `main.rs` (T18 e T22) tem conflito só de adição |
+| **6a** ✅ | T29, T27, T19, T30 | A T29 mexe no bus, no storage e em todo ponto que constrói `TranscriptSegment`; as outras não encostam nesses arquivos |
+| **6b** 🔵 | T18, T22, T26 | Partem do campo `language` integrado. T18: `transcribe.rs`/`transcription.rs` + storage; T22: `apple.rs`, ponte Swift, `live.rs`; T26: crate nova + `whisper_worker.rs`. `main.rs` (T18 e T22) tem conflito só de adição |
 | **6c** | T23, T28 | T23 mexe no `transcribe` depois da T18; T28 no `ingest.rs` e no `record.rs` |
 
 As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integração do 6a: **T30, T29, T27, T19**.
+
+**Sublote 6a integrado (2026-12-16):** T30 `7795dde`, T29 `c9d9785`+`d4a4ce9`, T27 `96e38b9`, T19 `db4e9ec`+`3dff339`. Checagens verdes (616 testes, 0 falhas, 7 ignorados). Ordem de integração do **6b: T26, T22, T18**.
+
+### T26: Crate `kage-worker-protocol` · Marco 1 (estrutura)
+
+- **Status:** 🔵 em andamento · **Lote 6b** · **Depende de:** T17 e T25 integradas.
+- **Área:**
+  - `crates/core/kage-worker-protocol/**` (nova);
+  - `crates/core/kage-worker-stt/**`;
+  - `crates/core/kage-core-stt/Cargo.toml` e, em `crates/core/kage-core-stt/src/whisper_worker.rs`, só os `use` do protocolo;
+  - no `Cargo.toml` da raiz, só a linha da crate nova em `members`.
+- **Exceções:** nenhuma. `scripts/verify-boundaries.sh` já varre `crates/core/*`; se precisar mudar, pare.
+- **Ler:** ficha e status da T17; `kage-worker-stt/src/protocol.rs`, `src/lib.rs`, `Cargo.toml`; `kage-core-stt/src/whisper_worker.rs`; `kage-mod-converter/src/pdf/protocol.rs` (protocolo irmão da T21, só leitura).
+- **Critérios de aceite:**
+  1. O protocolo IPC (quadros, tipos, tetos, encode/decode e testes dele) mora em `kage-worker-protocol`, sem dependência de `whisper-rs`, `tokio` ou outra crate `kage-*`.
+  2. `kage-core-stt` depende de `kage-worker-protocol` e **não** mais de `kage-worker-stt`: `cargo tree -p kage-core-stt` não mostra `kage-worker-stt` (teste ou comando no relatório). O ciclo stt ↔ worker some; o worker pode continuar com `kage-core-stt` em `[dev-dependencies]` para os testes de integração.
+  3. O `whisper.rs` (motor) fica só no worker, atrás da feature `whisper`; a lib do worker deixa de ser necessária para o cliente.
+  4. Os testes atuais do protocolo, do worker e do `WhisperWorkerProvider` passam sem enfraquecer (movidos, não removidos).
+- **Fora do escopo:** unificar com o protocolo do PDF; mudar o formato do quadro.
+
+### T22: Pendências da T10 (Apple Speech) · Marco 1
+
+- **Status:** 🔵 em andamento · **Lote 6b** · **Depende de:** T10 integrada (a validação em hardware da T10 continua pendente; esta tarefa não depende do resultado).
+- **Área:**
+  - `crates/core/kage-core-stt/src/**`, **exceto** `whisper_worker.rs` e `Cargo.toml` (T26);
+  - `native/macos-bridge/**`;
+  - `crates/core/kage-core-cli/src/{main.rs, live.rs, record.rs}` e `examples/live_probe.rs`.
+- **Exceções:** nenhuma. `transcribe.rs` e `transcription.rs` são da T18.
+- **Ler:** ficha e status da T10; `kage-core-stt/src/apple.rs` e `src/sequential.rs`; `native/macos-bridge` (alvos Speech); `kage-core-cli/src/live.rs`; `como-testar.md` §2j.
+- **Critérios de aceite:**
+  1. **Subcomando** para baixar os assets do `SpeechAnalyzer` de um idioma: por exemplo `kage-core speech install <locale>` (chama `install_locale_assets`; download só quando pedido) e `kage-core speech status <locale>`. Testes de parsing do `clap`; a chamada real fica no roteiro de hardware.
+  2. **Backend visível:** `live_probe` e `record` mostram qual backend está em uso (`SpeechAnalyzer` ou `SFSpeechRecognizer`), por canal se diferirem.
+  3. **Mensagem:** `ensure_speech_ready` cita o analyzer e o comando do item 1 quando faltarem os assets.
+  4. **Vazamento:** quando a finalização do `SpeechAnalyzer` falha, a sessão e os recursos nativos são liberados (Swift e Rust). Teste do lado Rust com o backend falso, se existir; senão, o relatório descreve a correção e o roteiro de hardware a confirma.
+  5. **Fala vazia:** "nenhuma fala detectada" (erro do reconhecedor para áudio sem fala) vira um final vazio, não `[erro N: …]`, e não entra no `transcript.txt`. Teste de mapeamento do código de erro.
+  6. `swift build --package-path native/macos-bridge` e `cargo clippy -p kage-core-cli --features macos-live --all-targets -- -D warnings` verdes.
+- **Fora do escopo:** tornar o `SequentialRecognizer` paralelo; Whisper na CLI (T23).
+
+### T18: `kage-core transcribe --session <id>` (retranscrever) · Marco 1
+
+- **Status:** 🔵 em andamento · **Lote 6b** · **Depende de:** T01, T06, T16 e T29 integradas.
+- **Área:**
+  - `crates/core/kage-core-cli/src/{transcribe.rs, transcription.rs}` e, em `main.rs`, só os argumentos do `transcribe`;
+  - `crates/core/kage-core-storage/src/session_store.rs` (API nova de substituição do transcript) e `src/lib.rs` (reexport, se preciso).
+- **Exceções:** nenhuma. `live.rs`, `record.rs` e `kage-core-stt` são da T22.
+- **Ler:** ficha da T01 e da T16; `transcribe.rs`/`transcription.rs`; `session_store.rs` (`append_segments`, `finalize_session`, `transcript.json`/`.txt`, FTS, reconstrução do índice); ficha da T29.
+- **Critérios de aceite:**
+  1. `kage-core transcribe --session <id>` (prefixo de id aceito se único) relê o áudio final da sessão (`audio.flac`, ou `audio.wav` se a conversão falhou) e transcreve de novo, com as mesmas opções do `transcribe` de arquivo (`--lang`, `--lang-remote`, bleed gate, `--channel` para mono). `--session` e o caminho de arquivo são mutuamente exclusivos (erro claro).
+  2. **Storage:** `replace_transcript(session_id, segments)` troca os segmentos da sessão no índice (linhas e FTS) e reescreve `transcript.json`/`transcript.txt`, tudo atômico: em falha, o transcript antigo continua intacto (teste com falha injetada). O transcript anterior fica salvo como `transcript.prev.json` (só o último).
+  3. A busca (`search`) acha termos do transcript novo e não acha os que só existiam no antigo (teste).
+  4. Sessão inexistente, sessão ainda ativa (`.part`) ou sem áudio: erro claro e código ≠ 0.
+  5. Testes com o `EchoStt`/motor falso, sem Apple Speech real; roteiro de hardware no relatório.
+- **Fora do escopo:** `--engine whisper` (T23); retranscrever várias sessões de uma vez; diarização.
 
 ### T29: Campo `language` no `TranscriptSegment` · Marco 1 (decisão do mantenedor, 2026-12-16)
 

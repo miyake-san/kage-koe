@@ -54,7 +54,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T29, T30, T27, T19 | T29 `worktree-agent-a83baa3d323cb930d`, T30 `worktree-agent-a069827be50ca3d27`, T27 `worktree-agent-a8d70c1851c5f816c`, T19 `worktree-agent-a066d5dcf6afaf359` (worktrees em `/Volumes/miyake-san-data/projects/kage-koe/.claude/worktrees/agent-<id>`) | 2026-12-16 | 🔵 Lote 6, sublote 6a (âncora: tag `onda2-lote6-base` = `1c06611`). Integração: T30, T29, T27, T19. Depois: 6b (T18, T22, T26) e 6c (T23, T28). O push deste lote ainda **não** foi aprovado. |
+| T26, T22, T18 | (a registrar) | 2026-12-16 | 🔵 Lote 6, sublote 6b (base `3dff339`; âncora do lote: tag `onda2-lote6-base` = `1c06611`). Integração: T26, T22, T18. **6a integrado:** T30 `7795dde`, T29 `c9d9785`+`d4a4ce9`, T27 `96e38b9`, T19 `db4e9ec`+`3dff339`; branches mantidas: `worktree-agent-a83baa3d323cb930d` (T29), `worktree-agent-a069827be50ca3d27` (T30), `worktree-agent-a8d70c1851c5f816c` (T27), `worktree-agent-a066d5dcf6afaf359` (T19). Depois: 6c (T23, T28). O push deste lote ainda **não** foi aprovado. |
 
 **Branches do lote 5 mantidas** (worktrees já removidos): `worktree-agent-a19d29ec6fa86e588` (T24 `860d124`, `6b7bebc`), `worktree-agent-aa9d3dff9892a1712` (T25 `895718c`, `9719b5a`), `worktree-agent-a7e4081b83dd17126` (T21 `6baea7e`, `446c5bb`), `worktree-agent-a214378ee642d1a6d` (T16 `f82888e`), `worktree-agent-a0ab35a37ebe77081` (T15 `7dc3931`, `d832799`). Podem ser apagadas depois do push.
 
