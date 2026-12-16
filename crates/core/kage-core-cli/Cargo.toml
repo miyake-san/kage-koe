@@ -40,6 +40,11 @@ kage-core-stt = { path = "../kage-core-stt" }
 kage-core-vad = { path = "../kage-core-vad" }
 # Decodificador FLAC 100% Rust (entrada `--flac` do `transcribe`).
 claxon = "0.4.3"
+# Logs estruturados (T19): `tracing` + `tracing-subscriber` (só `Registry` + `EnvFilter`; o formato
+# JSON e o legível são próprios, para redigir segredos campo a campo antes de serializar).
+regex = "=1.13.2"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "registry", "env-filter"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

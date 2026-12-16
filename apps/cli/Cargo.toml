@@ -17,6 +17,9 @@ clap.workspace = true
 # Neste lote só o conversor: a `kage` não depende de `kage-core-storage` (os comandos que leem
 # sessões vêm depois).
 kage-mod-converter = { path = "../../crates/modules/kage-mod-converter" }
+# Logs estruturados com redação de segredos (T19): o `kage` usa o mesmo módulo do `kage-core` e
+# grava `kage.<data>.jsonl` no mesmo `logs_dir`.
+kage-core-cli = { path = "../../crates/core/kage-core-cli" }
 thiserror.workspace = true
 
 [dev-dependencies]

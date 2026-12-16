@@ -10,14 +10,14 @@ use std::process::ExitCode;
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
 use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use kage_core_audio::MicDeviceSelection;
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
 use kage_core_bus::AudioChannelSource;
 use kage_core_cli::bleed::{BleedGateConfig, DEFAULT_RATIO};
+use kage_core_cli::logging::{self, CommandLog, LogOptions};
 use kage_core_storage::{
-    effective_exe_dir, AppRuntimeDirs, OsBaseDirs, SessionStore, SqliteSessionStore, StorageError,
-    WorkspacePaths,
+    AppRuntimeDirs, OsBaseDirs, SessionStore, SqliteSessionStore, StorageError, WorkspacePaths,
 };
 
 pub mod models;
@@ -34,6 +34,10 @@ struct Cli {
     /// Saída em JSON (para scripts e integrações).
     #[arg(long, global = true)]
     json: bool,
+    /// Mostra o log no stderr (`-v` info, `-vv` debug, `-vvv` trace). O arquivo JSON em
+    /// `logs_dir` (ver `status`) é sempre gravado; `RUST_LOG` também liga o stderr.
+    #[arg(short, long, global = true, action = ArgAction::Count)]
+    verbose: u8,
     #[command(subcommand)]
     command: Command,
 }
@@ -176,18 +180,23 @@ impl Command {
         cfg!(all(target_os = "macos", feature = "macos-live"))
             && matches!(self, Self::Record(_) | Self::Transcribe { .. })
     }
+
+    /// Nome do comando para o log: nunca os argumentos (termos de busca, títulos, caminhos).
+    fn log_name(&self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Doctor => "doctor",
+            Self::Sessions { .. } => "sessions",
+            Self::Search { .. } => "search",
+            Self::Record(_) => "record",
+            Self::Transcribe { .. } => "transcribe",
+            Self::Models(_) => "models",
+        }
+    }
 }
 
 fn resolve_paths() -> WorkspacePaths {
-    let current_exe = std::env::current_exe().ok();
-    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
-    let exe_dir = effective_exe_dir(current_exe.as_deref(), appimage.as_deref());
-    let default_dir = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join("Meetings"))
-        .unwrap_or_else(|| PathBuf::from("./kage-koe-data"));
-    let env_override = std::env::var_os("KAGE_KOE_DATA_DIR").map(PathBuf::from);
-    WorkspacePaths::resolve(&exe_dir, &default_dir, env_override)
+    logging::workspace_paths_from_env()
 }
 
 fn fmt_duration(ms: u64) -> String {
@@ -203,8 +212,7 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
-    let paths = resolve_paths();
+async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
     let store = SqliteSessionStore::open(paths.clone())?;
 
     match cli.command {
@@ -374,23 +382,40 @@ fn main() -> ExitCode {
     {
         eprintln!("⚠ não foi possível tornar o kage-core o processo responsável no TCC");
     }
+    // Depois do relançamento do TCC (só o processo que roda o comando abre o log). Falha ao abrir
+    // o diretório de logs só gera um aviso: o comando segue.
+    let paths = resolve_paths();
+    logging::init(&log_options(&cli, &paths));
+    let command_log = CommandLog::start(cli.command.log_name());
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
         Err(err) => {
+            command_log.finish(Some(&err));
             eprintln!("kage-core: {err}");
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
+    match runtime.block_on(run(cli, paths)) {
+        Ok(()) => {
+            command_log.finish(None);
+            ExitCode::SUCCESS
+        }
         Err(err) => {
+            command_log.finish(Some(&err));
             eprintln!("kage-core: {err}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Log em `AppRuntimeDirs.logs_dir` (o mesmo diretório que o `status` mostra).
+fn log_options(cli: &Cli, paths: &WorkspacePaths) -> LogOptions {
+    LogOptions::new("kage-core", logging::logs_dir_for(paths))
+        .verbosity(cli.verbose)
+        .rust_log(logging::rust_log_from_env())
 }
 
 #[cfg(test)]
@@ -454,6 +479,50 @@ mod tests {
 
         let a = transcribe(&["--no-bleed-gate"]);
         assert!(a.no_bleed_gate);
+    }
+
+    #[test]
+    fn verbose_flag_counts_and_is_global() {
+        let cli = Cli::try_parse_from(["kage-core", "status"]).unwrap();
+        assert_eq!(cli.verbose, 0);
+        let cli = Cli::try_parse_from(["kage-core", "-vv", "status"]).unwrap();
+        assert_eq!(cli.verbose, 2);
+        let cli = Cli::try_parse_from(["kage-core", "search", "x", "--verbose"]).unwrap();
+        assert_eq!(cli.verbose, 1);
+    }
+
+    #[test]
+    fn logs_go_to_the_logs_dir_shown_by_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = WorkspacePaths::from_root(
+            kage_core_storage::RuntimeMode::Portable,
+            tmp.path().to_path_buf(),
+        );
+        let cli = Cli::try_parse_from(["kage-core", "-v", "status"]).unwrap();
+        let options = log_options(&cli, &paths);
+        assert_eq!(options.app, "kage-core");
+        assert_eq!(options.verbosity, 1);
+        let status_logs_dir =
+            OsBaseDirs::detect().map(|os| AppRuntimeDirs::from_workspace(&paths, &os).logs_dir);
+        assert_eq!(options.logs_dir, status_logs_dir);
+        if let Some(dir) = options.logs_dir {
+            assert_eq!(dir, paths.system_dir.join("logs"), "modo portátil");
+        }
+    }
+
+    #[test]
+    fn command_log_never_records_search_terms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli =
+            Cli::try_parse_from(["kage-core", "search", "pauta-sigilosa", "orçamento"]).unwrap();
+        let options = LogOptions::new("kage-core", Some(tmp.path().join("logs")));
+        let (dispatch, init) = logging::build(&options);
+        tracing::dispatcher::with_default(&dispatch, || {
+            CommandLog::start(cli.command.log_name()).finish(None);
+        });
+        let content = std::fs::read_to_string(init.log_file.unwrap()).unwrap();
+        assert!(content.contains(r#""command":"search""#), "{content}");
+        assert!(!content.contains("pauta-sigilosa") && !content.contains("orçamento"));
     }
 
     #[test]
