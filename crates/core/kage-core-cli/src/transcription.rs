@@ -57,6 +57,24 @@ pub enum TranscribeError {
     SessionActive(String, String),
     #[error("a sessão {0} não tem áudio para retranscrever (procurei `audio.flac` e `audio.wav` em {1})")]
     NoAudio(String, String),
+    /// O motor de STT falhou (ver [`SttEngine::failure`]). Na retranscrição, o transcript antigo
+    /// fica intacto.
+    #[error("falha na transcrição: {0}")]
+    Stt(String),
+    /// O motor de STT falhou depois que a sessão nova já existia: ela é encerrada sem transcrição
+    /// (o áudio fica salvo) e pode ser retranscrita.
+    #[error(
+        "falha na transcrição: {message}. O áudio ficou salvo na sessão {session_id}, sem \
+         transcrição; depois de corrigir, rode `kage-core transcribe --session {session_id}` com as \
+         mesmas opções"
+    )]
+    SttAfterSessionCreated {
+        session_id: SessionId,
+        message: String,
+    },
+    /// Configuração do Whisper (modelo, worker, idioma) inválida: nada foi gravado.
+    #[error(transparent)]
+    Whisper(#[from] whisper::WhisperSetupError),
 }
 
 /// Áudio decodificado em PCM interleaved `f32` (canal em `channels`, taxa original).
@@ -91,6 +109,31 @@ pub trait SttEngine: Send + Sync {
     fn provider_id(&self) -> &'static str;
     fn submit(&self, chunk: VadSpeechChunk);
     fn finish(&self) -> Vec<SttEvent>;
+    /// Falha que interrompeu o `finish()` (chamado logo depois dele). `None` = os eventos estão
+    /// completos. O Apple Speech descarta as falas com erro e nunca falha aqui; o Whisper
+    /// ([`whisper::ProviderBatchStt`]) devolve o erro do worker, e a transcrição para com
+    /// [`TranscribeError::Stt`] em vez de gravar um transcript incompleto.
+    fn failure(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Um detector de VAD por canal, na ordem dos canais.
+pub type ChannelVads = Vec<(AudioChannelSource, Box<dyn VoiceActivityDetector>)>;
+
+/// Um VAD de energia por canal (janela do `meeting_default`). É o VAD do `transcribe` quando a CLI
+/// não tem o Silero (`macos-live`).
+pub fn energy_vads(sources: &[AudioChannelSource]) -> ChannelVads {
+    let window = VadConfig::meeting_default().window_samples;
+    sources
+        .iter()
+        .map(|&s| {
+            (
+                s,
+                Box::new(kage_core_vad::EnergyVad::new(window)) as Box<dyn VoiceActivityDetector>,
+            )
+        })
+        .collect()
 }
 
 /// Pedido de transcrição em lote.
@@ -316,7 +359,7 @@ pub async fn transcribe_with(
     let wav_path = dir.join("audio.wav");
     write_pcm16_wav(&wav_path, &decoded)?;
 
-    let (segments, bleed_discarded) = transcribe_tracks(
+    let transcribed = transcribe_tracks(
         session_id,
         &decoded,
         &tracks,
@@ -324,7 +367,20 @@ pub async fn transcribe_with(
         gate.as_mut(),
         engine.as_ref(),
         vads,
-    )?;
+    );
+    let (segments, bleed_discarded) = match transcribed {
+        Ok(done) => done,
+        Err(TranscribeError::Stt(message)) => {
+            // O motor falhou com a sessão já criada: encerra a sessão sem transcrição (o áudio
+            // fica salvo e nada fica em `recording`) para ser retranscrita depois.
+            store.finalize_session(session_id, Utc::now()).await?;
+            return Err(TranscribeError::SttAfterSessionCreated {
+                session_id,
+                message,
+            });
+        }
+        Err(other) => return Err(other),
+    };
 
     if !segments.is_empty() {
         store.append_segments(&segments).await?;
@@ -598,6 +654,9 @@ fn transcribe_tracks(
     }
 
     let events = engine.finish();
+    if let Some(message) = engine.failure() {
+        return Err(TranscribeError::Stt(message));
+    }
     let mut segments: Vec<TranscriptSegment> = events
         .into_iter()
         .filter(|e| !e.text.trim().is_empty())
@@ -649,11 +708,737 @@ fn write_pcm16_wav(path: &Path, decoded: &DecodedAudio) -> Result<(), Transcribe
     let _ = ch;
     Ok(())
 }
+
+// --- Comando `kage-core transcribe` (comum ao Apple Speech e ao Whisper) -------------------------
+
+/// Canais do arquivo, para montar o motor e os VADs antes de transcrever. O canal do mono é o
+/// pedido em `--channel` (e com ele o idioma certo). Arquivo sem canais é erro.
+pub fn channel_sources(
+    input: &Path,
+    mono: AudioChannelSource,
+) -> Result<Vec<AudioChannelSource>, TranscribeError> {
+    let decoded = decode_audio(input)?;
+    let (_mode, tracks) = split_channels(&decoded, mono);
+    let sources: Vec<AudioChannelSource> = tracks.into_iter().map(|t| t.source).collect();
+    if sources.is_empty() {
+        return Err(TranscribeError::Empty(format!("{}", input.display())));
+    }
+    Ok(sources)
+}
+
+/// Argumentos de `kage-core transcribe <arquivo>`.
+pub struct TranscribeArgs {
+    pub input: PathBuf,
+    pub title: Option<String>,
+    pub tags: Vec<String>,
+    /// Idioma do mic ("Você") e do sistema ("Remoto").
+    pub languages: ChannelLanguages,
+    pub channel: AudioChannelSource,
+    /// Bleed gate das falas do mic (`None` = desligado; só roda em arquivo estéreo).
+    pub bleed_gate: Option<BleedGateConfig>,
+}
+
+/// Argumentos de `kage-core transcribe --session <id>`.
+pub struct RetranscribeArgs {
+    /// Id da sessão ou um prefixo único dele.
+    pub session: String,
+    /// Idioma do mic ("Você") e do sistema ("Remoto").
+    pub languages: ChannelLanguages,
+    /// Canal do áudio mono; `None` = o canal do transcript atual (se for um só), senão `system`.
+    pub channel: Option<AudioChannelSource>,
+    /// Bleed gate das falas do mic (`None` = desligado; só roda em áudio estéreo).
+    pub bleed_gate: Option<BleedGateConfig>,
+}
+
+impl RetranscribeArgs {
+    /// Canal do áudio mono da sessão: o `--channel`, senão o do transcript atual, senão `system`.
+    pub fn mono_channel(&self, target: &SessionAudio) -> AudioChannelSource {
+        self.channel
+            .or(target.previous_channel)
+            .unwrap_or(AudioChannelSource::SystemAudio)
+    }
+}
+
+/// Motor que transcreveu (vai para a saída da CLI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineInfo {
+    /// Id do provedor (`apple-speech`, `whisper-worker`).
+    pub provider: String,
+    /// Modelo do catálogo (só no Whisper).
+    pub model: Option<String>,
+}
+
+impl EngineInfo {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "provider": self.provider, "model": self.model })
+    }
+
+    fn line(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{} ({model})", self.provider),
+            None => self.provider.clone(),
+        }
+    }
+}
+
+/// Transcreve um arquivo numa sessão nova com um motor já montado e imprime o resultado.
+pub async fn transcribe_file(
+    store: Arc<dyn SessionStore>,
+    args: TranscribeArgs,
+    engine: Arc<dyn SttEngine>,
+    vads: ChannelVads,
+    info: &EngineInfo,
+    json: bool,
+) -> Result<TranscribeOutcome, TranscribeError> {
+    let languages = args.languages;
+    let req = TranscribeRequest {
+        input_path: args.input,
+        title: args.title,
+        tags: args.tags,
+        language: languages.mic.clone(),
+        mono_channel: args.channel,
+        started_at: Utc::now(),
+    };
+    let options = TranscribeOptions {
+        language_remote: Some(languages.remote.clone()),
+        bleed_gate: args.bleed_gate,
+    };
+    let win = transcribe_with(store, engine, req, options, vads).await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "session_id": win.session_id,
+                "session_dir": win.session_dir,
+                "segment_count": win.segment_count,
+                "audio_path": win.audio_path,
+                "transcript_txt": win.transcript_txt_path,
+                "languages": { "mic": languages.mic, "remote": languages.remote },
+                "engine": info.json(),
+                "bleed_gate": win.bleed_discarded.map(|n| serde_json::json!({ "discarded": n })),
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!("✓ Sessão salva em {}", win.session_dir.display());
+        println!(
+            "  {} segmentos | áudio: {} | transcrição: {}",
+            win.segment_count,
+            win.audio_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "sem áudio".into()),
+            win.transcript_txt_path.display()
+        );
+        println!("  motor: {}", info.line());
+        if let Some(n) = win.bleed_discarded {
+            println!("  bleed gate: {n} falas do mic descartadas (eco do alto-falante)");
+        }
+    }
+    Ok(win)
+}
+
+/// Retranscreve uma sessão já validada ([`find_session_audio`]) com um motor já montado e
+/// imprime o resultado.
+pub async fn transcribe_session(
+    store: Arc<dyn SessionStore>,
+    args: RetranscribeArgs,
+    target: &SessionAudio,
+    engine: Arc<dyn SttEngine>,
+    vads: ChannelVads,
+    info: &EngineInfo,
+    json: bool,
+) -> Result<RetranscribeOutcome, TranscribeError> {
+    let mono = args.mono_channel(target);
+    let languages = args.languages;
+    let req = RetranscribeRequest {
+        language: languages.mic.clone(),
+        mono_channel: mono,
+    };
+    let options = TranscribeOptions {
+        language_remote: Some(languages.remote.clone()),
+        bleed_gate: args.bleed_gate,
+    };
+    let out = retranscribe_session(store, engine, target, req, options, vads).await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "session_id": out.session_id,
+                "session_dir": out.session_dir,
+                "segment_count": out.segment_count,
+                "audio_path": out.audio_path,
+                "transcript_txt": out.transcript_txt_path,
+                "previous_transcript": out.previous_transcript_path,
+                "languages": { "mic": languages.mic, "remote": languages.remote },
+                "engine": info.json(),
+                "bleed_gate": out.bleed_discarded.map(|n| serde_json::json!({ "discarded": n })),
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!("✓ Sessão retranscrita: {}", out.session_dir.display());
+        println!(
+            "  {} segmentos | áudio: {} | transcrição: {}",
+            out.segment_count,
+            out.audio_path.display(),
+            out.transcript_txt_path.display()
+        );
+        println!("  motor: {}", info.line());
+        if let Some(prev) = &out.previous_transcript_path {
+            println!("  transcrição anterior: {}", prev.display());
+        }
+        if let Some(n) = out.bleed_discarded {
+            println!("  bleed gate: {n} falas do mic descartadas (eco do alto-falante)");
+        }
+    }
+    Ok(out)
+}
+
+/// `kage-core transcribe --engine whisper`: Whisper no `kage-worker-stt` (processo filho
+/// encerrável, ADR-0006), sem nenhuma permissão do macOS.
+///
+/// - **Modelo:** um id do catálogo (padrão [`DEFAULT_WHISPER_MODEL`]) em
+///   `<models_dir>/<id>/<arquivo>`, baixado e verificado (SHA-256, `.verified.json`) pelo
+///   `ModelManager` (`kage-core models download <id>`).
+/// - **Worker:** `--worker <caminho>`, senão `KAGE_WORKER_STT`, senão o `kage-worker-stt` ao lado
+///   do `current_exe()`.
+/// - **Antes de gravar qualquer coisa**, o worker sobe e carrega o modelo (um pedido de 1 s de
+///   silêncio): worker sem a feature `whisper` ou modelo que não carrega dão erro sem criar sessão.
+/// - Cada fala vai ao worker com o idioma do seu canal (`--lang` / `--lang-remote`); o bleed gate
+///   e o VAD são os mesmos do Apple Speech ([`transcribe_tracks`]).
+pub mod whisper {
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+    use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+    use std::thread;
+
+    use kage_core_bus::{AudioChannelSource, TranscriptSegment};
+    use kage_core_storage::SessionStore;
+    use kage_core_stt::models::{catalog_entry, embedded_catalog};
+    use kage_core_stt::whisper_worker::ENGINE_WHISPER;
+    use kage_core_stt::{
+        SttProvider, SttRequest, WhisperConfigError, WhisperWorkerConfig, WhisperWorkerProvider,
+    };
+    use kage_core_vad::VadSpeechChunk;
+    use thiserror::Error;
+    use uuid::Uuid;
+
+    use super::{
+        channel_sources, find_session_audio, transcribe_file, transcribe_session, ChannelVads,
+        EngineInfo, RetranscribeArgs, RetranscribeOutcome, SttEngine, SttEvent, TranscribeArgs,
+        TranscribeError, TranscribeOutcome,
+    };
+    use crate::recording::ChannelLanguages;
+
+    /// Modelo padrão do `--engine whisper` (o melhor custo × qualidade do catálogo).
+    pub const DEFAULT_WHISPER_MODEL: &str = "whisper-large-v3-turbo-q5_0";
+    /// Variável de ambiente com o caminho do binário do worker.
+    pub const WORKER_ENV: &str = "KAGE_WORKER_STT";
+    /// Nome do binário do worker (sem a extensão do SO).
+    pub const WORKER_BIN_NAME: &str = "kage-worker-stt";
+    /// Como compilar o worker com o motor Whisper (Apple Silicon).
+    pub const WORKER_BUILD_HINT: &str =
+        "cargo build -p kage-worker-stt --features whisper-metal --release";
+    /// Trecho da mensagem do `kage-worker-stt` compilado sem a feature `whisper` (ver o
+    /// `engine_factory` em `kage-worker-stt/src/main.rs`).
+    const NO_WHISPER_FEATURE_MARKER: &str = "sem a feature `whisper`";
+    /// Duração do pedido de aquecimento (silêncio a 16 kHz).
+    const PREFLIGHT_SAMPLES: usize = 16_000;
+
+    /// De onde veio o caminho do worker.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WorkerOrigin {
+        /// `--worker <caminho>`.
+        Flag,
+        /// `KAGE_WORKER_STT`.
+        Env,
+        /// Ao lado do `current_exe()`.
+        NextToExe,
+    }
+
+    /// Falhas ao preparar o Whisper. Todas acontecem antes de qualquer sessão ser criada.
+    #[derive(Debug, Error)]
+    pub enum WhisperSetupError {
+        #[error(
+            "o modelo `{id}` não está no catálogo; modelos Whisper: {available} (veja `kage-core \
+             models list`)"
+        )]
+        UnknownModel { id: String, available: String },
+        #[error("{0} (veja `kage-core models list`)")]
+        InvalidModel(#[from] WhisperConfigError),
+        #[error(
+            "o modelo Whisper `{id}` não está instalado (procurei {}); baixe com `kage-core models \
+             download {id}` (CLI compilada com `--features model-download`)",
+            .path.display()
+        )]
+        ModelMissing { id: String, path: PathBuf },
+        #[error(
+            "o modelo Whisper `{id}` em {} não passou pela verificação SHA-256 (falta \
+             `.verified.json`); baixe de novo com `kage-core models download {id}`",
+            .dir.display()
+        )]
+        ModelUnverified { id: String, dir: PathBuf },
+        #[error("{}", worker_not_found(*.origin, .path))]
+        WorkerNotFound { path: PathBuf, origin: WorkerOrigin },
+        #[error(
+            "o `kage-worker-stt` em {} foi compilado sem o motor Whisper (feature `whisper`); \
+             compile com `{}` e rode o kage-core de `target/release`, ou aponte `{}` para \
+             `target/release/kage-worker-stt`",
+            .path.display(), WORKER_BUILD_HINT, WORKER_ENV
+        )]
+        WorkerWithoutWhisper { path: PathBuf },
+        #[error("o worker Whisper ({}) não ficou pronto: {message}", .path.display())]
+        WorkerFailed { path: PathBuf, message: String },
+        #[error("o Whisper não conhece o idioma `{0}` (use um código como pt-BR, en-US ou ja-JP)")]
+        UnsupportedLanguage(String),
+        #[error("não consegui iniciar o thread do worker Whisper: {0}")]
+        Thread(String),
+    }
+
+    fn worker_not_found(origin: WorkerOrigin, path: &Path) -> String {
+        let path = path.display();
+        match origin {
+            WorkerOrigin::Flag => format!(
+                "o worker passado em `--worker` não existe ou não é um arquivo: {path}; compile-o \
+                 com `{WORKER_BUILD_HINT}`"
+            ),
+            WorkerOrigin::Env => format!(
+                "`{WORKER_ENV}` aponta para {path}, que não existe ou não é um arquivo; compile o \
+                 worker com `{WORKER_BUILD_HINT}`"
+            ),
+            WorkerOrigin::NextToExe => format!(
+                "não achei o `{WORKER_BIN_NAME}` ao lado do kage-core ({path}); compile-o com \
+                 `{WORKER_BUILD_HINT}` e rode o kage-core do mesmo diretório (`target/release`), \
+                 ou aponte `{WORKER_ENV}` (ou `--worker`) para o binário"
+            ),
+        }
+    }
+
+    /// Ids dos modelos Whisper do catálogo embutido.
+    pub fn whisper_model_ids() -> Vec<String> {
+        embedded_catalog()
+            .into_iter()
+            .filter(|e| e.engine == ENGINE_WHISPER)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Caminho do binário do worker: `flag`, senão `env` (se não vazio), senão
+    /// `<pasta do current_exe>/kage-worker-stt`. O caminho escolhido precisa ser um arquivo.
+    pub fn locate_worker(
+        flag: Option<&Path>,
+        env: Option<&OsStr>,
+        current_exe: Option<&Path>,
+    ) -> Result<(PathBuf, WorkerOrigin), WhisperSetupError> {
+        let (path, origin) = if let Some(flag) = flag {
+            (flag.to_path_buf(), WorkerOrigin::Flag)
+        } else if let Some(env) = env.filter(|value| !value.is_empty()) {
+            (PathBuf::from(env), WorkerOrigin::Env)
+        } else {
+            let name = format!("{WORKER_BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
+            let path = current_exe
+                .and_then(Path::parent)
+                .map_or_else(|| PathBuf::from(&name), |dir| dir.join(&name));
+            (path, WorkerOrigin::NextToExe)
+        };
+        if path.is_file() {
+            Ok((path, origin))
+        } else {
+            Err(WhisperSetupError::WorkerNotFound { path, origin })
+        }
+    }
+
+    /// Arquivo `ggml-*.bin` do modelo `id` em `<models_dir>/<id>/`, já baixado e verificado pelo
+    /// `ModelManager` (o `.verified.json` só existe depois do SHA-256 conferido).
+    pub fn locate_model(models_dir: &Path, id: &str) -> Result<PathBuf, WhisperSetupError> {
+        let entry = catalog_entry(id).ok_or_else(|| WhisperSetupError::UnknownModel {
+            id: id.to_string(),
+            available: whisper_model_ids().join(", "),
+        })?;
+        // Recusa o que não for Whisper com SHA-256 (o mesmo filtro do provedor).
+        let config = WhisperWorkerConfig::from_catalog_entry(&entry, models_dir, PathBuf::new())?;
+        if !config.model_path.is_file() {
+            return Err(WhisperSetupError::ModelMissing {
+                id: entry.id,
+                path: config.model_path,
+            });
+        }
+        let dir = models_dir.join(&entry.id);
+        if !dir.join(".verified.json").is_file() {
+            return Err(WhisperSetupError::ModelUnverified { id: entry.id, dir });
+        }
+        Ok(config.model_path)
+    }
+
+    /// O Whisper conhece o idioma de cada canal usado.
+    pub fn check_languages(
+        languages: &ChannelLanguages,
+        sources: &[AudioChannelSource],
+    ) -> Result<(), WhisperSetupError> {
+        // Só a tabela de idiomas do provedor; nenhum processo sobe.
+        let probe = WhisperWorkerProvider::new(WhisperWorkerConfig::new("", ""));
+        match languages
+            .distinct_for(sources)
+            .into_iter()
+            .find(|lang| !probe.supports_language(lang))
+        {
+            Some(lang) => Err(WhisperSetupError::UnsupportedLanguage(lang.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    /// Modelo e worker localizados.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WhisperSetup {
+        pub model_id: String,
+        pub model_path: PathBuf,
+        pub worker: PathBuf,
+        pub worker_origin: WorkerOrigin,
+    }
+
+    impl WhisperSetup {
+        /// Localiza com o ambiente real (`KAGE_WORKER_STT`, `current_exe()`).
+        pub fn resolve(
+            models_dir: &Path,
+            model: Option<&str>,
+            worker: Option<&Path>,
+        ) -> Result<Self, WhisperSetupError> {
+            let env = std::env::var_os(WORKER_ENV);
+            let exe = std::env::current_exe().ok();
+            Self::resolve_with(models_dir, model, worker, env.as_deref(), exe.as_deref())
+        }
+
+        /// Como [`WhisperSetup::resolve`], com o ambiente injetado (testes).
+        pub fn resolve_with(
+            models_dir: &Path,
+            model: Option<&str>,
+            worker: Option<&Path>,
+            env: Option<&OsStr>,
+            current_exe: Option<&Path>,
+        ) -> Result<Self, WhisperSetupError> {
+            let model_id = model.unwrap_or(DEFAULT_WHISPER_MODEL).trim().to_string();
+            let model_path = locate_model(models_dir, &model_id)?;
+            let (worker, worker_origin) = locate_worker(worker, env, current_exe)?;
+            Ok(Self {
+                model_id,
+                model_path,
+                worker,
+                worker_origin,
+            })
+        }
+
+        /// Configuração do provedor (padrões do `WhisperWorkerConfig`: ociosidade de 90 s, prazo
+        /// por pedido proporcional à duração do áudio). O idioma vai em cada pedido.
+        pub fn worker_config(&self) -> WhisperWorkerConfig {
+            WhisperWorkerConfig::new(&self.worker, &self.model_path)
+        }
+
+        pub fn engine_info(&self) -> EngineInfo {
+            EngineInfo {
+                provider: kage_core_stt::whisper_worker::WHISPER_WORKER_PROVIDER_ID.to_string(),
+                model: Some(self.model_id.clone()),
+            }
+        }
+    }
+
+    /// Traduz a falha do aquecimento: worker sem a feature `whisper` ganha a mensagem de como
+    /// compilá-lo; o resto vira [`WhisperSetupError::WorkerFailed`].
+    pub fn preflight_error(worker: &Path, message: String) -> WhisperSetupError {
+        if message.contains(NO_WHISPER_FEATURE_MARKER) {
+            WhisperSetupError::WorkerWithoutWhisper {
+                path: worker.to_path_buf(),
+            }
+        } else {
+            WhisperSetupError::WorkerFailed {
+                path: worker.to_path_buf(),
+                message,
+            }
+        }
+    }
+
+    /// Um pedido ao thread do provedor.
+    struct Job {
+        request: SttRequest,
+        reply: mpsc::Sender<Result<Vec<TranscriptSegment>, String>>,
+    }
+
+    /// Thread dono do runtime e do provedor.
+    struct Runner {
+        jobs: mpsc::Sender<Job>,
+        thread: thread::JoinHandle<()>,
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`SttEngine`] em lote sobre um [`SttProvider`] assíncrono (o `WhisperWorkerProvider`).
+    ///
+    /// O provedor vive num thread próprio com um runtime `tokio` de thread única: os pipes do
+    /// worker ficam presos ao runtime que os criou, e o `SttEngine` é síncrono (o `finish()` roda
+    /// dentro do runtime da CLI, onde não dá para bloquear outro runtime). O `submit` só guarda as
+    /// falas; o `finish()` manda uma por vez, cada uma com o idioma do seu canal, e para na
+    /// primeira falha ([`SttEngine::failure`]). No fim, o provedor é descartado dentro do runtime
+    /// e o worker é encerrado (SIGTERM e, se preciso, SIGKILL).
+    pub struct ProviderBatchStt {
+        provider_id: &'static str,
+        languages: ChannelLanguages,
+        pending: Mutex<Vec<VadSpeechChunk>>,
+        runner: Mutex<Option<Runner>>,
+        failure: Mutex<Option<String>>,
+    }
+
+    impl ProviderBatchStt {
+        pub fn new(
+            provider: Arc<dyn SttProvider>,
+            languages: ChannelLanguages,
+        ) -> std::io::Result<Self> {
+            let provider_id = provider.id();
+            let (jobs, inbox) = mpsc::channel::<Job>();
+            let thread = thread::Builder::new()
+                .name("kage-stt-provider".to_string())
+                .spawn(move || serve(provider, inbox))?;
+            Ok(Self {
+                provider_id,
+                languages,
+                pending: Mutex::new(Vec::new()),
+                runner: Mutex::new(Some(Runner { jobs, thread })),
+                failure: Mutex::new(None),
+            })
+        }
+
+        /// Um pedido, esperando a resposta.
+        fn call(&self, request: SttRequest) -> Result<Vec<TranscriptSegment>, String> {
+            let (reply, answer) = mpsc::channel();
+            {
+                let runner = lock(&self.runner);
+                let Some(runner) = runner.as_ref() else {
+                    return Err("o motor já foi encerrado".to_string());
+                };
+                runner
+                    .jobs
+                    .send(Job { request, reply })
+                    .map_err(|_| "o thread do provedor terminou".to_string())?;
+            }
+            answer
+                .recv()
+                .unwrap_or_else(|_| Err("o thread do provedor terminou sem responder".to_string()))
+        }
+
+        /// Aquece o provedor com 1 s de silêncio no idioma de `channel`: no Whisper, sobe o
+        /// worker e carrega o modelo. A resposta é descartada; só a falha importa.
+        pub fn preflight(&self, channel: AudioChannelSource) -> Result<(), String> {
+            self.call(SttRequest {
+                session_id: Uuid::nil(),
+                channel,
+                sample_rate_hz: 16_000,
+                pcm_samples: vec![0.0; PREFLIGHT_SAMPLES],
+                language_hint: Some(self.languages.for_channel(channel).to_string()),
+                hotwords: Vec::new(),
+            })
+            .map(drop)
+        }
+
+        /// Fecha o canal e espera o thread descartar o provedor (encerra o worker).
+        fn close(&self) {
+            if let Some(Runner { jobs, thread }) = lock(&self.runner).take() {
+                drop(jobs);
+                let _ = thread.join();
+            }
+        }
+    }
+
+    impl Drop for ProviderBatchStt {
+        fn drop(&mut self) {
+            // Sem `join`: o `Drop` pode rodar dentro do runtime da CLI. Fechar o canal basta
+            // para o thread descartar o provedor e encerrar o worker.
+            if let Some(runner) = lock(&self.runner).take() {
+                drop(runner.jobs);
+            }
+        }
+    }
+
+    /// Laço do thread: um pedido por vez no runtime próprio; ao fechar o canal, descarta o
+    /// provedor dentro do runtime (os pipes do worker pertencem a ele).
+    fn serve(provider: Arc<dyn SttProvider>, inbox: mpsc::Receiver<Job>) {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                for job in inbox {
+                    let _ = job
+                        .reply
+                        .send(Err(format!("não consegui criar o runtime: {error}")));
+                }
+                return;
+            }
+        };
+        for job in inbox {
+            let result = runtime
+                .block_on(provider.transcribe(&job.request))
+                .map_err(|failure| failure.to_string());
+            let _ = job.reply.send(result);
+        }
+        let _guard = runtime.enter();
+        drop(provider);
+    }
+
+    /// Segmento do provedor (tempo relativo à fala) → evento na linha do tempo da sessão.
+    fn to_event(chunk_start_ms: u64, chunk_end_ms: u64, segment: TranscriptSegment) -> SttEvent {
+        let start_ms = chunk_start_ms
+            .saturating_add(segment.start_ms)
+            .min(chunk_end_ms);
+        let end_ms = chunk_start_ms
+            .saturating_add(segment.end_ms)
+            .clamp(start_ms, chunk_end_ms.max(start_ms));
+        SttEvent {
+            channel: segment.channel,
+            start_ms,
+            end_ms,
+            text: segment.text.trim().to_string(),
+            provider: segment.provider,
+        }
+    }
+
+    impl SttEngine for ProviderBatchStt {
+        fn provider_id(&self) -> &'static str {
+            self.provider_id
+        }
+
+        fn submit(&self, chunk: VadSpeechChunk) {
+            lock(&self.pending).push(chunk);
+        }
+
+        fn finish(&self) -> Vec<SttEvent> {
+            let chunks = std::mem::take(&mut *lock(&self.pending));
+            let mut events = Vec::new();
+            for chunk in chunks {
+                let (start_ms, end_ms, channel) = (chunk.start_ms, chunk.end_ms, chunk.channel);
+                let request = SttRequest {
+                    session_id: chunk.session_id,
+                    channel,
+                    sample_rate_hz: chunk.sample_rate_hz,
+                    pcm_samples: chunk.samples_16khz_mono,
+                    language_hint: Some(self.languages.for_channel(channel).to_string()),
+                    hotwords: Vec::new(),
+                };
+                match self.call(request) {
+                    Ok(segments) => events.extend(
+                        segments
+                            .into_iter()
+                            .map(|segment| to_event(start_ms, end_ms, segment)),
+                    ),
+                    Err(message) => {
+                        *lock(&self.failure) = Some(format!(
+                            "fala de {start_ms}–{end_ms} ms ({channel:?}): {message}"
+                        ));
+                        break;
+                    }
+                }
+            }
+            self.close();
+            events
+        }
+
+        fn failure(&self) -> Option<String> {
+            lock(&self.failure).clone()
+        }
+    }
+
+    /// Opções do `--engine whisper` vindas da CLI.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WhisperOptions {
+        /// `models_dir` do workspace (o mesmo do `kage-core models`).
+        pub models_dir: PathBuf,
+        /// `--model <id>`; `None` = [`DEFAULT_WHISPER_MODEL`].
+        pub model: Option<String>,
+        /// `--worker <caminho>`.
+        pub worker: Option<PathBuf>,
+    }
+
+    /// Monta o motor com uma configuração pronta e o aquece. `worker` só serve às mensagens.
+    pub fn start_engine_with(
+        config: WhisperWorkerConfig,
+        languages: &ChannelLanguages,
+        first_channel: AudioChannelSource,
+    ) -> Result<Arc<ProviderBatchStt>, WhisperSetupError> {
+        let worker = config.worker_binary.clone();
+        let provider = Arc::new(WhisperWorkerProvider::new(config));
+        let engine = ProviderBatchStt::new(provider, languages.clone())
+            .map_err(|error| WhisperSetupError::Thread(error.to_string()))?;
+        engine
+            .preflight(first_channel)
+            .map_err(|message| preflight_error(&worker, message))?;
+        Ok(Arc::new(engine))
+    }
+
+    /// Confere idiomas, localiza modelo e worker e aquece o motor. Nada é gravado aqui.
+    pub fn start_engine(
+        options: &WhisperOptions,
+        languages: &ChannelLanguages,
+        sources: &[AudioChannelSource],
+    ) -> Result<(Arc<ProviderBatchStt>, WhisperSetup), WhisperSetupError> {
+        check_languages(languages, sources)?;
+        let setup = WhisperSetup::resolve(
+            &options.models_dir,
+            options.model.as_deref(),
+            options.worker.as_deref(),
+        )?;
+        let first = sources
+            .first()
+            .copied()
+            .unwrap_or(AudioChannelSource::SystemAudio);
+        let engine = start_engine_with(setup.worker_config(), languages, first)?;
+        Ok((engine, setup))
+    }
+
+    /// `kage-core transcribe <arquivo> --engine whisper`.
+    pub async fn run_file(
+        store: Arc<dyn SessionStore>,
+        args: TranscribeArgs,
+        options: &WhisperOptions,
+        make_vads: fn(&[AudioChannelSource]) -> ChannelVads,
+        json: bool,
+    ) -> Result<TranscribeOutcome, TranscribeError> {
+        let sources = channel_sources(&args.input, args.channel)?;
+        let (engine, setup) = start_engine(options, &args.languages, &sources)?;
+        let vads = make_vads(&sources);
+        transcribe_file(store, args, engine, vads, &setup.engine_info(), json).await
+    }
+
+    /// `kage-core transcribe --session <id> --engine whisper`.
+    pub async fn run_session(
+        store: Arc<dyn SessionStore>,
+        args: RetranscribeArgs,
+        options: &WhisperOptions,
+        make_vads: fn(&[AudioChannelSource]) -> ChannelVads,
+        json: bool,
+    ) -> Result<RetranscribeOutcome, TranscribeError> {
+        // Valida a sessão antes de subir o worker: erro claro e rápido.
+        let target = find_session_audio(store.as_ref(), &args.session).await?;
+        let sources = channel_sources(&target.audio_path, args.mono_channel(&target))?;
+        let (engine, setup) = start_engine(options, &args.languages, &sources)?;
+        let vads = make_vads(&sources);
+        transcribe_session(
+            store,
+            args,
+            &target,
+            engine,
+            vads,
+            &setup.engine_info(),
+            json,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kage_core_storage::{RuntimeMode, SqliteSessionStore, WorkspacePaths};
-    use kage_core_vad::EnergyVad;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -755,19 +1540,22 @@ mod tests {
         }
     }
 
-    fn energy_vads(
-        sources: &[AudioChannelSource],
-    ) -> Vec<(AudioChannelSource, Box<dyn VoiceActivityDetector>)> {
-        // Janela do `meeting_default` (512 amostras a 16 kHz).
-        sources
-            .iter()
-            .map(|&s| {
-                (
-                    s,
-                    Box::new(EnergyVad::new(512)) as Box<dyn VoiceActivityDetector>,
-                )
-            })
-            .collect()
+    #[test]
+    fn energy_vads_use_the_meeting_window() {
+        // Janela do `meeting_default` (512 amostras a 16 kHz), a mesma dos testes de VAD.
+        assert_eq!(VadConfig::meeting_default().window_samples, 512);
+        let vads = energy_vads(&[
+            AudioChannelSource::LocalMic,
+            AudioChannelSource::SystemAudio,
+        ]);
+        let sources: Vec<_> = vads.iter().map(|(s, _)| *s).collect();
+        assert_eq!(
+            sources,
+            [
+                AudioChannelSource::LocalMic,
+                AudioChannelSource::SystemAudio
+            ]
+        );
     }
 
     async fn transcribe_wav(
@@ -1414,5 +2202,793 @@ mod tests {
         );
         assert!(!first.session_dir.join("transcript.prev.json").exists());
         assert_eq!(store.search_fts("sintese", 10).await.unwrap().len(), 1);
+    }
+
+    // --- `--engine whisper` -----------------------------------------------------------------
+
+    mod whisper_engine {
+        use super::*;
+        use crate::transcription::whisper::*;
+        use kage_core_router::ProviderFailure;
+        use kage_core_stt::{SttLocality, SttProvider, SttRequest};
+        use std::ffi::OsStr;
+
+        /// O que o provedor recebeu: canal, idioma pedido e número de amostras.
+        type Seen = (AudioChannelSource, Option<String>, usize);
+
+        /// `SttProvider` falso no lugar do `WhisperWorkerProvider`: um segmento por fala, com o
+        /// texto `<idioma>#<n>` (com espaços em volta) começando 100 ms depois do início da fala e
+        /// terminando 5 s depois do fim dela (para testar o corte); falha a partir do pedido
+        /// `fail_from`.
+        struct FakeProvider {
+            seen: Mutex<Vec<Seen>>,
+            fail: Option<(usize, ProviderFailure)>,
+        }
+
+        impl FakeProvider {
+            fn ok() -> Arc<Self> {
+                Arc::new(Self {
+                    seen: Mutex::new(Vec::new()),
+                    fail: None,
+                })
+            }
+
+            fn failing_from(n: usize, failure: ProviderFailure) -> Arc<Self> {
+                Arc::new(Self {
+                    seen: Mutex::new(Vec::new()),
+                    fail: Some((n, failure)),
+                })
+            }
+
+            fn seen(&self) -> Vec<Seen> {
+                self.seen.lock().unwrap().clone()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SttProvider for FakeProvider {
+            fn id(&self) -> &'static str {
+                "whisper-worker"
+            }
+            fn locality(&self) -> SttLocality {
+                SttLocality::OnDeviceLocalModel
+            }
+            fn supports_language(&self, _: &str) -> bool {
+                true
+            }
+            async fn transcribe(
+                &self,
+                request: &SttRequest,
+            ) -> Result<Vec<TranscriptSegment>, ProviderFailure> {
+                let n = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push((
+                        request.channel,
+                        request.language_hint.clone(),
+                        request.pcm_samples.len(),
+                    ));
+                    seen.len() - 1
+                };
+                if let Some((from, failure)) = &self.fail {
+                    if n >= *from {
+                        return Err(failure.clone());
+                    }
+                }
+                let duration_ms =
+                    request.pcm_samples.len() as u64 * 1000 / u64::from(request.sample_rate_hz);
+                let language = request.language_hint.clone();
+                Ok(vec![TranscriptSegment {
+                    session_id: request.session_id,
+                    start_ms: 100,
+                    end_ms: duration_ms + 5_000,
+                    channel: request.channel,
+                    speaker_id: None,
+                    text: format!(" {}#{n} ", language.as_deref().unwrap_or("auto")),
+                    is_final: true,
+                    provider: "whisper-worker".to_string(),
+                    confidence: Some(0.9),
+                    language,
+                }])
+            }
+        }
+
+        fn engine(provider: Arc<FakeProvider>, mic: &str, remote: &str) -> Arc<ProviderBatchStt> {
+            let languages = ChannelLanguages::new(mic, Some(remote.to_string()));
+            Arc::new(ProviderBatchStt::new(provider, languages).unwrap())
+        }
+
+        /// Você fala em 0,2–1,0 s e o Remoto em 2,0–3,0 s (sem eco).
+        fn two_speakers_wav(root: &Path) -> PathBuf {
+            let mut left = burst(48_000, 0.2, 1.0);
+            left.extend(std::iter::repeat_n(3e-4, 48_000 * 2));
+            let right = burst(48_000, 2.0, 3.0);
+            write_wav(&root.join("dois.wav"), 48_000, 2, &[left, right])
+        }
+
+        fn request(wav: &Path) -> TranscribeRequest {
+            TranscribeRequest {
+                input_path: wav.to_path_buf(),
+                title: Some("Whisper".into()),
+                tags: Vec::new(),
+                language: "pt-BR".into(),
+                mono_channel: AudioChannelSource::SystemAudio,
+                started_at: Utc::now(),
+            }
+        }
+
+        fn segments_of(path: &Path) -> Vec<TranscriptSegment> {
+            let file: kage_core_storage::TranscriptFile =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            file.segments
+        }
+
+        #[tokio::test]
+        async fn each_channel_goes_to_the_provider_in_its_language_and_segments_keep_the_timeline()
+        {
+            let root = tempfile::tempdir().unwrap();
+            let wav = two_speakers_wav(root.path());
+            let provider = FakeProvider::ok();
+            let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+            let options = TranscribeOptions {
+                language_remote: Some("en-US".into()),
+                bleed_gate: None,
+            };
+            let out = transcribe_with(
+                store,
+                engine(provider.clone(), "pt-BR", "en-US"),
+                request(&wav),
+                options,
+                energy_vads(&[
+                    AudioChannelSource::LocalMic,
+                    AudioChannelSource::SystemAudio,
+                ]),
+            )
+            .await
+            .unwrap();
+
+            // Uma fala por canal, cada uma com o idioma do canal, em 16 kHz.
+            let seen = provider.seen();
+            let asked: Vec<_> = seen.iter().map(|(c, l, _)| (*c, l.as_deref())).collect();
+            assert_eq!(
+                asked,
+                [
+                    (AudioChannelSource::LocalMic, Some("pt-BR")),
+                    (AudioChannelSource::SystemAudio, Some("en-US")),
+                ]
+            );
+            assert!(seen.iter().all(|(_, _, n)| *n > 0));
+
+            // Segmentos: provider e idioma do Whisper, texto aparado, tempo na linha da sessão
+            // (início da fala + 100 ms) e o fim cortado no fim da fala.
+            assert_eq!(out.segment_count, 2);
+            let segments = segments_of(&out.transcript_json_path);
+            assert_eq!(segments[0].channel, AudioChannelSource::LocalMic);
+            assert_eq!(segments[0].text, "pt-BR#0");
+            assert_eq!(segments[0].language.as_deref(), Some("pt-BR"));
+            assert_eq!(segments[1].channel, AudioChannelSource::SystemAudio);
+            assert_eq!(segments[1].text, "en-US#1");
+            assert_eq!(segments[1].language.as_deref(), Some("en-US"));
+            for segment in &segments {
+                assert_eq!(segment.provider, "whisper-worker");
+                assert!(segment.start_ms < segment.end_ms, "{segment:?}");
+                assert!(
+                    segment.end_ms <= 3_500,
+                    "cortado no fim da fala: {segment:?}"
+                );
+            }
+            // O Remoto fala em 2 s (o VAD começa a fala com algumas centenas de ms de pré-roll).
+            let remote = &segments[1];
+            assert!(
+                (1_500..2_100).contains(&remote.start_ms),
+                "o Remoto fala em 2 s: {remote:?}"
+            );
+            assert!(segments[0].end_ms < remote.start_ms, "{segments:?}");
+        }
+
+        #[tokio::test]
+        async fn the_bleed_gate_still_drops_the_echo_before_the_provider() {
+            let root = tempfile::tempdir().unwrap();
+            let wav = echo_wav(root.path());
+            let provider = FakeProvider::ok();
+            let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+            let out = transcribe_with(
+                store,
+                engine(provider.clone(), "pt-BR", "pt-BR"),
+                request(&wav),
+                TranscribeOptions::default(),
+                energy_vads(&[
+                    AudioChannelSource::LocalMic,
+                    AudioChannelSource::SystemAudio,
+                ]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.bleed_discarded, Some(1));
+            assert_eq!(out.segment_count, 1);
+            let channels: Vec<_> = provider.seen().iter().map(|(c, _, _)| *c).collect();
+            assert_eq!(
+                channels,
+                [AudioChannelSource::SystemAudio],
+                "o eco nem chega ao worker"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_provider_failure_closes_the_new_session_without_a_transcript() {
+            let root = tempfile::tempdir().unwrap();
+            let wav = two_speakers_wav(root.path());
+            // A primeira fala passa; a segunda falha: nada de transcript pela metade.
+            let provider =
+                FakeProvider::failing_from(1, ProviderFailure::Unavailable("modelo sumiu".into()));
+            let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+            let err = transcribe_with(
+                store.clone(),
+                engine(provider.clone(), "pt-BR", "en-US"),
+                request(&wav),
+                TranscribeOptions {
+                    bleed_gate: None,
+                    ..TranscribeOptions::default()
+                },
+                energy_vads(&[
+                    AudioChannelSource::LocalMic,
+                    AudioChannelSource::SystemAudio,
+                ]),
+            )
+            .await
+            .unwrap_err();
+            let TranscribeError::SttAfterSessionCreated {
+                session_id,
+                message,
+            } = &err
+            else {
+                panic!("esperava SttAfterSessionCreated, veio {err}");
+            };
+            assert!(message.contains("modelo sumiu"), "{message}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("kage-core transcribe --session {session_id}")),
+                "{err}"
+            );
+            assert_eq!(provider.seen().len(), 2);
+
+            // A sessão foi encerrada sem segmentos (nada em `recording`) e o áudio ficou salvo.
+            let sessions = store.list_sessions(10, 0).await.unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].session_id, *session_id);
+            assert_eq!(
+                sessions[0].status,
+                kage_core_storage::SessionStatus::Completed
+            );
+            assert_eq!(sessions[0].segment_count, 0);
+            let target = find_session_audio(store.as_ref(), &session_id.to_string())
+                .await
+                .unwrap();
+            assert!(target.audio_path.is_file(), "o áudio pode ser retranscrito");
+        }
+
+        #[tokio::test]
+        async fn a_provider_failure_keeps_the_old_transcript_on_retranscription() {
+            let root = tempfile::tempdir().unwrap();
+            let wav = two_speakers_wav(root.path());
+            let first = transcribe_wav(
+                root.path(),
+                FakeCollector::new(),
+                &wav,
+                AudioChannelSource::SystemAudio,
+            )
+            .await
+            .unwrap();
+            let json_before = std::fs::read(&first.transcript_json_path).unwrap();
+
+            let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+            let target = find_session_audio(store.as_ref(), &first.session_id.to_string())
+                .await
+                .unwrap();
+            let provider =
+                FakeProvider::failing_from(0, ProviderFailure::Transient("worker caiu".into()));
+            let err = retranscribe_session(
+                store.clone(),
+                engine(provider, "pt-BR", "pt-BR"),
+                &target,
+                RetranscribeRequest {
+                    language: "pt-BR".into(),
+                    mono_channel: AudioChannelSource::SystemAudio,
+                },
+                TranscribeOptions::default(),
+                energy_vads(&[
+                    AudioChannelSource::LocalMic,
+                    AudioChannelSource::SystemAudio,
+                ]),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, TranscribeError::Stt(m) if m.contains("worker caiu")),
+                "{err}"
+            );
+            assert_eq!(
+                std::fs::read(&first.transcript_json_path).unwrap(),
+                json_before
+            );
+            assert!(!first.session_dir.join("transcript.prev.json").exists());
+            assert_eq!(store.search_fts("sintese", 10).await.unwrap().len(), 1);
+        }
+
+        #[test]
+        fn preflight_sends_a_second_of_silence_in_the_channel_language() {
+            let provider = FakeProvider::ok();
+            let stt = engine(provider.clone(), "pt-BR", "ja-JP");
+            stt.preflight(AudioChannelSource::SystemAudio).unwrap();
+            assert_eq!(
+                provider.seen(),
+                [(
+                    AudioChannelSource::SystemAudio,
+                    Some("ja-JP".into()),
+                    16_000
+                )]
+            );
+
+            let failing = FakeProvider::failing_from(
+                0,
+                ProviderFailure::Unavailable("sem a feature `whisper`".into()),
+            );
+            let err = engine(failing, "pt-BR", "pt-BR")
+                .preflight(AudioChannelSource::LocalMic)
+                .unwrap_err();
+            assert!(err.contains("sem a feature `whisper`"), "{err}");
+        }
+
+        #[test]
+        fn finish_releases_the_provider_and_its_worker() {
+            let provider = FakeProvider::ok();
+            let stt = engine(provider.clone(), "pt-BR", "pt-BR");
+            assert_eq!(
+                Arc::strong_count(&provider),
+                2,
+                "o thread segura o provedor"
+            );
+            assert!(stt.finish().is_empty());
+            assert!(stt.failure().is_none());
+            // O thread terminou e descartou o provedor (no Whisper, isso encerra o worker).
+            assert_eq!(Arc::strong_count(&provider), 1);
+            assert_eq!(stt.provider_id(), "whisper-worker");
+
+            // Descartar o motor sem `finish()` também solta o provedor.
+            let provider = FakeProvider::ok();
+            drop(engine(provider.clone(), "pt-BR", "pt-BR"));
+            for _ in 0..200 {
+                if Arc::strong_count(&provider) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(Arc::strong_count(&provider), 1);
+        }
+
+        #[test]
+        fn preflight_errors_name_how_to_build_the_worker() {
+            let worker = Path::new("/opt/kage/kage-worker-stt");
+            let err = preflight_error(
+                worker,
+                "provedor local indisponível: modelo Whisper indisponível: este kage-worker-stt \
+                 foi compilado sem a feature `whisper` (cargo build -p kage-worker-stt --features \
+                 whisper)"
+                    .into(),
+            );
+            assert!(matches!(
+                err,
+                WhisperSetupError::WorkerWithoutWhisper { .. }
+            ));
+            let text = err.to_string();
+            assert!(text.contains(WORKER_BUILD_HINT), "{text}");
+            assert!(
+                text.contains(WORKER_ENV) && text.contains("/opt/kage"),
+                "{text}"
+            );
+
+            let err = preflight_error(worker, "modelo corrompido".into());
+            assert!(
+                matches!(&err, WhisperSetupError::WorkerFailed { message, .. } if message == "modelo corrompido"),
+                "{err}"
+            );
+        }
+
+        fn touch(path: &Path) -> PathBuf {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+            path.to_path_buf()
+        }
+
+        fn worker_name() -> String {
+            format!("{WORKER_BIN_NAME}{}", std::env::consts::EXE_SUFFIX)
+        }
+
+        #[test]
+        fn the_worker_comes_from_the_flag_then_the_env_then_next_to_the_exe() {
+            let root = tempfile::tempdir().unwrap();
+            let flag = touch(&root.path().join("flag/kage-worker-stt"));
+            let env = touch(&root.path().join("env/kage-worker-stt"));
+            let exe = root.path().join("bin/kage-core");
+            let sibling = touch(&root.path().join("bin").join(worker_name()));
+
+            let env_os = env.as_os_str();
+            assert_eq!(
+                locate_worker(Some(&flag), Some(env_os), Some(&exe)).unwrap(),
+                (flag.clone(), WorkerOrigin::Flag)
+            );
+            assert_eq!(
+                locate_worker(None, Some(env_os), Some(&exe)).unwrap(),
+                (env.clone(), WorkerOrigin::Env)
+            );
+            // Variável vazia conta como ausente.
+            assert_eq!(
+                locate_worker(None, Some(OsStr::new("")), Some(&exe)).unwrap(),
+                (sibling.clone(), WorkerOrigin::NextToExe)
+            );
+            assert_eq!(
+                locate_worker(None, None, Some(&exe)).unwrap(),
+                (sibling, WorkerOrigin::NextToExe)
+            );
+        }
+
+        #[test]
+        fn a_missing_worker_says_where_it_looked_and_how_to_build_it() {
+            let root = tempfile::tempdir().unwrap();
+            let nowhere = root.path().join("nao/existe");
+            let exe = root.path().join("bin/kage-core");
+
+            let err = locate_worker(Some(&nowhere), None, Some(&exe)).unwrap_err();
+            let text = err.to_string();
+            assert!(matches!(
+                err,
+                WhisperSetupError::WorkerNotFound {
+                    origin: WorkerOrigin::Flag,
+                    ..
+                }
+            ));
+            assert!(
+                text.contains("--worker") && text.contains("nao/existe"),
+                "{text}"
+            );
+            assert!(text.contains(WORKER_BUILD_HINT), "{text}");
+
+            let err = locate_worker(None, Some(nowhere.as_os_str()), Some(&exe)).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(WORKER_ENV) && text.contains(WORKER_BUILD_HINT),
+                "{text}"
+            );
+
+            // Uma pasta no lugar do binário também não serve.
+            std::fs::create_dir_all(root.path().join("bin").join(worker_name())).unwrap();
+            let err = locate_worker(None, None, Some(&exe)).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                matches!(
+                    err,
+                    WhisperSetupError::WorkerNotFound {
+                        origin: WorkerOrigin::NextToExe,
+                        ..
+                    }
+                ),
+                "{text}"
+            );
+            assert!(text.contains("ao lado do kage-core"), "{text}");
+            assert!(
+                text.contains(WORKER_ENV) && text.contains(WORKER_BUILD_HINT),
+                "{text}"
+            );
+        }
+
+        /// `<models>/whisper-tiny/ggml-tiny.bin`, com ou sem o `.verified.json` do `ModelManager`.
+        fn install_tiny(models: &Path, verified: bool) -> PathBuf {
+            let model = touch(&models.join("whisper-tiny/ggml-tiny.bin"));
+            if verified {
+                touch(&models.join("whisper-tiny/.verified.json"));
+            }
+            model
+        }
+
+        #[test]
+        fn the_model_comes_from_the_model_manager_directory() {
+            let root = tempfile::tempdir().unwrap();
+            let models = root.path().join("models");
+
+            // Não instalado: o erro cita o download.
+            let err = locate_model(&models, "whisper-tiny").unwrap_err();
+            assert!(
+                matches!(err, WhisperSetupError::ModelMissing { .. }),
+                "{err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("kage-core models download whisper-tiny"),
+                "{err}"
+            );
+
+            // Arquivo sem a verificação SHA-256 do `ModelManager`: recusado.
+            let model = install_tiny(&models, false);
+            let err = locate_model(&models, "whisper-tiny").unwrap_err();
+            assert!(
+                matches!(err, WhisperSetupError::ModelUnverified { .. }),
+                "{err}"
+            );
+            assert!(err.to_string().contains("models download whisper-tiny"));
+
+            install_tiny(&models, true);
+            assert_eq!(locate_model(&models, "whisper-tiny").unwrap(), model);
+
+            // Fora do catálogo ou que não é Whisper.
+            let err = locate_model(&models, "whisper-gigante").unwrap_err();
+            let text = err.to_string();
+            assert!(matches!(err, WhisperSetupError::UnknownModel { .. }));
+            assert!(
+                text.contains("whisper-tiny") && text.contains(DEFAULT_WHISPER_MODEL),
+                "{text}"
+            );
+            let err = locate_model(&models, "silero-vad-v5").unwrap_err();
+            assert!(matches!(err, WhisperSetupError::InvalidModel(_)), "{err}");
+        }
+
+        #[test]
+        fn setup_defaults_to_the_turbo_model_and_builds_the_worker_config() {
+            let root = tempfile::tempdir().unwrap();
+            let models = root.path().join("models");
+            let worker = touch(&root.path().join("kage-worker-stt"));
+
+            let err =
+                WhisperSetup::resolve_with(&models, None, Some(&worker), None, None).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!(
+                    "kage-core models download {DEFAULT_WHISPER_MODEL}"
+                )),
+                "{err}"
+            );
+
+            let model = install_tiny(&models, true);
+            let setup = WhisperSetup::resolve_with(
+                &models,
+                Some("whisper-tiny"),
+                Some(&worker),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(setup.model_id, "whisper-tiny");
+            assert_eq!(setup.worker_origin, WorkerOrigin::Flag);
+            let config = setup.worker_config();
+            assert_eq!(config.worker_binary, worker);
+            assert_eq!(config.model_path, model);
+            assert_eq!(config.engine, "whisper");
+            assert_eq!(
+                setup.engine_info(),
+                EngineInfo {
+                    provider: "whisper-worker".into(),
+                    model: Some("whisper-tiny".into()),
+                }
+            );
+        }
+
+        #[test]
+        fn only_the_languages_of_the_used_channels_must_be_known_to_whisper() {
+            let both = [
+                AudioChannelSource::LocalMic,
+                AudioChannelSource::SystemAudio,
+            ];
+            let ok = ChannelLanguages::new("pt-BR", Some("en-US".into()));
+            check_languages(&ok, &both).unwrap();
+            let klingon = ChannelLanguages::new("pt-BR", Some("tlh".into()));
+            let err = check_languages(&klingon, &both).unwrap_err();
+            assert!(matches!(&err, WhisperSetupError::UnsupportedLanguage(l) if l == "tlh"));
+            // Mono "Você": o idioma remoto não é usado.
+            check_languages(&klingon, &[AudioChannelSource::LocalMic]).unwrap();
+        }
+
+        fn file_args(input: PathBuf) -> TranscribeArgs {
+            TranscribeArgs {
+                input,
+                title: None,
+                tags: Vec::new(),
+                languages: ChannelLanguages::uniform("pt-BR"),
+                channel: AudioChannelSource::SystemAudio,
+                bleed_gate: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn setup_errors_stop_before_any_session_is_created() {
+            let root = tempfile::tempdir().unwrap();
+            let wav = two_speakers_wav(root.path());
+            let models = root.path().join("models");
+            let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+
+            // Modelo ausente.
+            let options = WhisperOptions {
+                models_dir: models.clone(),
+                model: Some("whisper-tiny".into()),
+                worker: Some(root.path().join("kage-worker-stt")),
+            };
+            let err = run_file(
+                store.clone(),
+                file_args(wav.clone()),
+                &options,
+                energy_vads,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TranscribeError::Whisper(WhisperSetupError::ModelMissing { .. })
+                ),
+                "{err}"
+            );
+
+            // Worker ausente.
+            install_tiny(&models, true);
+            let err = run_file(
+                store.clone(),
+                file_args(wav.clone()),
+                &options,
+                energy_vads,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TranscribeError::Whisper(WhisperSetupError::WorkerNotFound { .. })
+                ),
+                "{err}"
+            );
+
+            // Idioma que o Whisper não conhece.
+            let mut args = file_args(wav);
+            args.languages = ChannelLanguages::uniform("tlh");
+            let err = run_file(store.clone(), args, &options, energy_vads, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TranscribeError::Whisper(WhisperSetupError::UnsupportedLanguage(_))
+                ),
+                "{err}"
+            );
+
+            assert!(store.list_sessions(10, 0).await.unwrap().is_empty());
+
+            // Na retranscrição, a sessão é validada antes de qualquer coisa do Whisper.
+            let session = RetranscribeArgs {
+                session: "0badc0de".into(),
+                languages: ChannelLanguages::uniform("pt-BR"),
+                channel: None,
+                bleed_gate: None,
+            };
+            let err = run_session(store, session, &options, energy_vads, false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, TranscribeError::SessionNotFound(_)), "{err}");
+        }
+
+        // --- Com o binário `kage-worker-stt` de verdade (motor `fake`) ---------------------
+
+        /// O `kage-worker-stt` compilado: `KAGE_TEST_WORKER_STT`, senão o primeiro
+        /// `kage-worker-stt` numa pasta acima do executável do teste (o `build.rs` desta crate
+        /// põe o teste em `target/<perfil>/build/…/out/`; o worker fica em `target/<perfil>/`).
+        fn built_worker() -> PathBuf {
+            if let Some(path) = std::env::var_os("KAGE_TEST_WORKER_STT") {
+                return PathBuf::from(path);
+            }
+            let exe = std::env::current_exe().unwrap();
+            exe.ancestors()
+                .skip(1)
+                .map(|dir| dir.join(worker_name()))
+                .find(|candidate| candidate.is_file())
+                .unwrap_or_else(|| PathBuf::from(worker_name()))
+        }
+
+        fn real_setup(root: &Path) -> WhisperSetup {
+            let models = root.join("models");
+            install_tiny(&models, true);
+            let worker = built_worker();
+            assert!(
+                worker.is_file(),
+                "compile antes: cargo build -p kage-worker-stt ({})",
+                worker.display()
+            );
+            WhisperSetup::resolve_with(&models, Some("whisper-tiny"), Some(&worker), None, None)
+                .unwrap()
+        }
+
+        #[tokio::test]
+        #[ignore = "precisa do binário kage-worker-stt já compilado (cargo build -p \
+                    kage-worker-stt); caminho em KAGE_TEST_WORKER_STT ou no target do teste"]
+        async fn the_real_worker_with_the_fake_engine_transcribes_a_file_and_a_session() {
+            let root = tempfile::tempdir().unwrap();
+            let setup = real_setup(root.path());
+            let wav = two_speakers_wav(root.path());
+            let store: Arc<dyn SessionStore> = Arc::new(store(root.path()));
+            let both = [
+                AudioChannelSource::LocalMic,
+                AudioChannelSource::SystemAudio,
+            ];
+
+            let start = |mic: &str, remote: &str| {
+                let mut config = setup.worker_config();
+                config.engine = "fake".into();
+                let languages = ChannelLanguages::new(mic, Some(remote.to_string()));
+                start_engine_with(config, &languages, AudioChannelSource::LocalMic).unwrap()
+            };
+
+            // Arquivo: cada canal no seu idioma (o `FakeEngine` escreve o código do Whisper).
+            let out = transcribe_with(
+                store.clone(),
+                start("pt-BR", "en-US"),
+                request(&wav),
+                TranscribeOptions {
+                    language_remote: Some("en-US".into()),
+                    bleed_gate: None,
+                },
+                energy_vads(&both),
+            )
+            .await
+            .unwrap();
+            let segments = segments_of(&out.transcript_json_path);
+            assert_eq!(segments.len(), 2, "{segments:?}");
+            assert!(segments[0].text.starts_with("fake[pt]"), "{segments:?}");
+            assert_eq!(segments[0].language.as_deref(), Some("pt-BR"));
+            assert!(segments[1].text.starts_with("fake[en]"), "{segments:?}");
+            assert_eq!(segments[1].language.as_deref(), Some("en-US"));
+            assert!(segments.iter().all(|s| s.provider == "whisper-worker"));
+
+            // Sessão: retranscreve com outro idioma remoto.
+            let target = find_session_audio(store.as_ref(), &out.session_id.to_string())
+                .await
+                .unwrap();
+            let again = retranscribe_session(
+                store,
+                start("pt-BR", "ja-JP"),
+                &target,
+                RetranscribeRequest {
+                    language: "pt-BR".into(),
+                    mono_channel: AudioChannelSource::SystemAudio,
+                },
+                TranscribeOptions {
+                    language_remote: Some("ja-JP".into()),
+                    bleed_gate: None,
+                },
+                energy_vads(&both),
+            )
+            .await
+            .unwrap();
+            let segments = segments_of(&again.transcript_json_path);
+            assert!(segments[1].text.starts_with("fake[ja]"), "{segments:?}");
+            assert_eq!(segments[1].language.as_deref(), Some("ja-JP"));
+        }
+
+        #[test]
+        #[ignore = "precisa do binário kage-worker-stt compilado SEM a feature `whisper` (cargo \
+                    build -p kage-worker-stt); caminho em KAGE_TEST_WORKER_STT ou no target do \
+                    teste"]
+        fn a_worker_without_the_whisper_feature_fails_the_preflight_with_the_build_command() {
+            let root = tempfile::tempdir().unwrap();
+            let setup = real_setup(root.path());
+            let languages = ChannelLanguages::uniform("pt-BR");
+            let err = start_engine_with(
+                setup.worker_config(),
+                &languages,
+                AudioChannelSource::LocalMic,
+            )
+            .err()
+            .expect("o worker sem a feature não carrega o Whisper");
+            assert!(
+                matches!(err, WhisperSetupError::WorkerWithoutWhisper { .. }),
+                "{err}"
+            );
+            assert!(err.to_string().contains(WORKER_BUILD_HINT), "{err}");
+        }
     }
 }

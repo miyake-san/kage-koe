@@ -5,17 +5,17 @@
 //! (`apps/cli`). `transcribe`/`models` chegam na fatia 4 do Marco 0.
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-#[cfg(all(target_os = "macos", feature = "macos-live"))]
 use std::sync::Arc;
 
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use kage_core_audio::MicDeviceSelection;
-#[cfg(all(target_os = "macos", feature = "macos-live"))]
 use kage_core_bus::AudioChannelSource;
 use kage_core_cli::bleed::{BleedGateConfig, DEFAULT_RATIO};
 use kage_core_cli::logging::{self, CommandLog, LogOptions};
+use kage_core_cli::recording::ChannelLanguages;
+use kage_core_cli::transcription::{self, whisper::WhisperOptions, ChannelVads};
 use kage_core_storage::{
     AppRuntimeDirs, OsBaseDirs, SessionStore, SqliteSessionStore, StorageError, WorkspacePaths,
 };
@@ -164,16 +164,37 @@ fn parse_bleed_ratio(s: &str) -> Result<f32, String> {
     Ok(ratio)
 }
 
+/// Motor de STT do `transcribe`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EngineArg {
+    /// Apple Speech on-device (pede a permissão de Reconhecimento de Fala; só no macOS).
+    #[default]
+    Apple,
+    /// Whisper local no worker `kage-worker-stt` (sem permissões do macOS).
+    Whisper,
+}
+
 #[derive(Args, Debug)]
 pub struct TranscribeArgs {
     /// Retranscreve o áudio final de uma sessão (id ou prefixo único dele) e troca o transcript
     /// dela; o anterior fica em `transcript.prev.json`.
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
+    /// Motor de STT.
+    #[arg(long, value_enum, default_value_t = EngineArg::Apple)]
+    pub engine: EngineArg,
+    /// Modelo Whisper do catálogo (`kage-core models list`), baixado com `kage-core models
+    /// download <ID>`. Só com `--engine whisper`. Padrão: whisper-large-v3-turbo-q5_0.
+    #[arg(long, value_name = "ID")]
+    pub model: Option<String>,
+    /// Binário `kage-worker-stt`. Só com `--engine whisper`. Padrão: `KAGE_WORKER_STT`, senão o
+    /// `kage-worker-stt` ao lado do `kage-core`.
+    #[arg(long, value_name = "CAMINHO")]
+    pub worker: Option<PathBuf>,
     /// Título da sessão (nome da pasta e busca). Só para arquivo.
     #[arg(long, conflicts_with = "session")]
     pub title: Option<String>,
-    /// Idioma do mic, "Você" (Apple Speech on-device). Também o do canal mono `mic`.
+    /// Idioma do mic, "Você" (vai ao Apple Speech ou ao Whisper). Também o do canal mono `mic`.
     #[arg(long, default_value = "pt-BR")]
     pub lang: String,
     /// Idioma do áudio do sistema, "Remoto". Padrão: o mesmo de `--lang`.
@@ -238,10 +259,12 @@ impl Command {
     /// relançamento, ele leria o do terminal.
     fn needs_tcc(&self) -> bool {
         cfg!(all(target_os = "macos", feature = "macos-live"))
-            && matches!(
-                self,
-                Self::Record(_) | Self::Transcribe { .. } | Self::Speech(_)
-            )
+            && match self {
+                Self::Record(_) | Self::Speech(_) => true,
+                // O Whisper roda num worker local: não pede microfone nem fala.
+                Self::Transcribe { args, .. } => args.engine == EngineArg::Apple,
+                _ => false,
+            }
     }
 
     /// Nome do comando para o log: nunca os argumentos (termos de busca, títulos, caminhos).
@@ -290,43 +313,8 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
                     .into(),
             )
         }
-        #[cfg(all(target_os = "macos", feature = "macos-live"))]
         Command::Transcribe { path, args } => {
-            let mono = match args.channel.as_deref() {
-                None => None,
-                Some("mic") => Some(AudioChannelSource::LocalMic),
-                Some("system") => Some(AudioChannelSource::SystemAudio),
-                Some(other) => {
-                    return Err(format!("--channel inválido: `{other}` (use mic|system)").into())
-                }
-            };
-            let languages =
-                kage_core_cli::recording::ChannelLanguages::new(args.lang, args.lang_remote);
-            let bleed_gate = BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?;
-            match (path, args.session) {
-                (Some(input), None) => {
-                    let ta = kage_core_cli::transcribe::TranscribeArgs {
-                        input,
-                        title: args.title,
-                        tags: args.tags,
-                        languages,
-                        channel: mono.unwrap_or(AudioChannelSource::SystemAudio),
-                        bleed_gate,
-                    };
-                    kage_core_cli::transcribe::run(Arc::new(store), ta, cli.json).await?;
-                }
-                (None, Some(session)) => {
-                    let ra = kage_core_cli::transcribe::RetranscribeArgs {
-                        session,
-                        languages,
-                        channel: mono,
-                        bleed_gate,
-                    };
-                    kage_core_cli::transcribe::run_session(Arc::new(store), ra, cli.json).await?;
-                }
-                // O `clap` já recusa os dois juntos e a falta dos dois; isto é só defesa.
-                _ => return Err("use um arquivo de áudio ou `--session <id>` (não os dois)".into()),
-            }
+            run_transcribe(Arc::new(store), &paths.models_dir, path, args, cli.json).await?
         }
         Command::Models(args) => {
             let action = match args.action {
@@ -347,14 +335,6 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
                 args.action.locale()
             )
             .into())
-        }
-        #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
-        Command::Transcribe { .. } => {
-            return Err(
-                "este kage-core foi compilado sem transcrição; compile com Apple Speech no macOS:
-                        `cargo build -p kage-core-cli --features macos-live`"
-                    .into(),
-            )
         }
         Command::Status => {
             let stats = store.stats().await?;
@@ -462,6 +442,143 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+/// `--channel` do `transcribe` (`None` = não informado).
+fn parse_channel(channel: Option<&str>) -> Result<Option<AudioChannelSource>, String> {
+    match channel {
+        None => Ok(None),
+        Some("mic") => Ok(Some(AudioChannelSource::LocalMic)),
+        Some("system") => Ok(Some(AudioChannelSource::SystemAudio)),
+        Some(other) => Err(format!("--channel inválido: `{other}` (use mic|system)")),
+    }
+}
+
+/// Opções do Whisper (`None` com `--engine apple`). `--model` e `--worker` só valem com
+/// `--engine whisper`.
+fn whisper_options(
+    args: &TranscribeArgs,
+    models_dir: &Path,
+) -> Result<Option<WhisperOptions>, String> {
+    match args.engine {
+        EngineArg::Whisper => Ok(Some(WhisperOptions {
+            models_dir: models_dir.to_path_buf(),
+            model: args.model.clone(),
+            worker: args.worker.clone(),
+        })),
+        EngineArg::Apple if args.model.is_some() || args.worker.is_some() => {
+            Err("`--model` e `--worker` só valem com `--engine whisper`".to_string())
+        }
+        EngineArg::Apple => Ok(None),
+    }
+}
+
+/// VAD do `transcribe`: Silero (se configurado) ou energia com `macos-live`; energia nos outros
+/// builds.
+fn transcribe_vads(sources: &[AudioChannelSource]) -> ChannelVads {
+    #[cfg(all(target_os = "macos", feature = "macos-live"))]
+    {
+        kage_core_cli::transcribe::make_vads(sources)
+    }
+    #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+    {
+        transcription::energy_vads(sources)
+    }
+}
+
+/// `kage-core transcribe <arquivo>|--session <id> [--engine apple|whisper]`.
+async fn run_transcribe(
+    store: Arc<dyn SessionStore>,
+    models_dir: &Path,
+    path: Option<PathBuf>,
+    args: TranscribeArgs,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mono = parse_channel(args.channel.as_deref())?;
+    let whisper = whisper_options(&args, models_dir)?;
+    let languages = ChannelLanguages::new(args.lang, args.lang_remote);
+    let bleed_gate = BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?;
+    match (path, args.session) {
+        (Some(input), None) => {
+            let ta = transcription::TranscribeArgs {
+                input,
+                title: args.title,
+                tags: args.tags,
+                languages,
+                channel: mono.unwrap_or(AudioChannelSource::SystemAudio),
+                bleed_gate,
+            };
+            match &whisper {
+                Some(options) => {
+                    transcription::whisper::run_file(store, ta, options, transcribe_vads, json)
+                        .await?;
+                }
+                None => apple_file(store, ta, json).await?,
+            }
+        }
+        (None, Some(session)) => {
+            let ra = transcription::RetranscribeArgs {
+                session,
+                languages,
+                channel: mono,
+                bleed_gate,
+            };
+            match &whisper {
+                Some(options) => {
+                    transcription::whisper::run_session(store, ra, options, transcribe_vads, json)
+                        .await?;
+                }
+                None => apple_session(store, ra, json).await?,
+            }
+        }
+        // O `clap` já recusa os dois juntos e a falta dos dois; isto é só defesa.
+        _ => return Err("use um arquivo de áudio ou `--session <id>` (não os dois)".into()),
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+async fn apple_file(
+    store: Arc<dyn SessionStore>,
+    args: transcription::TranscribeArgs,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    kage_core_cli::transcribe::run(store, args, json).await?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+async fn apple_session(
+    store: Arc<dyn SessionStore>,
+    args: transcription::RetranscribeArgs,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    kage_core_cli::transcribe::run_session(store, args, json).await?;
+    Ok(())
+}
+
+/// Sem `macos-live`, só o Whisper transcreve.
+#[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+const NO_APPLE_SPEECH: &str = "este kage-core foi compilado sem Apple Speech; use `--engine \
+                               whisper` ou, no macOS, compile com `cargo build -p kage-core-cli \
+                               --features macos-live`";
+
+#[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+async fn apple_file(
+    _: Arc<dyn SessionStore>,
+    _: transcription::TranscribeArgs,
+    _: bool,
+) -> Result<(), Box<dyn Error>> {
+    Err(NO_APPLE_SPEECH.into())
+}
+
+#[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+async fn apple_session(
+    _: Arc<dyn SessionStore>,
+    _: transcription::RetranscribeArgs,
+    _: bool,
+) -> Result<(), Box<dyn Error>> {
+    Err(NO_APPLE_SPEECH.into())
 }
 
 /// `kage-core speech status|install <locale>` (Apple Speech; só no macOS com `macos-live`).
@@ -794,6 +911,83 @@ mod tests {
             cfg!(all(target_os = "macos", feature = "macos-live")),
             "o status da permissão é o do processo responsável"
         );
+    }
+
+    #[test]
+    fn transcribe_engine_defaults_to_apple_and_whisper_takes_model_and_worker() {
+        let a = transcribe(&[]);
+        assert_eq!(
+            (a.engine, a.model.as_deref(), a.worker.as_deref()),
+            (EngineArg::Apple, None, None)
+        );
+        assert_eq!(whisper_options(&a, Path::new("/m")), Ok(None));
+
+        let (_, a) = try_transcribe(&[
+            "--session",
+            "1a2b",
+            "--engine",
+            "whisper",
+            "--model",
+            "whisper-tiny",
+            "--worker",
+            "/opt/kage-worker-stt",
+            "--lang-remote",
+            "en-US",
+        ])
+        .unwrap();
+        assert_eq!(a.engine, EngineArg::Whisper);
+        assert_eq!(
+            whisper_options(&a, Path::new("/m")),
+            Ok(Some(WhisperOptions {
+                models_dir: PathBuf::from("/m"),
+                model: Some("whisper-tiny".into()),
+                worker: Some(PathBuf::from("/opt/kage-worker-stt")),
+            }))
+        );
+        // Sem `--model`, o padrão do catálogo fica com o `transcription::whisper`.
+        let a = transcribe(&["--engine", "whisper"]);
+        assert_eq!(
+            whisper_options(&a, Path::new("/m")).unwrap().unwrap().model,
+            None
+        );
+
+        assert!(try_transcribe(&["a.flac", "--engine", "vosk"]).is_err());
+        // `--model`/`--worker` não valem com o Apple Speech.
+        for extra in [["--model", "whisper-tiny"], ["--worker", "/x"]] {
+            let a = transcribe(&extra);
+            let err = whisper_options(&a, Path::new("/m")).unwrap_err();
+            assert!(err.contains("--engine whisper"), "{err}");
+        }
+    }
+
+    #[test]
+    fn whisper_never_relaunches_for_tcc() {
+        let parse = |argv: &[&str]| {
+            let argv = ["kage-core", "transcribe", "a.flac"].iter().chain(argv);
+            Cli::try_parse_from(argv).unwrap()
+        };
+        assert!(!parse(&["--engine", "whisper"]).command.needs_tcc());
+        assert_eq!(
+            parse(&[]).command.needs_tcc(),
+            cfg!(all(target_os = "macos", feature = "macos-live")),
+            "o Apple Speech pede a permissão de fala"
+        );
+    }
+
+    #[test]
+    fn channel_flag_accepts_mic_or_system() {
+        assert_eq!(parse_channel(None), Ok(None));
+        assert_eq!(
+            parse_channel(Some("mic")),
+            Ok(Some(AudioChannelSource::LocalMic))
+        );
+        assert_eq!(
+            parse_channel(Some("system")),
+            Ok(Some(AudioChannelSource::SystemAudio))
+        );
+        assert!(parse_channel(Some("both"))
+            .unwrap_err()
+            .contains("mic|system"));
     }
 
     #[test]

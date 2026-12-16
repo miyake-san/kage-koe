@@ -52,6 +52,8 @@ tokio = { workspace = true, features = ["signal"] }
 uuid.workspace = true
 
 [dev-dependencies]
+# Só para os testes: um `SttProvider` falso (a trait usa `#[async_trait]`) no motor do Whisper.
+async-trait.workspace = true
 kage-core-router = { path = "../kage-core-router" }
 tempfile.workspace = true
 
