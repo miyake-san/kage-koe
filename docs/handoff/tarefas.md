@@ -407,12 +407,44 @@ O mantenedor pediu o lote 6 e o campo `language` no `TranscriptSegment` (T29). V
 | Sublote | Tarefas | Por quê |
 |---|---|---|
 | **6a** ✅ | T29, T27, T19, T30 | A T29 mexe no bus, no storage e em todo ponto que constrói `TranscriptSegment`; as outras não encostam nesses arquivos |
-| **6b** 🔵 | T18, T22, T26 | Partem do campo `language` integrado. T18: `transcribe.rs`/`transcription.rs` + storage; T22: `apple.rs`, ponte Swift, `live.rs`; T26: crate nova + `whisper_worker.rs`. `main.rs` (T18 e T22) tem conflito só de adição |
-| **6c** | T23, T28 | T23 mexe no `transcribe` depois da T18; T28 no `ingest.rs` e no `record.rs` |
+| **6b** ✅ | T18, T22, T26 | Partem do campo `language` integrado. T18: `transcribe.rs`/`transcription.rs` + storage; T22: `apple.rs`, ponte Swift, `live.rs`; T26: crate nova + `whisper_worker.rs`. `main.rs` (T18 e T22) tem conflito só de adição |
+| **6c** 🔵 | T23, T28 | T23 mexe no `transcribe` depois da T18; T28 no `ingest.rs` e no `record.rs` |
 
 As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integração do 6a: **T30, T29, T27, T19**.
 
 **Sublote 6a integrado (2026-12-16):** T30 `7795dde`, T29 `c9d9785`+`d4a4ce9`, T27 `96e38b9`, T19 `db4e9ec`+`3dff339`. Checagens verdes (616 testes, 0 falhas, 7 ignorados). Ordem de integração do **6b: T26, T22, T18**.
+
+**Sublote 6b integrado (2026-12-16):** T26 `7981475`, T18 `0e4c45b`, T22 `a0aa7e5` (conflito de adição no `main.rs` resolvido pelo orquestrador). Checagens verdes (635 testes, 0 falhas, 7 ignorados; `swift build` ok). Ordem de integração do **6c: T28, T23**.
+
+### T28: Análise num thread próprio · Marco 0 (robustez, AGENTS.md §3)
+
+- **Status:** 🔵 em andamento · **Lote 6c** · **Depende de:** T24 integrada.
+- **Área:** `crates/core/kage-core-audio/src/ingest.rs`; em `crates/core/kage-core-cli/src/record.rs`, só a exibição de `analysis_disabled`/eventos `AudioAnalysisDisabled` no resumo, no `--json` e no `show_bus`.
+- **Exceções:** nenhuma. `recorder.rs`, `lib.rs` do audio, `recording.rs` e o bus não mudam.
+- **Ler:** `AGENTS.md` §3; ficha e status da T24 (revisão incluída); `ingest.rs` inteiro; RFC 01 §3.3 (canais de disco e análise); `kage-core-cli/src/record.rs`.
+- **Critérios de aceite:**
+  1. O `AnalysisSink` roda num thread próprio, alimentado por um canal **limitado** a partir do laço de ingestão. O laço só escreve no disco e envia; nunca espera o sink.
+  2. **Sink lento não atrasa a gravação:** com um sink que dorme 10× o tempo real, a gravação de N segundos termina com `dropped_frames == 0` no anel e o WAV completo (teste em tempo real com margem para CI lento). Quando o canal enche, descarta-se **análise** (com contador no `IngestReport`, por exemplo `analysis_dropped_ms`), nunca áudio.
+  3. Continuam valendo as garantias da T24: bloco no disco antes de chegar ao sink (agora: antes de entrar no canal), pânico do sink isolado (o thread de análise morre sozinho, o evento sai e a gravação continua), `Drop` do sink fora do thread de gravação.
+  4. O fim da sessão drena o canal com prazo (por exemplo 5 s): o sink recebe o que está na fila; passado o prazo, o resto é descartado e contado.
+  5. **CLI:** `record` mostra "análise desligada: <motivo>" e "análise descartada: N ms" quando houver, também no `--json`.
+  6. Latência extra da análise em operação normal medida e no relatório (meta: média < 20 ms).
+- **Fora do escopo:** mover o VAD para fora do processo; mudar o `SequentialRecognizer`.
+
+### T23: `transcribe --engine whisper` · Marco 1
+
+- **Status:** 🔵 em andamento · **Lote 6c** · **Depende de:** T16, T17, T18, T26 e T29 integradas.
+- **Área:** `crates/core/kage-core-cli/src/{transcribe.rs, transcription.rs}`; em `main.rs`, só os argumentos do `transcribe`; `crates/core/kage-core-cli/Cargo.toml` (se precisar de feature).
+- **Exceções:** nenhuma. `record` com Whisper fica fora (a T28 mexe no `record.rs`).
+- **Ler:** fichas da T17, T18, T26 e T29; `kage-core-stt/src/whisper_worker.rs` (`WhisperWorkerConfig`, `WhisperWorkerProvider`) e `src/models.rs` (catálogo: `whisper-large-v3-turbo-q5_0`, `whisper-tiny`); `transcription.rs` (`retranscribe_session`, motor falso); `como-testar.md` §2k.
+- **Critérios de aceite:**
+  1. `kage-core transcribe <arquivo>|--session <id> --engine whisper [--model <id-do-catálogo>]` (padrão `--engine apple`). O modelo vem do diretório de modelos do `ModelManager` (padrão `whisper-large-v3-turbo-q5_0`); modelo ausente dá erro que cita `kage-core models download <id>`.
+  2. O binário `kage-worker-stt` é localizado ao lado do `current_exe()`, com override por `KAGE_WORKER_STT` (ou flag); ausente dá erro claro que cita como compilá-lo (`cargo build -p kage-worker-stt --features whisper-metal --release`).
+  3. Cada canal vai ao worker com o idioma do canal (`--lang`/`--lang-remote`); os segmentos saem com `language` (T29) e `provider` do Whisper. O bleed gate continua valendo no estéreo.
+  4. O Whisper não pede permissão do macOS: o `transcribe --engine whisper` não deve entrar no relançamento do TCC (`needs_tcc`).
+  5. Testes sem o motor real: a seleção do motor, a localização do worker e do modelo, e os erros (binário ausente, modelo ausente, worker sem a feature `whisper`). Se for viável, um teste que usa o worker com o `FakeEngine` por caminho configurável (por exemplo o binário compilado em `target/`, apontado por variável de ambiente), marcado `#[ignore]` com o motivo se depender de build prévio.
+  6. Roteiro de hardware no relatório: com `cmake`, compilar o worker com `whisper-metal`, baixar o `whisper-tiny`, rodar `transcribe --engine whisper` num arquivo e numa sessão.
+- **Fora do escopo:** `record` com Whisper ao vivo; escolher o motor automaticamente.
 
 ### T26: Crate `kage-worker-protocol` · Marco 1 (estrutura)
 
