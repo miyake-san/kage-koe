@@ -5,18 +5,31 @@
 //!
 //! 1. **Disco primeiro (anti-perda, AGENTS.md §3):** o áudio de disco de todos os pacotes lidos
 //!    vai para o `WavPartRecorder` (`audio.wav.part`): direto no mono; pelo `DualTrackAligner`
-//!    (`[mic, sistema]`) no estéreo. O gravador faz flush em até 1 s e fsync em até 5 s.
+//!    (`[mic, sistema]`) no estéreo. O gravador é chamado em **toda** volta do laço, inclusive
+//!    nas ociosas (com um bloco vazio), para que o flush em até 1 s e o fsync em até 5 s
+//!    aconteçam também quando as trilhas param de entregar pacotes.
 //! 2. **Depois a análise:** o áudio de análise fica numa fila por trilha e só é entregue ao
 //!    [`AnalysisSink`] até a posição (no tempo da própria trilha) que o gravador já recebeu.
 //!    - No mono, a regra é estrita: nada chega ao sink antes de o bloco ter passado por
 //!      `write_interleaved`.
-//!    - No estéreo, a trilha que está à frente espera o alinhador; a espera extra é limitada a
-//!      `max_track_lead_ms` (o alinhador completa com silêncio a trilha atrasada além disso).
+//!    - No estéreo, a trilha que está à frente espera o alinhador. A espera é limitada em
+//!      **tempo de áudio**: cerca de `max_track_lead_ms` (500 ms) mais um bloco do reamostrador
+//!      quando a outra trilha (por exemplo, o tap do sistema) não entrega pacotes; o alinhador
+//!      completa com silêncio a trilha atrasada além disso.
 //!    - No fim da sessão, o resto da fila sai depois do `finish()` do gravador.
 //!
 //! **Pânico isolado:** cada chamada ao sink (`on_audio` e o `Drop`) roda sob `catch_unwind`. Um
 //! pânico desliga a análise pelo resto da sessão, publica [`CoreEvent::AudioAnalysisDisabled`]
 //! (quando há bus) e fica em [`IngestReport::analysis_disabled`]; a gravação segue até o fim.
+//! O sink que entrou em pânico **não** é descartado na hora: o `Drop` dele (que pode fazer flush
+//! sobre um estado deixado pela metade, ou travar) só roda depois do `finish()` do gravador.
+//!
+//! Limites do `catch_unwind`: ele não segura o que não é um pânico com unwind, e nesses casos o
+//! processo inteiro cai (o `.wav.part` fica recuperável pelo `doctor`):
+//! - abort, segfault ou erro dentro de código FFI (C/Swift/ONNX) chamado pelo sink;
+//! - pânico durante outro pânico (pânico duplo), que aborta;
+//! - falta de memória (OOM) e estouro de pilha;
+//! - um perfil futuro com `panic = "abort"`, que desliga o unwind.
 //!
 //! **Limite conhecido:** o sink roda no mesmo thread. Um sink lento (sem pânico) não atrasa o
 //! bloco já entregue ao gravador, mas atrasa a leitura dos anéis seguintes (que absorvem ~5 s
@@ -117,7 +130,9 @@ pub struct IngestReport {
     /// Silêncio inserido (ms, somado entre trilhas) onde um stream parou e voltou.
     pub gap_filled_ms: u64,
     pub silence_alerts: Vec<AudioChannelSource>,
-    /// `Some(motivo)` quando a análise foi desligada por pânico do sink (`on_audio` ou `Drop`).
+    /// `Some(motivo)` quando o sink entrou em pânico: em `on_audio` (a análise foi desligada no
+    /// meio da sessão) **ou só no `Drop` final**, depois do fim da gravação (aí a análise rodou
+    /// a sessão inteira, mas o flush final do sink pode ter se perdido).
     pub analysis_disabled: Option<String>,
     /// Espera extra da análise por causa da regra "disco primeiro".
     pub analysis_delay: AnalysisDelay,
@@ -392,11 +407,12 @@ impl DiskPath {
     }
 
     /// Entrega ao gravador o que está pronto. Só depois disto a análise pode avançar.
+    ///
+    /// Chamado em toda volta, mesmo sem frames: o `write_interleaved` vazio não grava amostras,
+    /// mas roda os prazos de flush (1 s) e fsync (5 s) do gravador com as trilhas paradas.
     fn write(&mut self, recorder: &mut WavPartRecorder) -> Result<(), AudioError> {
-        if !self.staged.is_empty() {
-            recorder.write_interleaved(&self.staged)?;
-            self.staged.clear();
-        }
+        recorder.write_interleaved(&self.staged)?;
+        self.staged.clear();
         // O silêncio de alinhamento sai sempre junto com a fila da trilha menor; então o que
         // ainda está na fila é real, e `pushed − queued` é exato (e nunca otimista).
         for idx in 0..2 {
@@ -444,6 +460,9 @@ impl DelayStats {
 /// O sink de análise, protegido: todo acesso passa por `catch_unwind`.
 struct Analysis {
     sink: Option<Box<dyn AnalysisSink>>,
+    /// Sink que entrou em pânico: nunca mais é chamado, e o `Drop` dele espera o `close()`
+    /// (depois do `finish()` do gravador) para não rodar no meio da gravação.
+    poisoned: Option<Box<dyn AnalysisSink>>,
     disabled: Option<String>,
     delay: DelayStats,
     session_id: SessionId,
@@ -454,6 +473,7 @@ impl Analysis {
     fn new(sink: Box<dyn AnalysisSink>, session_id: SessionId, bus: Option<EventBus>) -> Self {
         Self {
             sink: Some(sink),
+            poisoned: None,
             disabled: None,
             delay: DelayStats::default(),
             session_id,
@@ -497,30 +517,27 @@ impl Analysis {
         }
     }
 
-    /// Desliga a análise pelo resto da sessão: descarta o sink (com o `Drop` protegido) e avisa.
-    fn disable(&mut self, mut reason: String) {
-        if let Some(drop_panic) = self.drop_sink() {
-            reason.push_str("; o Drop do sink também entrou em pânico: ");
-            reason.push_str(&drop_panic);
-        }
+    /// Desliga a análise pelo resto da sessão e avisa. O sink sai do caminho, mas o `Drop` dele
+    /// fica para o `close()`: aqui ainda estamos no meio da gravação.
+    fn disable(&mut self, reason: String) {
+        self.poisoned = self.sink.take();
         self.mark_disabled(reason);
     }
 
-    /// Fim da sessão: descarta o sink (que pode fazer o flush final no `Drop`) e devolve o
-    /// resumo da análise.
+    /// Fim da sessão, já com o gravador finalizado: descarta o sink (que pode fazer o flush
+    /// final no `Drop`) e devolve o resumo da análise.
     fn close(mut self) -> (Option<String>, AnalysisDelay) {
-        if let Some(drop_panic) = self.drop_sink() {
+        if let Some(drop_panic) = guarded_drop(self.sink.take()) {
             self.mark_disabled(format!("pânico no Drop do AnalysisSink: {drop_panic}"));
         }
+        if let Some(drop_panic) = guarded_drop(self.poisoned.take()) {
+            // A análise já foi desligada (e avisada); só completa o motivo do relatório.
+            if let Some(reason) = self.disabled.as_mut() {
+                reason.push_str("; o Drop do sink também entrou em pânico: ");
+                reason.push_str(&drop_panic);
+            }
+        }
         (self.disabled.take(), self.delay.summary())
-    }
-
-    /// Descarta o sink sob `catch_unwind`; devolve a mensagem do pânico, se houve.
-    fn drop_sink(&mut self) -> Option<String> {
-        let sink = self.sink.take()?;
-        catch_unwind(AssertUnwindSafe(move || drop(sink)))
-            .err()
-            .map(|payload| panic_message(payload.as_ref()))
     }
 
     fn mark_disabled(&mut self, reason: String) {
@@ -537,8 +554,17 @@ impl Analysis {
 impl Drop for Analysis {
     /// Rede de segurança para as saídas por erro de I/O: o `Drop` do sink nunca derruba o thread.
     fn drop(&mut self) {
-        let _ = self.drop_sink();
+        let _ = guarded_drop(self.sink.take());
+        let _ = guarded_drop(self.poisoned.take());
     }
+}
+
+/// Descarta o sink sob `catch_unwind`; devolve a mensagem do pânico, se houve.
+fn guarded_drop(sink: Option<Box<dyn AnalysisSink>>) -> Option<String> {
+    let sink = sink?;
+    catch_unwind(AssertUnwindSafe(move || drop(sink)))
+        .err()
+        .map(|payload| panic_message(payload.as_ref()))
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -921,6 +947,8 @@ mod tests {
         calls: Arc<AtomicUsize>,
         panic_on_call: Option<usize>,
         panic_on_drop: bool,
+        /// Simula um `Drop` que trava (flush sobre estado quebrado, lock, envio bloqueante).
+        drop_sleep: Duration,
     }
 
     impl PanicSink {
@@ -928,11 +956,20 @@ mod tests {
             panic_on_call: Option<usize>,
             panic_on_drop: bool,
         ) -> (Box<dyn AnalysisSink>, Arc<AtomicUsize>) {
+            Self::boxed_with_sleep(panic_on_call, panic_on_drop, Duration::ZERO)
+        }
+
+        fn boxed_with_sleep(
+            panic_on_call: Option<usize>,
+            panic_on_drop: bool,
+            drop_sleep: Duration,
+        ) -> (Box<dyn AnalysisSink>, Arc<AtomicUsize>) {
             let calls = Arc::new(AtomicUsize::new(0));
             let sink = Self {
                 calls: Arc::clone(&calls),
                 panic_on_call,
                 panic_on_drop,
+                drop_sleep,
             };
             (Box::new(sink), calls)
         }
@@ -949,6 +986,7 @@ mod tests {
 
     impl Drop for PanicSink {
         fn drop(&mut self) {
+            std::thread::sleep(self.drop_sleep);
             if self.panic_on_drop && !std::thread::panicking() {
                 panic!("sink de teste quebrou no Drop");
             }
@@ -1053,10 +1091,98 @@ mod tests {
                 d.mean_hold_us, d.max_hold_us, d.delivered_frames
             );
             assert!(d.delivered_frames >= 60_000, "{d:?}");
+            // O teto de verdade é em tempo de áudio (max_track_lead_ms = 500 ms); este é relógio
+            // de parede, então leva margem para CI lento.
             assert!(
-                d.max_hold_us <= 500_000,
-                "acima de max_track_lead_ms: {d:?}"
+                d.max_hold_us <= 750_000,
+                "acima de max_track_lead_ms + margem: {d:?}"
             );
         }
+    }
+
+    #[test]
+    fn poisoned_sink_drop_runs_only_after_the_recording_is_finished() {
+        // Anel pequeno (64 pacotes ≈ 0,64 s): se o Drop do sink (que dorme 2 s) rodasse no meio
+        // da sessão, o laço pararia de drenar e o anel descartaria áudio.
+        let dir = tempfile::tempdir().unwrap();
+        let (mic_p, mic_c) = pcm_ring(64);
+        let (sink, calls) = PanicSink::boxed_with_sleep(Some(5), false, Duration::from_secs(2));
+        let worker = AudioIngestWorker::spawn(
+            config(dir.path(), CaptureMode::MicOnly),
+            IngestInputs {
+                mic: Some(mic_c),
+                system: None,
+            },
+            sink,
+            None,
+        )
+        .unwrap();
+        let mut backend =
+            MockAudioBackend::new(Some(sine(48_000, 1)), None, Duration::from_secs(2));
+        backend.realtime = true;
+        let sinks = CaptureSinks {
+            mic: Some(mic_p),
+            system: None,
+            events: None,
+        };
+        backend.start(&CaptureConfig::default(), sinks).unwrap();
+        backend.wait_finished();
+        backend.stop().unwrap();
+        let report = worker.stop().unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            report.dropped_frames, 0,
+            "o Drop travado não pode parar o laço"
+        );
+        assert_eq!(report.mic_frames_received, 96_000);
+        assert_eq!(report.recording.frames, 96_000);
+        let reason = report.analysis_disabled.expect("análise desligada");
+        assert!(reason.contains("quebrou no bloco 5"), "{reason}");
+    }
+
+    #[test]
+    fn idle_loop_still_flushes_what_the_recorder_buffered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let mut cfg = IngestConfig::new(
+            Uuid::new_v4(),
+            dir.path().to_path_buf(),
+            CaptureMode::MicOnly,
+        );
+        cfg.recorder_timing = RecorderTiming {
+            flush_interval: Duration::from_millis(200),
+            fsync_interval: Duration::from_secs(3600),
+        };
+        let worker = AudioIngestWorker::spawn(
+            cfg,
+            IngestInputs {
+                mic: Some(c),
+                system: None,
+            },
+            Box::new(NullAnalysisSink),
+            None,
+        )
+        .unwrap();
+
+        // 100 ms logo depois de criar o `.part` (antes do 1º prazo de flush): fica no buffer.
+        for i in 0..10u64 {
+            p.push_interleaved(48_000, 1, &[0.3; 480], i * 10_000_000);
+        }
+        // Mic parado (produtor vivo, sem pacotes): o prazo de flush vale mesmo assim.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut on_disk = 0;
+        while Instant::now() < deadline {
+            on_disk = frames_on_disk(dir.path(), 1);
+            if on_disk >= 4_800 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(on_disk, 4_800, "o buffer ficou em RAM com o mic parado");
+
+        drop(p);
+        let report = worker.stop().unwrap();
+        assert_eq!(report.recording.frames, 4_800);
     }
 }
