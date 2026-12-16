@@ -329,17 +329,47 @@ pub struct ActiveRecording {
     stt_events: Option<Receiver<SttStreamEvent>>,
     activity: Arc<Activity>,
     bleed_gate: bool,
+    /// Idioma de cada canal, gravado em cada segmento (`None` = segmentos sem idioma).
+    languages: Option<ChannelLanguages>,
     unsaved: Vec<TranscriptSegment>,
     segments_saved: usize,
 }
 
 /// Cria a sessão, liga a gravação (disco primeiro) e depois a captura.
+///
+/// Os segmentos saem sem idioma (`language = None`); para gravar o locale de cada canal, use
+/// [`start_with_languages`].
 pub async fn start(
+    store: Arc<dyn SessionStore>,
+    bus: EventBus,
+    backend: Box<dyn AudioCaptureBackend>,
+    request: RecordingRequest,
+    transcription: Option<Transcription>,
+) -> Result<ActiveRecording, RecordError> {
+    start_inner(store, bus, backend, request, transcription, None).await
+}
+
+/// Como [`start`], e cada segmento leva o idioma do seu canal (`languages.for_channel`): o
+/// `--lang` nas falas de "Você" e o `--lang-remote` nas de "Remoto". Passe os mesmos
+/// `languages` com que as sessões do reconhecedor foram montadas ([`sessions_by_channel`]).
+pub async fn start_with_languages(
+    store: Arc<dyn SessionStore>,
+    bus: EventBus,
+    backend: Box<dyn AudioCaptureBackend>,
+    request: RecordingRequest,
+    transcription: Option<Transcription>,
+    languages: ChannelLanguages,
+) -> Result<ActiveRecording, RecordError> {
+    start_inner(store, bus, backend, request, transcription, Some(languages)).await
+}
+
+async fn start_inner(
     store: Arc<dyn SessionStore>,
     bus: EventBus,
     mut backend: Box<dyn AudioCaptureBackend>,
     request: RecordingRequest,
     transcription: Option<Transcription>,
+    languages: Option<ChannelLanguages>,
 ) -> Result<ActiveRecording, RecordError> {
     let session_id = request.session_id;
     let mode = request.capture.mode;
@@ -441,6 +471,7 @@ pub async fn start(
         stt_events,
         activity,
         bleed_gate,
+        languages,
         unsaved: Vec::new(),
         segments_saved: 0,
     })
@@ -475,7 +506,8 @@ impl ActiveRecording {
                 if ev.is_error() {
                     out.provider_errors.push((ev.channel, ev.text));
                 } else if !ev.text.trim().is_empty() {
-                    let segment = ev.to_segment(self.session_id);
+                    let language = self.languages.as_ref().map(|l| l.for_channel(ev.channel));
+                    let segment = ev.to_segment_in(self.session_id, language);
                     out.segments.push(segment.clone());
                     self.unsaved.push(segment);
                 }
@@ -786,12 +818,13 @@ mod tests {
             system_amplitude.map(|a| tone(48_000, 2, a)),
             Duration::from_secs(2),
         ));
-        let rec = start(
+        let rec = start_with_languages(
             store,
             EventBus::new(64),
             Box::new(backend),
             request(mode, "Bleed"),
             Some(transcription_with(mode, false, languages, bleed_gate)),
+            languages.clone(),
         )
         .await
         .unwrap();
@@ -882,6 +915,91 @@ mod tests {
         };
         assert!(line("Você:").contains("[pt-BR]"), "{txt}");
         assert!(line("Remoto:").contains("[en-US]"), "{txt}");
+    }
+
+    /// (canal, idioma) dos segmentos de um `transcript.json`.
+    fn segment_languages(outcome: &RecordingOutcome) -> Vec<(AudioChannelSource, Option<String>)> {
+        let file: kage_core_storage::TranscriptFile = serde_json::from_slice(
+            &std::fs::read(&outcome.finalized.transcript_json_path).unwrap(),
+        )
+        .unwrap();
+        let mut out: Vec<_> = file
+            .segments
+            .into_iter()
+            .map(|s| (s.channel, s.language))
+            .collect();
+        out.sort_by_key(|(ch, _)| *ch == AudioChannelSource::SystemAudio);
+        out
+    }
+
+    /// "Você" com `--lang pt-BR` e "Remoto" com `--lang-remote en-US`: o idioma de cada canal vai
+    /// no segmento publicado no barramento e no gravado (índice → `transcript.json`).
+    #[tokio::test]
+    async fn each_segment_carries_the_language_of_its_channel() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let bus = EventBus::new(64);
+        let mut events = bus.subscribe();
+        let languages = ChannelLanguages::new("pt-BR", Some("en-US".into()));
+        let mode = CaptureMode::MeetingDualTrack;
+        let backend = FiniteMock(MockAudioBackend::new(
+            Some(sine(48_000, 1)),
+            Some(sine(48_000, 2)),
+            Duration::from_secs(2),
+        ));
+        let rec = start_with_languages(
+            store.clone(),
+            bus.clone(),
+            Box::new(backend),
+            request(mode, "Idiomas"),
+            Some(transcription_with(mode, false, &languages, None)),
+            languages,
+        )
+        .await
+        .unwrap();
+        let outcome = rec.stop(|_| {}).await.unwrap();
+        assert_eq!(outcome.segments_saved, 2);
+
+        let mut on_bus = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::TranscriptSegmentReady { segment } = ev {
+                on_bus.push((segment.channel, segment.language));
+            }
+        }
+        on_bus.sort_by_key(|(ch, _)| *ch == AudioChannelSource::SystemAudio);
+        assert_eq!(on_bus, segment_languages(&outcome));
+        assert_eq!(
+            on_bus,
+            [
+                (AudioChannelSource::LocalMic, Some("pt-BR".to_string())),
+                (AudioChannelSource::SystemAudio, Some("en-US".to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn start_without_languages_leaves_segments_without_language() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = FiniteMock(MockAudioBackend::new(
+            Some(sine(48_000, 1)),
+            None,
+            Duration::from_secs(1),
+        ));
+        let rec = start(
+            store(root.path()),
+            EventBus::new(16),
+            Box::new(backend),
+            request(CaptureMode::MicOnly, "Sem idioma"),
+            Some(transcription(CaptureMode::MicOnly, false)),
+        )
+        .await
+        .unwrap();
+        let outcome = rec.stop(|_| {}).await.unwrap();
+        assert_eq!(outcome.segments_saved, 1);
+        assert_eq!(
+            segment_languages(&outcome),
+            [(AudioChannelSource::LocalMic, None)]
+        );
     }
 
     #[test]

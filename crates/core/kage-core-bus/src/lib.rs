@@ -101,6 +101,12 @@ pub struct TranscriptSegment {
     pub is_final: bool,
     pub provider: String,
     pub confidence: Option<f32>,
+    /// Idioma do segmento como tag BCP-47 (`pt-BR`, `en-US`): o locale com que o canal foi
+    /// reconhecido, ou o que o provedor informou. `None` quando ninguém sabe (detecção automática,
+    /// `transcript.json` anterior à T29). Ausente no JSON quando `None`, e um JSON sem o campo
+    /// continua sendo lido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 /// Comandos imutáveis aceitos pelo orquestrador do Core (UI, Hotkeys, CLI ou `kage-mod-calendar`).
@@ -430,6 +436,58 @@ mod tests {
         .unwrap();
         assert_eq!(cmd["command"], "stop_session");
         assert_eq!(cmd["reason"], "sustained_silence_auto_stop");
+    }
+
+    fn segment(language: Option<&str>) -> TranscriptSegment {
+        TranscriptSegment {
+            session_id: Uuid::nil(),
+            start_ms: 1_000,
+            end_ms: 2_000,
+            channel: AudioChannelSource::SystemAudio,
+            speaker_id: None,
+            text: "good morning".into(),
+            is_final: true,
+            provider: "echo".into(),
+            confidence: Some(0.5),
+            language: language.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn transcript_segment_language_round_trips_as_bcp47_tag() {
+        let json = serde_json::to_value(segment(Some("en-US"))).unwrap();
+        assert_eq!(json["language"], "en-US");
+        let back: TranscriptSegment = serde_json::from_value(json).unwrap();
+        assert_eq!(back.language.as_deref(), Some("en-US"));
+    }
+
+    #[test]
+    fn transcript_segment_without_language_omits_the_field() {
+        let json = serde_json::to_value(segment(None)).unwrap();
+        assert!(
+            json.get("language").is_none(),
+            "`None` não aparece no JSON: {json}"
+        );
+    }
+
+    #[test]
+    fn transcript_segment_from_old_json_without_language_still_parses() {
+        // Formato gravado antes da T29 (sem o campo `language`).
+        let old = r#"{
+            "session_id": "00000000-0000-0000-0000-000000000000",
+            "start_ms": 4000,
+            "end_ms": 6000,
+            "channel": "LocalMic",
+            "speaker_id": null,
+            "text": "Vamos revisar o conversor.",
+            "is_final": true,
+            "provider": "apple_speech",
+            "confidence": 0.9
+        }"#;
+        let seg: TranscriptSegment = serde_json::from_str(old).unwrap();
+        assert_eq!(seg.language, None);
+        assert_eq!(seg.channel, AudioChannelSource::LocalMic);
+        assert_eq!(seg.text, "Vamos revisar o conversor.");
     }
 
     #[test]

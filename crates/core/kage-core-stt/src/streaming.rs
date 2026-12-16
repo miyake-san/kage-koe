@@ -37,7 +37,19 @@ impl SttStreamEvent {
         self.text.starts_with("[erro")
     }
 
+    /// Segmento sem idioma (`language = None`): o evento não diz em que locale foi reconhecido.
+    /// Quem montou a sessão do canal sabe; use [`SttStreamEvent::to_segment_in`].
     pub fn to_segment(&self, session_id: SessionId) -> TranscriptSegment {
+        self.to_segment_in(session_id, None)
+    }
+
+    /// Segmento com o idioma (tag BCP-47) com que o canal foi reconhecido, por exemplo o locale
+    /// passado à sessão do canal (`--lang` para "Você", `--lang-remote` para "Remoto").
+    pub fn to_segment_in(
+        &self,
+        session_id: SessionId,
+        language: Option<&str>,
+    ) -> TranscriptSegment {
         TranscriptSegment {
             session_id,
             start_ms: self.start_ms,
@@ -48,6 +60,7 @@ impl SttStreamEvent {
             is_final: self.is_final,
             provider: self.provider.clone(),
             confidence: self.confidence,
+            language: language.map(str::to_string),
         }
     }
 }
@@ -350,5 +363,10 @@ mod tests {
         );
         assert_eq!(seg.channel, AudioChannelSource::SystemAudio);
         assert_eq!(seg.provider, "apple_speech");
+        assert_eq!(seg.language, None, "o evento sozinho não sabe o idioma");
+
+        let seg = event.to_segment_in(Uuid::nil(), Some("en-US"));
+        assert_eq!(seg.language.as_deref(), Some("en-US"));
+        assert_eq!((seg.text.as_str(), seg.start_ms), ("bom dia", 1_000));
     }
 }

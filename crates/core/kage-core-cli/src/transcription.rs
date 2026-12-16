@@ -264,7 +264,7 @@ pub async fn transcribe(
 
 /// Como [`transcribe`], com idioma por canal e bleed gate configuráveis. O motor de STT já deve
 /// ter sido montado com o idioma de cada canal (`ChannelLanguages`); aqui o idioma vai para o
-/// `language_hint` da sessão.
+/// `language_hint` da sessão e para o `language` de cada segmento (o locale do canal dele).
 pub async fn transcribe_with(
     store: Arc<dyn SessionStore>,
     engine: Arc<dyn SttEngine>,
@@ -394,6 +394,8 @@ pub async fn transcribe_with(
             is_final: true,
             provider: e.provider,
             confidence: None,
+            // O motor foi montado com o locale de cada canal (`--lang` / `--lang-remote`).
+            language: Some(languages.for_channel(e.channel).to_string()),
         })
         .collect();
     // Ordem de tempo da sessão, independente da ordem em que o motor devolveu.
@@ -717,6 +719,77 @@ mod tests {
         let out =
             transcribe_wav_with(root.path(), &wav, AudioChannelSource::SystemAudio, options).await;
         assert_eq!(hint(&out.session_dir).as_deref(), Some("pt-BR"));
+    }
+
+    /// (canal, idioma) dos segmentos do `transcript.json`, na ordem do arquivo.
+    fn segment_languages(out: &TranscribeOutcome) -> Vec<(AudioChannelSource, Option<String>)> {
+        let file: kage_core_storage::TranscriptFile =
+            serde_json::from_slice(&std::fs::read(&out.transcript_json_path).unwrap()).unwrap();
+        file.segments
+            .into_iter()
+            .map(|s| (s.channel, s.language))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn each_segment_carries_the_language_of_its_channel() {
+        let root = tempfile::tempdir().unwrap();
+        // Você fala em 0,2–1,0 s e o Remoto em 2,0–3,0 s (sem eco: o gate fica desligado).
+        let mut left = burst(48_000, 0.2, 1.0);
+        left.extend(std::iter::repeat_n(3e-4, 48_000 * 2));
+        let right = burst(48_000, 2.0, 3.0);
+        let wav = write_wav(&root.path().join("idiomas.wav"), 48_000, 2, &[left, right]);
+        let options = TranscribeOptions {
+            language_remote: Some("en-US".into()),
+            bleed_gate: None,
+        };
+        let out =
+            transcribe_wav_with(root.path(), &wav, AudioChannelSource::SystemAudio, options).await;
+
+        assert_eq!(
+            segment_languages(&out),
+            [
+                (AudioChannelSource::LocalMic, Some("pt-BR".to_string())),
+                (AudioChannelSource::SystemAudio, Some("en-US".to_string())),
+            ]
+        );
+        // O `transcript.txt` não mostra o idioma.
+        let txt = std::fs::read_to_string(&out.transcript_txt_path).unwrap();
+        assert!(!txt.contains("pt-BR") && !txt.contains("en-US"), "{txt}");
+
+        // Mono como "Remoto": o segmento leva o idioma remoto; sem `--lang-remote`, o de `--lang`.
+        let mono = write_wav(
+            &root.path().join("m.wav"),
+            16_000,
+            1,
+            &[burst(16_000, 0.3, 1.5)],
+        );
+        let remote_only = TranscribeOptions {
+            language_remote: Some("en-US".into()),
+            ..TranscribeOptions::default()
+        };
+        let out = transcribe_wav_with(
+            root.path(),
+            &mono,
+            AudioChannelSource::SystemAudio,
+            remote_only,
+        )
+        .await;
+        assert_eq!(
+            segment_languages(&out),
+            [(AudioChannelSource::SystemAudio, Some("en-US".to_string()))]
+        );
+        let out = transcribe_wav_with(
+            root.path(),
+            &mono,
+            AudioChannelSource::SystemAudio,
+            TranscribeOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            segment_languages(&out),
+            [(AudioChannelSource::SystemAudio, Some("pt-BR".to_string()))]
+        );
     }
 
     #[tokio::test]

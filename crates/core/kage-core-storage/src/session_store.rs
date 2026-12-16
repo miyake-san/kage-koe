@@ -1130,8 +1130,8 @@ fn insert_segments(c: &Connection, segments: &[TranscriptSegment]) -> Result<usi
     )?;
     let mut insert = c.prepare_cached(
         "INSERT INTO transcript_segments
-            (session_id, seq, start_ms, end_ms, channel, speaker_id, speaker_label, text, is_final, provider, confidence)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            (session_id, seq, start_ms, end_ms, channel, speaker_id, speaker_label, text, is_final, provider, confidence, language)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
     for seg in segments {
         let id = seg.session_id.to_string();
@@ -1149,6 +1149,7 @@ fn insert_segments(c: &Connection, segments: &[TranscriptSegment]) -> Result<usi
                 seg.is_final,
                 seg.provider,
                 seg.confidence.map(f64::from),
+                seg.language,
             ])
             .map_err(|e| match e {
                 rusqlite::Error::SqliteFailure(ref f, _)
@@ -1164,7 +1165,7 @@ fn insert_segments(c: &Connection, segments: &[TranscriptSegment]) -> Result<usi
 
 fn load_segments(c: &Connection, session_id: &str) -> Result<Vec<TranscriptSegment>, StorageError> {
     let mut stmt = c.prepare(
-        "SELECT session_id, start_ms, end_ms, channel, speaker_id, text, is_final, provider, confidence
+        "SELECT session_id, start_ms, end_ms, channel, speaker_id, text, is_final, provider, confidence, language
          FROM transcript_segments WHERE session_id = ?1 ORDER BY start_ms, seq",
     )?;
     let rows = stmt.query_map(params![session_id], |r| {
@@ -1178,10 +1179,12 @@ fn load_segments(c: &Connection, session_id: &str) -> Result<Vec<TranscriptSegme
             r.get::<_, bool>(6)?,
             r.get::<_, String>(7)?,
             r.get::<_, Option<f64>>(8)?,
+            r.get::<_, Option<String>>(9)?,
         ))
     })?;
     rows.map(|row| {
-        let (id, start, end, channel, speaker_id, text, is_final, provider, confidence) = row?;
+        let (id, start, end, channel, speaker_id, text, is_final, provider, confidence, language) =
+            row?;
         Ok(TranscriptSegment {
             session_id: parse_uuid(&id)?,
             start_ms: start.max(0) as u64,
@@ -1196,6 +1199,7 @@ fn load_segments(c: &Connection, session_id: &str) -> Result<Vec<TranscriptSegme
             is_final,
             provider,
             confidence: confidence.map(|c| c as f32),
+            language,
         })
     })
     .collect()
@@ -1296,7 +1300,210 @@ mod tests {
             is_final,
             provider: "test".into(),
             confidence: Some(0.9),
+            language: None,
         }
+    }
+
+    /// Como [`seg`], com o idioma do segmento.
+    fn seg_in(
+        id: SessionId,
+        start_ms: u64,
+        channel: AudioChannelSource,
+        text: &str,
+        language: Option<&str>,
+    ) -> TranscriptSegment {
+        TranscriptSegment {
+            language: language.map(str::to_string),
+            ..seg(id, start_ms, channel, text, true)
+        }
+    }
+
+    /// Os segmentos de uma sessão como estão no índice.
+    async fn indexed_segments(store: &SqliteSessionStore, id: SessionId) -> Vec<TranscriptSegment> {
+        let id_text = id.to_string();
+        store
+            .database()
+            .read(move |c| load_segments(c, &id_text))
+            .await
+            .unwrap()
+    }
+
+    fn languages_of(segments: &[TranscriptSegment]) -> Vec<Option<&str>> {
+        segments.iter().map(|s| s.language.as_deref()).collect()
+    }
+
+    #[tokio::test]
+    async fn segment_language_goes_to_index_and_transcript_json_but_not_to_txt() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        store
+            .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Idiomas"))
+            .await
+            .unwrap();
+        store
+            .append_segments(&[
+                seg_in(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "Bom dia a todos.",
+                    Some("pt-BR"),
+                ),
+                seg_in(
+                    id,
+                    3_000,
+                    AudioChannelSource::SystemAudio,
+                    "Good morning.",
+                    Some("en-US"),
+                ),
+                seg_in(
+                    id,
+                    5_000,
+                    AudioChannelSource::SystemAudio,
+                    "sem idioma",
+                    None,
+                ),
+            ])
+            .await
+            .unwrap();
+
+        // Índice: a leitura devolve o idioma gravado.
+        let indexed = indexed_segments(&store, id).await;
+        assert_eq!(
+            languages_of(&indexed),
+            vec![Some("pt-BR"), Some("en-US"), None]
+        );
+
+        let done = store
+            .finalize_session(id, started + chrono::Duration::minutes(1))
+            .await
+            .unwrap();
+
+        // `transcript.json`: o idioma vai em cada segmento, e o `None` fica de fora.
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&done.transcript_json_path).unwrap()).unwrap();
+        let segs = raw["segments"].as_array().unwrap();
+        assert_eq!(segs[0]["language"], "pt-BR");
+        assert_eq!(segs[1]["language"], "en-US");
+        assert!(segs[2].get("language").is_none(), "{}", segs[2]);
+        let tjson: TranscriptFile = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            languages_of(&tjson.segments),
+            vec![Some("pt-BR"), Some("en-US"), None]
+        );
+
+        // `transcript.txt` igual ao de antes: o idioma não aparece no texto.
+        let txt = std::fs::read_to_string(&done.transcript_txt_path).unwrap();
+        assert_eq!(
+            txt,
+            "# Idiomas (2026-12-16 10:00 UTC)\n\n\
+             [00:00:01] Você: Bom dia a todos.\n\
+             [00:00:03] Remoto: Good morning.\n\
+             [00:00:05] Remoto: sem idioma\n"
+        );
+        assert!(!txt.contains("pt-BR") && !txt.contains("en-US"));
+    }
+
+    #[tokio::test]
+    async fn rebuilt_index_keeps_the_segment_language() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 11, 0, 0).unwrap();
+        {
+            let store = store(root.path());
+            store
+                .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Rebuild"))
+                .await
+                .unwrap();
+            store
+                .append_segments(&[
+                    seg_in(
+                        id,
+                        1_000,
+                        AudioChannelSource::LocalMic,
+                        "olá",
+                        Some("pt-BR"),
+                    ),
+                    seg_in(
+                        id,
+                        2_000,
+                        AudioChannelSource::SystemAudio,
+                        "hello",
+                        Some("en-US"),
+                    ),
+                ])
+                .await
+                .unwrap();
+            store
+                .finalize_session(id, started + chrono::Duration::minutes(1))
+                .await
+                .unwrap();
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
+        }
+
+        let store = store(root.path());
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(report.orphaned_sessions_reindexed, 1);
+        assert_eq!(
+            languages_of(&indexed_segments(&store, id).await),
+            vec![Some("pt-BR"), Some("en-US")]
+        );
+    }
+
+    #[tokio::test]
+    async fn old_transcript_json_without_language_is_reindexed_with_null_language() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 11, 1, 9, 0, 0).unwrap();
+        let dir = {
+            let store = store(root.path());
+            store
+                .create_session(id, CaptureMode::MicOnly, started, &meta("Antiga"))
+                .await
+                .unwrap();
+            store
+                .finalize_session(id, started + chrono::Duration::minutes(1))
+                .await
+                .unwrap()
+                .session_dir
+        };
+        // `transcript.json` escrito antes da T29: segmentos sem o campo `language`.
+        let old = format!(
+            r#"{{
+  "schema_version": 1,
+  "session_id": "{id}",
+  "speakers": {{}},
+  "segments": [
+    {{
+      "session_id": "{id}",
+      "start_ms": 2000,
+      "end_ms": 4000,
+      "channel": "LocalMic",
+      "speaker_id": null,
+      "text": "transcrição de antes do idioma",
+      "is_final": true,
+      "provider": "apple_speech",
+      "confidence": null
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(dir.join("transcript.json"), old).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
+        }
+
+        let store = store(root.path());
+        store.recover_on_startup().await.unwrap();
+        let indexed = indexed_segments(&store, id).await;
+        assert_eq!(indexed.len(), 1, "o JSON antigo continua sendo lido");
+        assert_eq!(indexed[0].text, "transcrição de antes do idioma");
+        assert_eq!(indexed[0].language, None);
+        assert_eq!(store.search_fts("transcricao", 10).await.unwrap().len(), 1);
     }
 
     fn meta(title: &str) -> SessionMetadata {

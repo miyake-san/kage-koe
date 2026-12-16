@@ -725,21 +725,44 @@ impl SttProvider for WhisperWorkerProvider {
             .run(request)
             .await
             .map_err(|error| self.failure_from(error))?;
-        Ok(segments
-            .into_iter()
-            .map(|segment| TranscriptSegment {
-                session_id: request.session_id,
-                start_ms: segment.start_ms,
-                end_ms: segment.end_ms,
-                channel: request.channel,
-                speaker_id: None,
-                text: segment.text,
-                is_final: true,
-                provider: WHISPER_WORKER_PROVIDER_ID.to_string(),
-                confidence: segment.confidence,
-            })
-            .collect())
+        let language = request_language(request, &self.config);
+        Ok(to_transcript_segments(request, language, segments))
     }
+}
+
+/// Idioma em que o worker transcreveu o pedido, como tag BCP-47 de quem pediu: o `language_hint`
+/// do pedido, se o Whisper o conhece; senão o idioma padrão da configuração (o do `Init`); senão
+/// `None` (detecção automática: o worker não devolve o idioma detectado).
+fn request_language(request: &SttRequest, config: &WhisperWorkerConfig) -> Option<String> {
+    [request.language_hint.as_deref(), config.language.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|tag| whisper_language(tag).is_some())
+        .map(str::to_string)
+}
+
+/// Monta os `TranscriptSegment` do pedido a partir dos segmentos do worker.
+fn to_transcript_segments(
+    request: &SttRequest,
+    language: Option<String>,
+    segments: Vec<WorkerSegment>,
+) -> Vec<TranscriptSegment> {
+    segments
+        .into_iter()
+        .map(|segment| TranscriptSegment {
+            session_id: request.session_id,
+            start_ms: segment.start_ms,
+            end_ms: segment.end_ms,
+            channel: request.channel,
+            speaker_id: None,
+            text: segment.text,
+            is_final: true,
+            provider: WHISPER_WORKER_PROVIDER_ID.to_string(),
+            confidence: segment.confidence,
+            language: language.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1002,6 +1025,92 @@ mod tests {
             hotwords: vec![],
         };
         assert_eq!(audio_duration(&request), Duration::from_secs(2));
+    }
+
+    fn pedido_com_idioma(language_hint: Option<&str>) -> SttRequest {
+        SttRequest {
+            session_id: uuid::Uuid::new_v4(),
+            channel: kage_core_bus::AudioChannelSource::SystemAudio,
+            sample_rate_hz: 16_000,
+            pcm_samples: vec![0.0; 16_000],
+            language_hint: language_hint.map(str::to_string),
+            hotwords: vec![],
+        }
+    }
+
+    #[test]
+    fn idioma_do_segmento_vem_do_pedido_depois_da_configuracao_senao_none() {
+        let mut config = WhisperWorkerConfig::new("/x", "/y");
+        // Sem dica nem padrão: detecção automática, idioma desconhecido.
+        assert_eq!(request_language(&pedido_com_idioma(None), &config), None);
+        // A dica do pedido vale como veio (tag BCP-47 de quem pediu).
+        assert_eq!(
+            request_language(&pedido_com_idioma(Some("en-US")), &config).as_deref(),
+            Some("en-US")
+        );
+        // Sem dica, o padrão da configuração (o idioma do `Init`).
+        config.language = Some("pt".to_string());
+        assert_eq!(
+            request_language(&pedido_com_idioma(None), &config).as_deref(),
+            Some("pt")
+        );
+        // A dica do pedido tem precedência sobre o padrão, como no worker.
+        assert_eq!(
+            request_language(&pedido_com_idioma(Some("en-US")), &config).as_deref(),
+            Some("en-US")
+        );
+        // Dica que o Whisper não conhece não vai ao worker: vale o padrão do `Init`.
+        assert_eq!(
+            request_language(&pedido_com_idioma(Some("tlh")), &config).as_deref(),
+            Some("pt")
+        );
+        // Nem dica nem padrão conhecidos: o worker detecta sozinho, o idioma fica `None`.
+        config.language = Some("xx".to_string());
+        assert_eq!(
+            request_language(&pedido_com_idioma(Some("tlh")), &config),
+            None
+        );
+    }
+
+    #[test]
+    fn segmentos_do_worker_viram_transcript_segments_com_o_idioma() {
+        let request = pedido_com_idioma(Some("en-US"));
+        let worker = vec![
+            WorkerSegment {
+                start_ms: 0,
+                end_ms: 800,
+                text: "good".to_string(),
+                confidence: Some(0.7),
+            },
+            WorkerSegment {
+                start_ms: 800,
+                end_ms: 1_000,
+                text: "morning".to_string(),
+                confidence: None,
+            },
+        ];
+        let config = WhisperWorkerConfig::new("/x", "/y");
+        let segments = to_transcript_segments(
+            &request,
+            request_language(&request, &config),
+            worker.clone(),
+        );
+        assert_eq!(segments.len(), 2);
+        for (segment, from) in segments.iter().zip(&worker) {
+            assert_eq!(segment.session_id, request.session_id);
+            assert_eq!(segment.channel, request.channel);
+            assert_eq!(
+                (segment.start_ms, segment.end_ms),
+                (from.start_ms, from.end_ms)
+            );
+            assert_eq!(segment.text, from.text);
+            assert_eq!(segment.confidence, from.confidence);
+            assert!(segment.is_final);
+            assert_eq!(segment.provider, WHISPER_WORKER_PROVIDER_ID);
+            assert_eq!(segment.language.as_deref(), Some("en-US"));
+        }
+        let sem_idioma = to_transcript_segments(&pedido_com_idioma(None), None, worker);
+        assert!(sem_idioma.iter().all(|s| s.language.is_none()));
     }
 
     #[test]

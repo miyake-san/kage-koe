@@ -33,6 +33,11 @@ pub const CORE_MIGRATIONS: &[Migration] = &[
         name: "export_artifact_hashes",
         sql: include_str!("../migrations/core_storage/0003_export_artifact_hashes.sql"),
     },
+    Migration {
+        version: 4,
+        name: "transcript_segment_language",
+        sql: include_str!("../migrations/core_storage/0004_transcript_segment_language.sql"),
+    },
 ];
 
 const BOOTSTRAP_SQL: &str = "
@@ -85,16 +90,18 @@ mod tests {
     #[test]
     fn core_migrations_apply_once_and_are_idempotent() {
         let mut conn = Connection::open_in_memory().unwrap();
+        // v1–v4: a v4 (T29) entra na contagem de migrações aplicadas.
         assert_eq!(
             apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
-            3
+            4
         );
         assert_eq!(
             apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
             0
         );
 
-        // A v3 (T14) acrescenta `export_artifact_hashes`: 7 tabelas da v1/v2 + 1 = 8.
+        // A v3 (T14) acrescenta `export_artifact_hashes`: 7 tabelas da v1/v2 + 1 = 8. A v4 (T29)
+        // só acrescenta uma coluna, então a contagem de tabelas continua 8.
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sessions','transcript_segments','sessions_fts','transcript_fts','router_jobs','pipeline_jobs','summaries','export_artifact_hashes')",
@@ -122,11 +129,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            apply_component(&mut conn, CORE_COMPONENT, &CORE_MIGRATIONS[..3]).unwrap(),
             1
         );
         assert_eq!(
-            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            apply_component(&mut conn, CORE_COMPONENT, &CORE_MIGRATIONS[..3]).unwrap(),
             0
         );
         let jobs: i64 = conn
@@ -141,6 +148,87 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version, 3);
+    }
+
+    #[test]
+    fn v4_migration_adds_segment_language_preserving_v3_data_and_is_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Banco "antigo": v1–v3, com uma sessão e um segmento já transcritos (sem idioma).
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, &CORE_MIGRATIONS[..3]).unwrap(),
+            3
+        );
+        conn.execute(
+            "INSERT INTO sessions (id, slug, dir_path, title, started_at, capture_mode, audio_format,
+                attendees_json, attendees_text, tags_json, tags_text, privacy_profile, status,
+                metadata_updated_at, created_at, updated_at)
+             VALUES ('s1', 'sess', '/p', 'T', '2026-01-01T00:00:00Z', 'MeetingDualTrack', 'flac', '[]', '', '[]', '',
+                'HybridWithLocalFallback', 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transcript_segments
+                (session_id, seq, start_ms, end_ms, channel, speaker_label, text, is_final, provider, confidence)
+             VALUES ('s1', 0, 1000, 2000, 'LocalMic', 'Você', 'reunião antiga', 1, 'apple_speech', 0.9)",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            1
+        );
+        // Rodar de novo não faz nada (o `ALTER TABLE` não roda duas vezes).
+        assert_eq!(
+            apply_component(&mut conn, CORE_COMPONENT, CORE_MIGRATIONS).unwrap(),
+            0
+        );
+
+        // O segmento antigo continua lá, com `language` nulo; a busca FTS continua achando-o.
+        let (text, language): (String, Option<String>) = conn
+            .query_row(
+                "SELECT text, language FROM transcript_segments WHERE session_id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(text, "reunião antiga");
+        assert_eq!(language, None);
+        let fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM transcript_fts WHERE transcript_fts MATCH 'antiga'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts, 1, "índice FTS do segmento v3 preservado");
+
+        // A coluna nova aceita a tag BCP-47.
+        conn.execute(
+            "INSERT INTO transcript_segments
+                (session_id, seq, start_ms, end_ms, channel, speaker_label, text, is_final, provider, language)
+             VALUES ('s1', 1, 3000, 4000, 'SystemAudio', 'Remoto', 'good morning', 1, 'echo', 'en-US')",
+            [],
+        )
+        .unwrap();
+        let language: Option<String> = conn
+            .query_row(
+                "SELECT language FROM transcript_segments WHERE seq = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(language.as_deref(), Some("en-US"));
+
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE component = ?1 AND name = ?2",
+                params![CORE_COMPONENT, "transcript_segment_language"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 4);
     }
 
     #[test]
@@ -213,7 +301,7 @@ mod tests {
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        // 3 migrações do `core_storage` (v1–v3) + 1 do `mod_demo`.
-        assert_eq!(rows, 4);
+        // 4 migrações do `core_storage` (v1–v4; a v4 é da T29) + 1 do `mod_demo`.
+        assert_eq!(rows, 5);
     }
 }
