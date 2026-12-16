@@ -1,5 +1,6 @@
 //! `kage __pdf-worker` e o `kage convert --to pdf` pelo worker isolado (T21, critérios 1 e 4).
 
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -10,6 +11,14 @@ use kage_mod_converter::typst_emit::markdown_to_pdf;
 
 const KAGE: &str = env!("CARGO_BIN_EXE_kage");
 const WORKER_SUBCOMMAND: &str = "__pdf-worker";
+
+/// O binário `kage` em modo portátil num diretório temporário: o log (T19) vai para
+/// `<data_dir>/_system/logs`, nunca para o `logs_dir` real do SO.
+fn kage(data_dir: &Path) -> Command {
+    let mut command = Command::new(KAGE);
+    command.env("KAGE_KOE_DATA_DIR", data_dir);
+    command
+}
 
 fn kage_worker() -> PdfWorkerConfig {
     PdfWorkerConfig::new(KAGE).with_args([WORKER_SUBCOMMAND])
@@ -41,7 +50,7 @@ fn convert_to_pdf_goes_through_the_worker_and_keeps_the_bytes() {
     let output = tmp.path().join("ata.pdf");
     std::fs::write(&input, markdown).unwrap();
 
-    let result = Command::new(KAGE)
+    let result = kage(&tmp.path().join("data"))
         .args(["convert", input.to_str().unwrap(), "--to", "pdf", "-o"])
         .arg(&output)
         .output()
@@ -59,7 +68,8 @@ fn convert_to_pdf_goes_through_the_worker_and_keeps_the_bytes() {
 
 #[test]
 fn worker_subcommand_is_hidden_from_help() {
-    let help = Command::new(KAGE).arg("--help").output().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let help = kage(tmp.path()).arg("--help").output().unwrap();
     assert!(help.status.success());
     let text = String::from_utf8_lossy(&help.stdout);
     assert!(text.contains("convert"), "{text}");
@@ -68,7 +78,8 @@ fn worker_subcommand_is_hidden_from_help() {
 
 #[test]
 fn worker_subcommand_with_closed_stdin_exits_cleanly() {
-    let result = Command::new(KAGE)
+    let tmp = tempfile::tempdir().unwrap();
+    let result = kage(tmp.path())
         .arg(WORKER_SUBCOMMAND)
         .stdin(std::process::Stdio::null())
         .output()

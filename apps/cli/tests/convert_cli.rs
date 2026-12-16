@@ -12,8 +12,12 @@ const TRANSCRIPT: &str = r#"{"schema_version":1,"segments":[
     {"start_ms":1000,"end_ms":2000,"channel":"SystemAudio","text":"oi"}]}"#;
 
 fn kage(args: &[&str]) -> Output {
+    // Modo portátil num diretório temporário: o log do `kage` (T19) vai para
+    // `<tmp>/_system/logs`, nunca para o `logs_dir` real do SO.
+    let data_dir = tempfile::tempdir().unwrap();
     Command::new(KAGE)
         .args(args)
+        .env("KAGE_KOE_DATA_DIR", data_dir.path())
         .output()
         .expect("o binário kage deveria executar")
 }
