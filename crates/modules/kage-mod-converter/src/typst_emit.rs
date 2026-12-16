@@ -1,4 +1,4 @@
-//! Emissor `RichDoc` -> markup Typst -> PDF (RFC 04 §3.3.2; RFC 07, risco #7).
+//! Emissor [`DocumentIr`] -> markup Typst -> PDF (RFC 04 §3.3.2; RFC 07, risco #7).
 //!
 //! # Regra de segurança: conteúdo do usuário nunca vira código Typst
 //!
@@ -15,7 +15,7 @@
 //!
 //! Código (inline e em bloco) usa `#raw("...")`, não crases, então nenhuma sequência de crases no
 //! conteúdo consegue fechar o literal. URLs passam por [`safe_url`] (só `http`, `https` e
-//! `mailto`).
+//! `mailto`). Imagens viram o texto alternativo ([`image_label`]): o PDF não embute arquivos.
 //!
 //! O tema (`executive-clean`) vem de [`crate::pdf`], o corpo gerado aqui entra no marcador
 //! `// @kage-body` por [`crate::pdf::compose`] e a compilação roda no `KageTypstWorld` (em
@@ -24,18 +24,15 @@
 //! [`markdown_to_pdf_with`] com [`PdfEngine::Isolated`] compila num worker encerrável, com
 //! timeout e limite de memória (é o que o `kage convert` usa).
 
-pub mod rich;
-
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use crate::emit::{is_invisible_format, safe_url, Budget, EmitLimits, TRUNCATION_NOTICE};
+use crate::ir::{image_label, ColumnAlign, DocumentIr, IrBlock, IrInline, ListItem};
+use crate::markdown;
 use crate::pdf::{compose, PdfEngine, EXECUTIVE_CLEAN_TEMPLATE};
 use crate::ConvertError;
-use rich::{
-    is_invisible_format, safe_url, Budget, ColAlign, EmitLimits, RichBlock, RichDoc, RichInline,
-    RichItem, TRUNCATION_NOTICE,
-};
 
 /// Nome do único tema PDF embutido.
 pub const DEFAULT_THEME: &str = "executive-clean";
@@ -94,14 +91,14 @@ pub const PRELUDE: &str = "#let kage_quote(body) = block(\n  width: 100%,\n  ins
 
 /// Gera o corpo Typst do documento (sem o tema), com os limites padrão ([`EmitLimits`]).
 #[must_use]
-pub fn emit_typst(doc: &RichDoc) -> String {
+pub fn emit_typst(doc: &DocumentIr) -> String {
     emit_typst_with_limits(doc, EmitLimits::default())
 }
 
 /// Como [`emit_typst`], com limites explícitos. Estourado o orçamento, o conteúdo restante é
 /// cortado e o documento termina com um aviso em texto, sem pânico nem saída ilimitada.
 #[must_use]
-pub fn emit_typst_with_limits(doc: &RichDoc, limits: EmitLimits) -> String {
+pub fn emit_typst_with_limits(doc: &DocumentIr, limits: EmitLimits) -> String {
     let emitter = Emitter {
         doc,
         budget: Budget::new(limits),
@@ -111,10 +108,7 @@ pub fn emit_typst_with_limits(doc: &RichDoc, limits: EmitLimits) -> String {
     out.push('\n');
 
     // Título do frontmatter, quando o corpo não abre com o próprio `# Título`.
-    let body_has_title = matches!(
-        doc.blocks.first(),
-        Some(RichBlock::Heading { level: 1, .. })
-    );
+    let body_has_title = doc.body_opens_with_title();
     if let Some(title) = doc.meta.title.as_deref().filter(|_| !body_has_title) {
         let _ = writeln!(
             out,
@@ -178,7 +172,7 @@ pub fn markdown_to_pdf_with(
             )))
         }
     };
-    let doc = RichDoc::from_markdown(markdown)?;
+    let doc = markdown::parse(markdown)?;
     let source = compose(theme, &emit_typst(&doc));
 
     // `title` e `date` chegam ao tema por `sys.inputs` (strings, nunca código). A data só vem do
@@ -196,7 +190,7 @@ pub fn markdown_to_pdf_with(
 }
 
 struct Emitter<'a> {
-    doc: &'a RichDoc,
+    doc: &'a DocumentIr,
     budget: Budget,
     /// Notas de rodapé cujo corpo já foi expandido: só a 1ª referência de cada nome o expande
     /// (senão `[^a]` repetido milhares de vezes multiplicaria o corpo).
@@ -205,7 +199,7 @@ struct Emitter<'a> {
 
 impl Emitter<'_> {
     /// Blocos separados por linha em branco. `in_footnote` impede notas dentro de notas.
-    fn blocks(&self, blocks: &[RichBlock], in_footnote: bool) -> String {
+    fn blocks(&self, blocks: &[IrBlock], in_footnote: bool) -> String {
         blocks
             .iter()
             .map(|b| self.block(b, in_footnote))
@@ -213,28 +207,28 @@ impl Emitter<'_> {
             .join("\n\n")
     }
 
-    fn block(&self, block: &RichBlock, in_footnote: bool) -> String {
+    fn block(&self, block: &IrBlock, in_footnote: bool) -> String {
         if !self.budget.spend(0) {
             return String::new();
         }
         match block {
-            RichBlock::Heading { level, content } => format!(
+            IrBlock::Heading { level, inlines } => format!(
                 "#heading(level: {})[{}]",
                 (*level).clamp(1, 6),
-                self.inlines(content, in_footnote)
+                self.inlines(inlines, in_footnote)
             ),
-            RichBlock::Paragraph(content) => self.inlines(content, in_footnote),
-            RichBlock::List {
+            IrBlock::Paragraph(content) => self.inlines(content, in_footnote),
+            IrBlock::List {
                 ordered,
                 start,
                 items,
             } => self.list(*ordered, *start, items, in_footnote),
-            RichBlock::Table {
-                aligns,
-                header,
+            IrBlock::Table {
+                alignments,
+                headers,
                 rows,
-            } => self.table(aligns, header, rows, in_footnote),
-            RichBlock::Code { lang, code } => {
+            } => self.table(alignments, headers, rows, in_footnote),
+            IrBlock::CodeBlock { lang, code } => {
                 let code = code.strip_suffix('\n').unwrap_or(code);
                 match lang.as_deref().filter(|l| !l.is_empty()) {
                     Some(lang) => format!(
@@ -245,10 +239,10 @@ impl Emitter<'_> {
                     None => format!("#raw(block: true, {})", string_literal(code)),
                 }
             }
-            RichBlock::Quote(blocks) => {
+            IrBlock::BlockQuote(blocks) => {
                 format!("#kage_quote[\n{}\n]", self.blocks(blocks, in_footnote))
             }
-            RichBlock::Callout {
+            IrBlock::Callout {
                 kind,
                 title,
                 blocks,
@@ -258,11 +252,13 @@ impl Emitter<'_> {
                 string_literal(title),
                 self.blocks(blocks, in_footnote)
             ),
-            RichBlock::Rule => "#line(length: 100%, stroke: 0.6pt + rgb(\"#d1d5db\"))".to_owned(),
+            IrBlock::ThematicBreak => {
+                "#line(length: 100%, stroke: 0.6pt + rgb(\"#d1d5db\"))".to_owned()
+            }
         }
     }
 
-    fn list(&self, ordered: bool, start: usize, items: &[RichItem], in_footnote: bool) -> String {
+    fn list(&self, ordered: bool, start: usize, items: &[ListItem], in_footnote: bool) -> String {
         let mut out = String::new();
         if ordered {
             let _ = write!(out, "#enum(start: {start},");
@@ -287,32 +283,32 @@ impl Emitter<'_> {
 
     fn table(
         &self,
-        aligns: &[ColAlign],
-        header: &[Vec<RichInline>],
-        rows: &[Vec<Vec<RichInline>>],
+        alignments: &[ColumnAlign],
+        headers: &[Vec<IrInline>],
+        rows: &[Vec<Vec<IrInline>>],
         in_footnote: bool,
     ) -> String {
-        let columns = aligns.len();
+        let columns = alignments.len();
         let repeat = |word: &str| vec![word; columns].join(", ");
-        let align = aligns
+        let align = alignments
             .iter()
             .map(|a| match a {
-                ColAlign::Left => "left",
-                ColAlign::Center => "center",
-                ColAlign::Right => "right",
+                ColumnAlign::Left => "left",
+                ColumnAlign::Center => "center",
+                ColumnAlign::Right => "right",
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let cell = |cell: &[RichInline]| format!("[{}]", self.inlines(cell, in_footnote));
+        let cell = |cell: &[IrInline]| format!("[{}]", self.inlines(cell, in_footnote));
         // Cabeçalho em negrito (o tema só o sombreia).
         let head_cell =
-            |cell: &[RichInline]| format!("[#strong[{}]]", self.inlines(cell, in_footnote));
+            |cell: &[IrInline]| format!("[#strong[{}]]", self.inlines(cell, in_footnote));
 
         let mut out = format!(
             "#table(\n  columns: ({},),\n  align: ({},),\n  table.header({}),",
             repeat("auto"),
             align,
-            header
+            headers
                 .iter()
                 .map(|c| head_cell(c))
                 .collect::<Vec<_>>()
@@ -329,28 +325,34 @@ impl Emitter<'_> {
         out
     }
 
-    fn inlines(&self, inlines: &[RichInline], in_footnote: bool) -> String {
+    fn inlines(&self, inlines: &[IrInline], in_footnote: bool) -> String {
         inlines
             .iter()
             .map(|i| self.inline(i, in_footnote))
             .collect()
     }
 
-    fn inline(&self, inline: &RichInline, in_footnote: bool) -> String {
+    fn inline(&self, inline: &IrInline, in_footnote: bool) -> String {
+        let image = match inline {
+            IrInline::Image { alt, .. } => image_label(alt),
+            _ => String::new(),
+        };
         let bytes = match inline {
-            RichInline::Text(t) | RichInline::Code(t) => t.len(),
+            IrInline::Text(t) | IrInline::Code(t) => t.len(),
+            IrInline::Image { .. } => image.len(),
             _ => 0,
         };
         if !self.budget.spend(bytes) {
             return String::new();
         }
         match inline {
-            RichInline::Text(t) => escape_typst_text(t),
-            RichInline::Strong(c) => format!("#strong[{}]", self.inlines(c, in_footnote)),
-            RichInline::Emphasis(c) => format!("#emph[{}]", self.inlines(c, in_footnote)),
-            RichInline::Strike(c) => format!("#strike[{}]", self.inlines(c, in_footnote)),
-            RichInline::Code(code) => format!("#raw({})", string_literal(code)),
-            RichInline::Link { url, content } => match safe_url(url) {
+            IrInline::Text(t) => escape_typst_text(t),
+            IrInline::Image { .. } => escape_typst_text(&image),
+            IrInline::Strong(c) => format!("#strong[{}]", self.inlines(c, in_footnote)),
+            IrInline::Emphasis(c) => format!("#emph[{}]", self.inlines(c, in_footnote)),
+            IrInline::Strikethrough(c) => format!("#strike[{}]", self.inlines(c, in_footnote)),
+            IrInline::Code(code) => format!("#raw({})", string_literal(code)),
+            IrInline::Link { url, content } => match safe_url(url) {
                 Some(url) => format!(
                     "#link({})[{}]",
                     string_literal(url),
@@ -359,9 +361,9 @@ impl Emitter<'_> {
                 // Esquema não permitido: o texto fica, o link não.
                 None => self.inlines(content, in_footnote),
             },
-            RichInline::SoftBreak => " ".to_owned(),
-            RichInline::HardBreak => "#linebreak()".to_owned(),
-            RichInline::Footnote(name) => match self.doc.footnotes.get(name) {
+            IrInline::SoftBreak => " ".to_owned(),
+            IrInline::HardBreak => "#linebreak()".to_owned(),
+            IrInline::FootnoteRef(name) => match self.doc.footnotes.get(name) {
                 Some(body)
                     if !in_footnote && self.seen_footnotes.borrow_mut().insert(name.clone()) =>
                 {
@@ -385,7 +387,7 @@ mod tests {
     use super::*;
 
     fn source(md: &str) -> String {
-        emit_typst(&RichDoc::from_markdown(md).unwrap())
+        emit_typst(&markdown::parse(md).unwrap())
     }
 
     #[test]
@@ -448,7 +450,7 @@ mod tests {
 
     #[test]
     fn emits_each_element_of_the_ir() {
-        let md = "# H1\n\n## H2\n\nTexto **forte**, *ênfase*, ~~riscado~~ e `código`.\n\n1. um\n2. dois\n\n- a\n- b\n\n- [x] feito\n- [ ] aberto\n\n| A | B |\n|:--|--:|\n| 1 | 2 |\n\n> citação\n\n```rust\nfn x() {}\n```\n\n[link](https://x.dev)\n\n---\n\nNota[^n].\n\n[^n]: Rodapé.\n\n> [!WARNING]\n> Cuidado aqui.\n";
+        let md = "# H1\n\n## H2\n\nTexto **forte**, *ênfase*, ~~riscado~~ e `código`.\n\n1. um\n2. dois\n\n- a\n- b\n\n- [x] feito\n- [ ] aberto\n\n| A | B |\n|:--|--:|\n| 1 | 2 |\n\n> citação\n\n```rust\nfn x() {}\n```\n\n[link](https://x.dev)\n\n---\n\nNota[^n].\n\n[^n]: Rodapé.\n\n> [!WARNING]\n> Cuidado aqui.\n\n![logo](https://x.dev/l.png)\n";
         let src = source(md);
         for needle in [
             "#heading(level: 1)[H1]",
@@ -470,6 +472,7 @@ mod tests {
             "#line(length: 100%",
             "#footnote[Rodapé\\.]",
             "#kage_callout(kind: \"warning\", title: \"Atenção\")[",
+            "\\[imagem\\: logo\\]",
         ] {
             assert!(src.contains(needle), "faltou `{needle}` em:\n{src}");
         }

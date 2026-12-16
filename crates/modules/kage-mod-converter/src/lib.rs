@@ -1,14 +1,16 @@
 //! Conversor universal embutido em Rust puro: Markdown -> PDF/DOCX/HTML/TXT e transcrição ->
 //! SRT/VTT.
 //!
-//! Zero dependência de Pandoc, LaTeX, LibreOffice ou Chromium. HTML/TXT saem do `DocumentIr`
-//! (T03); PDF (motor Typst da T04, via [`typst_emit`]) e DOCX ([`docx`]) saem do `RichDoc`, que
-//! guarda a formatação inline, as listas aninhadas e as notas de rodapé que o `DocumentIr` descarta.
+//! Zero dependência de Pandoc, LaTeX, LibreOffice ou Chromium. O Markdown é lido uma única vez
+//! ([`markdown::parse`]) num [`ir::DocumentIr`] estruturado (RFC 04 §3.3.1), e todos os emissores
+//! o consomem: PDF (motor Typst da T04, via [`typst_emit`]), DOCX ([`docx`]) e HTML/TXT
+//! ([`render`]). Os limites contra entrada hostil ficam em [`ir::MAX_DEPTH`] e [`emit`].
 //!
 //! O PDF pode ser compilado no próprio processo ou num worker encerrável, com timeout e limite de
 //! memória ([`pdf::PdfEngine`], [`ConfiguredDocumentConverter`]; T21).
 
 pub mod docx;
+pub mod emit;
 pub mod ir;
 pub mod markdown;
 pub mod pdf;

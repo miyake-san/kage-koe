@@ -1,10 +1,10 @@
-//! Emissor `RichDoc` -> DOCX com `docx-rs` (RFC 04 §3.3.3). Sem rede, sem LibreOffice.
+//! Emissor [`DocumentIr`] -> DOCX com `docx-rs` (RFC 04 §3.3.3). Sem rede, sem LibreOffice.
 //!
 //! O arquivo é um pacote OOXML montado em memória: estilos `Heading1`..`Heading6`, `Code` e
 //! `Quote`; listas com numeração real do Word (marcadores e números reiniciáveis, aninhadas até
 //! 9 níveis); tarefas como `[x]`/`[ ]`; tabelas com borda `#D1D5DB` e cabeçalho `#F3F4F6` em
 //! negrito; hiperlinks clicáveis; notas de rodapé nativas; callouts sombreados; rodapé com título,
-//! data e número de página.
+//! data e número de página. Imagens viram o texto alternativo ([`image_label`]).
 //!
 //! O DOCX é XML, não código: não há nada para "escapar" contra execução, mas o texto é
 //! higienizado ([`clean`]) porque caracteres de controle quebram o XML, e as URLs de hiperlink
@@ -24,11 +24,12 @@ use docx_rs::{
     TableRow, WidthType,
 };
 
-use crate::typst_emit::rich::{
-    is_invisible_format, safe_url, Budget, CalloutKind, ColAlign, EmitLimits, RichBlock, RichDoc,
-    RichInline, RichItem, MAX_DEPTH, TRUNCATION_NOTICE,
+use crate::emit::{is_invisible_format, safe_url, Budget, EmitLimits, TRUNCATION_NOTICE};
+use crate::ir::{
+    image_label, plain_text, CalloutKind, ColumnAlign, DocumentIr, IrBlock, IrInline, ListItem,
+    MAX_DEPTH,
 };
-use crate::ConvertError;
+use crate::{markdown, ConvertError};
 
 const BODY_FONT: &str = "Calibri";
 const MONO_FONT: &str = "Consolas";
@@ -46,15 +47,15 @@ const MAX_LIST_LEVEL: usize = 8;
 /// - [`ConvertError::Parse`] se o Markdown/frontmatter não puder ser lido;
 /// - [`ConvertError::Render`] se o empacotamento do ZIP falhar.
 pub fn markdown_to_docx(markdown: &str) -> Result<Vec<u8>, ConvertError> {
-    let doc = RichDoc::from_markdown(markdown)?;
+    let doc = markdown::parse(markdown)?;
     emit_docx(&doc)
 }
 
-/// Emite o DOCX de um [`RichDoc`].
+/// Emite o DOCX de um [`DocumentIr`].
 ///
 /// # Erros
 /// [`ConvertError::Render`] se o empacotamento do ZIP falhar.
-pub fn emit_docx(doc: &RichDoc) -> Result<Vec<u8>, ConvertError> {
+pub fn emit_docx(doc: &DocumentIr) -> Result<Vec<u8>, ConvertError> {
     emit_docx_with_limits(doc, EmitLimits::default())
 }
 
@@ -63,7 +64,10 @@ pub fn emit_docx(doc: &RichDoc) -> Result<Vec<u8>, ConvertError> {
 ///
 /// # Erros
 /// [`ConvertError::Render`] se o empacotamento do ZIP falhar.
-pub fn emit_docx_with_limits(doc: &RichDoc, limits: EmitLimits) -> Result<Vec<u8>, ConvertError> {
+pub fn emit_docx_with_limits(
+    doc: &DocumentIr,
+    limits: EmitLimits,
+) -> Result<Vec<u8>, ConvertError> {
     let mut builder = Builder::new(doc, limits);
     let mut parts = builder.front_matter();
     parts.extend(builder.blocks(&doc.blocks, &Ctx::default()));
@@ -96,7 +100,7 @@ pub fn emit_docx_with_limits(doc: &RichDoc, limits: EmitLimits) -> Result<Vec<u8
 }
 
 /// Estilos, fontes, metadados e rodapé do pacote.
-fn base_docx(doc: &RichDoc) -> Docx {
+fn base_docx(doc: &DocumentIr) -> Docx {
     let fonts = || {
         RunFonts::new()
             .ascii(BODY_FONT)
@@ -250,7 +254,7 @@ impl Piece {
 }
 
 struct Builder<'a> {
-    doc: &'a RichDoc,
+    doc: &'a DocumentIr,
     numberings: Vec<(AbstractNumbering, Numbering)>,
     bullet: Option<usize>,
     next_numbering: usize,
@@ -260,7 +264,7 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(doc: &'a RichDoc, limits: EmitLimits) -> Self {
+    fn new(doc: &'a DocumentIr, limits: EmitLimits) -> Self {
         Self {
             doc,
             numberings: Vec::new(),
@@ -274,10 +278,7 @@ impl<'a> Builder<'a> {
     /// Título (do frontmatter, se o corpo não abre com `# Título`) e linha de autoria.
     fn front_matter(&self) -> Vec<Part> {
         let mut parts = Vec::new();
-        let body_has_title = matches!(
-            self.doc.blocks.first(),
-            Some(RichBlock::Heading { level: 1, .. })
-        );
+        let body_has_title = self.doc.body_opens_with_title();
         if let Some(title) = self.doc.meta.title.as_deref().filter(|_| !body_has_title) {
             parts.push(Part::para(
                 Paragraph::new()
@@ -309,7 +310,7 @@ impl<'a> Builder<'a> {
         parts
     }
 
-    fn blocks(&mut self, blocks: &[RichBlock], ctx: &Ctx) -> Vec<Part> {
+    fn blocks(&mut self, blocks: &[IrBlock], ctx: &Ctx) -> Vec<Part> {
         let mut out = Vec::new();
         for block in blocks {
             self.block(block, ctx, &mut out);
@@ -320,36 +321,36 @@ impl<'a> Builder<'a> {
     /// Despachante fino: cada tipo de bloco mora num método próprio. A recursão (citações,
     /// callouts, itens de lista) passa por aqui, então o quadro de pilha deste método precisa ser
     /// pequeno (em debug, um `match` grande reserva espaço para todos os braços de uma vez).
-    fn block(&mut self, block: &RichBlock, ctx: &Ctx, out: &mut Vec<Part>) {
+    fn block(&mut self, block: &IrBlock, ctx: &Ctx, out: &mut Vec<Part>) {
         if !self.budget.spend(0) {
             return;
         }
         match block {
-            RichBlock::Heading { level, content } => self.heading(*level, content, ctx, out),
-            RichBlock::Paragraph(content) => self.paragraph(content, ctx, out),
-            RichBlock::List {
+            IrBlock::Heading { level, inlines } => self.heading(*level, inlines, ctx, out),
+            IrBlock::Paragraph(content) => self.paragraph(content, ctx, out),
+            IrBlock::List {
                 ordered,
                 start,
                 items,
             } => self.list(*ordered, *start, items, ctx, out),
-            RichBlock::Table {
-                aligns,
-                header,
+            IrBlock::Table {
+                alignments,
+                headers,
                 rows,
-            } => self.table(aligns, header, rows, ctx, out),
-            RichBlock::Code { code, .. } => self.code(code, ctx, out),
-            RichBlock::Quote(blocks) => self.quote(blocks, ctx, out),
-            RichBlock::Callout {
+            } => self.table(alignments, headers, rows, ctx, out),
+            IrBlock::CodeBlock { code, .. } => self.code(code, ctx, out),
+            IrBlock::BlockQuote(blocks) => self.quote(blocks, ctx, out),
+            IrBlock::Callout {
                 kind,
                 title,
                 blocks,
             } => self.callout(*kind, title, blocks, ctx, out),
-            RichBlock::Rule => rule(out),
+            IrBlock::ThematicBreak => rule(out),
         }
     }
 
     #[inline(never)]
-    fn heading(&mut self, level: u8, content: &[RichInline], ctx: &Ctx, out: &mut Vec<Part>) {
+    fn heading(&mut self, level: u8, content: &[IrInline], ctx: &Ctx, out: &mut Vec<Part>) {
         let style = format!("Heading{}", level.clamp(1, 6));
         let pieces = self.pieces(content, Fmt::default(), ctx, 0);
         out.push(Part::para(fill(
@@ -359,7 +360,7 @@ impl<'a> Builder<'a> {
     }
 
     #[inline(never)]
-    fn paragraph(&mut self, content: &[RichInline], ctx: &Ctx, out: &mut Vec<Part>) {
+    fn paragraph(&mut self, content: &[IrInline], ctx: &Ctx, out: &mut Vec<Part>) {
         let pieces = self.pieces(content, Fmt::default(), ctx, 0);
         out.push(Part::para(self.styled(fill(Paragraph::new(), pieces), ctx)));
     }
@@ -378,7 +379,7 @@ impl<'a> Builder<'a> {
     }
 
     #[inline(never)]
-    fn quote(&mut self, blocks: &[RichBlock], ctx: &Ctx, out: &mut Vec<Part>) {
+    fn quote(&mut self, blocks: &[IrBlock], ctx: &Ctx, out: &mut Vec<Part>) {
         let inner = Ctx {
             quote: ctx.quote + 1,
             ..ctx.clone()
@@ -393,7 +394,7 @@ impl<'a> Builder<'a> {
         &mut self,
         kind: CalloutKind,
         title: &str,
-        blocks: &[RichBlock],
+        blocks: &[IrBlock],
         ctx: &Ctx,
         out: &mut Vec<Part>,
     ) {
@@ -456,7 +457,7 @@ impl<'a> Builder<'a> {
         &mut self,
         ordered: bool,
         start: usize,
-        items: &[RichItem],
+        items: &[ListItem],
         ctx: &Ctx,
         out: &mut Vec<Part>,
     ) {
@@ -494,7 +495,7 @@ impl<'a> Builder<'a> {
             let mut blocks = item.blocks.iter();
             // O primeiro parágrafo do item carrega o marcador; os demais, só o recuo.
             let first = match item.blocks.first() {
-                Some(RichBlock::Paragraph(content)) => {
+                Some(IrBlock::Paragraph(content)) => {
                     blocks.next();
                     self.pieces(content, Fmt::default(), ctx, 0)
                 }
@@ -515,7 +516,7 @@ impl<'a> Builder<'a> {
             }
             out.push(Part::para(p));
 
-            let rest: Vec<RichBlock> = blocks.cloned().collect();
+            let rest: Vec<IrBlock> = blocks.cloned().collect();
             for block in &rest {
                 self.block(block, &inner, out);
             }
@@ -594,9 +595,9 @@ impl<'a> Builder<'a> {
 
     fn table(
         &mut self,
-        aligns: &[ColAlign],
-        header: &[Vec<RichInline>],
-        rows: &[Vec<Vec<RichInline>>],
+        aligns: &[ColumnAlign],
+        header: &[Vec<IrInline>],
+        rows: &[Vec<Vec<IrInline>>],
         ctx: &Ctx,
         out: &mut Vec<Part>,
     ) {
@@ -605,7 +606,7 @@ impl<'a> Builder<'a> {
             for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
                 let text = row
                     .iter()
-                    .map(|cell| clean(&crate::typst_emit::rich::plain_text(cell)))
+                    .map(|cell| clean(&plain_text(cell)))
                     .collect::<Vec<_>>()
                     .join(" | ");
                 out.push(Part::para(
@@ -631,10 +632,10 @@ impl<'a> Builder<'a> {
                         ..Fmt::default()
                     };
                     let pieces = self.pieces(inlines, fmt, ctx, 0);
-                    let align = match aligns.get(c).copied().unwrap_or(ColAlign::Left) {
-                        ColAlign::Left => AlignmentType::Left,
-                        ColAlign::Center => AlignmentType::Center,
-                        ColAlign::Right => AlignmentType::Right,
+                    let align = match aligns.get(c).copied().unwrap_or(ColumnAlign::Left) {
+                        ColumnAlign::Left => AlignmentType::Left,
+                        ColumnAlign::Center => AlignmentType::Center,
+                        ColumnAlign::Right => AlignmentType::Right,
                     };
                     let mut cell = TableCell::new()
                         .width(width, WidthType::Dxa)
@@ -670,30 +671,36 @@ impl<'a> Builder<'a> {
     }
 
     /// Converte inlines em trechos de parágrafo.
-    fn pieces(&mut self, inlines: &[RichInline], fmt: Fmt, ctx: &Ctx, depth: usize) -> Vec<Piece> {
+    fn pieces(&mut self, inlines: &[IrInline], fmt: Fmt, ctx: &Ctx, depth: usize) -> Vec<Piece> {
         let mut out = Vec::new();
         if depth > MAX_DEPTH {
-            let text = clean(&crate::typst_emit::rich::plain_text(inlines));
+            let text = clean(&plain_text(inlines));
             out.push(Piece::run(run(&text, fmt)));
             return out;
         }
         for inline in inlines {
+            let image = match inline {
+                IrInline::Image { alt, .. } => image_label(alt),
+                _ => String::new(),
+            };
             let bytes = match inline {
-                RichInline::Text(t) | RichInline::Code(t) => t.len(),
+                IrInline::Text(t) | IrInline::Code(t) => t.len(),
+                IrInline::Image { .. } => image.len(),
                 _ => 0,
             };
             if !self.budget.spend(bytes) {
                 break;
             }
             match inline {
-                RichInline::Text(t) => out.push(Piece::run(run(&clean(t), fmt))),
-                RichInline::Code(c) => {
+                IrInline::Text(t) => out.push(Piece::run(run(&clean(t), fmt))),
+                IrInline::Image { .. } => out.push(Piece::run(run(&clean(&image), fmt))),
+                IrInline::Code(c) => {
                     out.push(Piece::run(run(&clean(c), Fmt { code: true, ..fmt })))
                 }
-                RichInline::Strong(c) => {
+                IrInline::Strong(c) => {
                     out.extend(self.pieces(c, Fmt { bold: true, ..fmt }, ctx, depth + 1))
                 }
-                RichInline::Emphasis(c) => out.extend(self.pieces(
+                IrInline::Emphasis(c) => out.extend(self.pieces(
                     c,
                     Fmt {
                         italic: true,
@@ -702,7 +709,7 @@ impl<'a> Builder<'a> {
                     ctx,
                     depth + 1,
                 )),
-                RichInline::Strike(c) => out.extend(self.pieces(
+                IrInline::Strikethrough(c) => out.extend(self.pieces(
                     c,
                     Fmt {
                         strike: true,
@@ -711,7 +718,7 @@ impl<'a> Builder<'a> {
                     ctx,
                     depth + 1,
                 )),
-                RichInline::Link { url, content } => match safe_url(url) {
+                IrInline::Link { url, content } => match safe_url(url) {
                     Some(url) => {
                         let inner = self.pieces(content, Fmt { link: true, ..fmt }, ctx, depth + 1);
                         let mut link = Hyperlink::new(clean(url), HyperlinkType::External);
@@ -724,11 +731,13 @@ impl<'a> Builder<'a> {
                     }
                     None => out.extend(self.pieces(content, fmt, ctx, depth + 1)),
                 },
-                RichInline::SoftBreak => out.push(Piece::run(run(" ", fmt))),
-                RichInline::HardBreak => out.push(Piece::run(
+                IrInline::SoftBreak => out.push(Piece::run(run(" ", fmt))),
+                IrInline::HardBreak => out.push(Piece::run(
                     run("", fmt).add_break(docx_rs::BreakType::TextWrapping),
                 )),
-                RichInline::Footnote(name) => out.push(Piece::run(self.footnote(name, ctx, fmt))),
+                IrInline::FootnoteRef(name) => {
+                    out.push(Piece::run(self.footnote(name, ctx, fmt)));
+                }
             }
         }
         out

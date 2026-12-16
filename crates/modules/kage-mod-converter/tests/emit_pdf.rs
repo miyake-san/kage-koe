@@ -1,4 +1,4 @@
-//! Emissor `RichDoc` -> Typst -> PDF (T13, critérios 1, 2 e 3).
+//! Emissor `DocumentIr` -> Typst -> PDF (T13, critérios 1, 2 e 3; IR estruturado desde a T27).
 //!
 //! Os testes compilam o documento com o mesmo `KageTypstWorld` do `render_pdf` e leem o resultado
 //! pelo layout do Typst (`PagedDocument`): o texto que realmente caiu em cada página, a fonte de
@@ -6,8 +6,8 @@
 
 use std::time::Instant;
 
+use kage_mod_converter::markdown;
 use kage_mod_converter::pdf::{compose, KageTypstWorld, EXECUTIVE_CLEAN_TEMPLATE};
-use kage_mod_converter::typst_emit::rich::RichDoc;
 use kage_mod_converter::typst_emit::{emit_typst, markdown_to_pdf, PRELUDE};
 use kage_mod_converter::{ConvertRequest, DocumentConverter, RustDocumentConverter, TargetFormat};
 use typst::layout::{Frame, FrameItem};
@@ -72,7 +72,7 @@ fn collect(frame: &Frame, out: &mut Extracted) {
 }
 
 fn markdown_source(markdown: &str) -> String {
-    let doc = RichDoc::from_markdown(markdown).unwrap();
+    let doc = markdown::parse(markdown).unwrap();
     compose(EXECUTIVE_CLEAN_TEMPLATE, &emit_typst(&doc))
 }
 
@@ -300,7 +300,7 @@ fn violations(source: &str) -> Vec<String> {
 }
 
 fn assert_no_violations(label: &str, markdown: &str) {
-    let source = emit_typst(&RichDoc::from_markdown(markdown).unwrap());
+    let source = emit_typst(&markdown::parse(markdown).unwrap());
     let found = violations(&source);
     assert!(
         found.is_empty(),
@@ -496,7 +496,7 @@ fn footnote_bomb() -> (String, String) {
 fn repeated_footnote_references_expand_the_body_only_once() {
     let (body, markdown) = footnote_bomb();
     let start = Instant::now();
-    let source = emit_typst(&RichDoc::from_markdown(&markdown).unwrap());
+    let source = emit_typst(&markdown::parse(&markdown).unwrap());
     // O corpo aparece uma vez só e a fonte não cresce com o nº de referências.
     assert_eq!(source.matches(body.as_str()).count(), 1);
     assert!(
@@ -518,14 +518,14 @@ fn repeated_footnote_references_expand_the_body_only_once() {
 
 #[test]
 fn global_budget_truncates_with_a_notice_instead_of_unbounded_output() {
+    use kage_mod_converter::emit::EmitLimits;
     use kage_mod_converter::typst_emit::emit_typst_with_limits;
-    use kage_mod_converter::typst_emit::rich::EmitLimits;
 
     let mut markdown = String::new();
     for n in 0..2000 {
         markdown.push_str(&format!("Parágrafo número {n} do documento.\n\n"));
     }
-    let doc = RichDoc::from_markdown(&markdown).unwrap();
+    let doc = markdown::parse(&markdown).unwrap();
     let full = emit_typst(&doc);
     assert!(full.contains("Parágrafo número 1999"));
     assert!(!full.contains("truncado"));

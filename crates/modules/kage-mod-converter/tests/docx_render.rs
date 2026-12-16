@@ -311,13 +311,14 @@ fn repeated_footnote_references_expand_the_body_only_once() {
 #[test]
 fn global_budget_truncates_with_a_notice_instead_of_unbounded_output() {
     use kage_mod_converter::docx::emit_docx_with_limits;
-    use kage_mod_converter::typst_emit::rich::{EmitLimits, RichDoc};
+    use kage_mod_converter::emit::EmitLimits;
+    use kage_mod_converter::markdown;
 
     let mut markdown = String::new();
     for n in 0..2000 {
         markdown.push_str(&format!("Parágrafo número {n} do documento.\n\n"));
     }
-    let doc = RichDoc::from_markdown(&markdown).unwrap();
+    let doc = markdown::parse(&markdown).unwrap();
     let full = emit_docx_with_limits(&doc, EmitLimits::default()).unwrap();
     let full_xml = Package::open(full.clone()).document();
     assert!(visible_text(&full_xml).contains("Parágrafonúmero1999"));
