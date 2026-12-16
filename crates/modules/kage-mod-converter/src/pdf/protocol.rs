@@ -280,17 +280,15 @@ impl RenderRequest {
 /// sempre numa fronteira de caractere).
 #[must_use]
 pub fn encode_error(kind: WorkerErrorKind, message: &str) -> Vec<u8> {
-    let mut end = message.len().min(MAX_ERROR_MESSAGE_BYTES);
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = Vec::with_capacity(1 + end);
+    let message = truncate_on_char_boundary(message, MAX_ERROR_MESSAGE_BYTES);
+    let mut out = Vec::with_capacity(1 + message.len());
     out.push(kind as u8);
-    out.extend_from_slice(&message.as_bytes()[..end]);
+    out.extend_from_slice(message.as_bytes());
     out
 }
 
-/// Lê o payload de [`FrameType::Error`].
+/// Lê o payload de [`FrameType::Error`]. O teto de [`MAX_ERROR_MESSAGE_BYTES`] vale também deste
+/// lado: um worker fora do padrão não faz o chamador carregar (e repassar) uma mensagem enorme.
 ///
 /// # Erros
 /// [`ProtocolError::Malformed`] para payload vazio, classe desconhecida ou UTF-8 inválido.
@@ -300,9 +298,21 @@ pub fn decode_error(payload: &[u8]) -> Result<(WorkerErrorKind, String), Protoco
         .ok_or_else(|| ProtocolError::Malformed("quadro de erro vazio".into()))?;
     let kind = WorkerErrorKind::from_u8(kind)
         .ok_or_else(|| ProtocolError::Malformed(format!("classe de erro desconhecida: {kind}")))?;
-    let message = String::from_utf8(message.to_vec())
+    let message = std::str::from_utf8(message)
         .map_err(|_| ProtocolError::Malformed("mensagem de erro não é UTF-8".into()))?;
-    Ok((kind, message))
+    Ok((
+        kind,
+        truncate_on_char_boundary(message, MAX_ERROR_MESSAGE_BYTES).to_owned(),
+    ))
+}
+
+/// Os primeiros `max` bytes de `text`, recuando até uma fronteira de caractere.
+fn truncate_on_char_boundary(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn put_u32(out: &mut Vec<u8>, value: usize) -> Result<(), ProtocolError> {
@@ -467,6 +477,12 @@ mod tests {
         let long = "é".repeat(MAX_ERROR_MESSAGE_BYTES);
         let (_, message) = decode_error(&encode_error(WorkerErrorKind::Panic, &long)).unwrap();
         assert!(message.len() <= MAX_ERROR_MESSAGE_BYTES);
+        // Lado do chamador: um worker fora do padrão que mande uma mensagem enorme é cortado.
+        let mut oversized = vec![WorkerErrorKind::Panic as u8];
+        oversized.extend("ç".repeat(MAX_ERROR_MESSAGE_BYTES).as_bytes());
+        let (_, message) = decode_error(&oversized).unwrap();
+        assert!(message.len() <= MAX_ERROR_MESSAGE_BYTES && !message.is_empty());
+        assert!(message.chars().all(|c| c == 'ç'));
         assert!(decode_error(&[]).is_err());
         assert!(decode_error(&[42, b'x']).is_err());
     }

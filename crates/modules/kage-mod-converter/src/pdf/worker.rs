@@ -91,7 +91,15 @@ pub fn serve<R: Read, W: Write>(mut input: R, mut output: W) -> Result<u64, Prot
 /// protocolo ou de I/O; [`EXIT_PARENT_GONE`] = o pai morreu no meio de uma compilação.
 pub fn main_stdio() -> ExitCode {
     #[cfg(unix)]
-    spawn_parent_watchdog();
+    {
+        // O vigia compara o pai de agora com o do início. Se o pai já tinha morrido quando o
+        // worker subiu, o "pai do início" já é o `init` e o vigia nunca dispararia.
+        if parent_already_gone(std::os::unix::process::parent_id()) {
+            eprintln!("kage-pdf-worker: o processo pai já terminou; encerrando");
+            return ExitCode::from(EXIT_PARENT_GONE);
+        }
+        spawn_parent_watchdog();
+    }
 
     let stdin = io::stdin().lock();
     let stdout = io::BufWriter::new(io::stdout().lock());
@@ -102,6 +110,14 @@ pub fn main_stdio() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Órfão logo ao subir: reparentado ao `init`/`launchd` (pid 1). No Linux, um *subreaper* pode
+/// adotar o órfão com outro pid; esse caso é coberto pelo `PR_SET_PDEATHSIG` + conferência do
+/// `getppid()` que o supervisor aplica antes do `exec` (ver `isolated`).
+#[cfg(unix)]
+fn parent_already_gone(parent_pid: u32) -> bool {
+    parent_pid == 1
 }
 
 /// Encerra o worker se o processo pai morrer (por exemplo `SIGKILL` no `kage`): sem isso, um
@@ -245,6 +261,13 @@ mod tests {
         let mut output = Vec::new();
         assert_eq!(serve(&[][..], &mut output).unwrap(), 0);
         assert!(output.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_born_orphan_is_detected() {
+        assert!(parent_already_gone(1));
+        assert!(!parent_already_gone(std::os::unix::process::parent_id()));
     }
 
     #[test]

@@ -19,8 +19,10 @@
 //!
 //! O tema (`executive-clean`) vem de [`crate::pdf`], o corpo gerado aqui entra no marcador
 //! `// @kage-body` por [`crate::pdf::compose`] e a compilação roda no `KageTypstWorld` (em
-//! memória, sem rede nem disco). Os limites de tempo e memória do Typst continuam valendo: a
-//! isolação em worker é da T21.
+//! memória, sem rede nem disco). O Typst não limita tempo nem memória: [`markdown_to_pdf`]
+//! compila no próprio processo (testes, benchmarks, conteúdo do próprio app), e
+//! [`markdown_to_pdf_with`] com [`PdfEngine::Isolated`] compila num worker encerrável, com
+//! timeout e limite de memória (é o que o `kage convert` usa).
 
 pub mod rich;
 

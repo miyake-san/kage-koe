@@ -8,14 +8,19 @@
 //!   (no Windows, `TerminateProcess`), é recolhido com `wait` e o chamador recebe
 //!   [`PdfError::Timeout`];
 //! - **limite de memória** ([`PdfWorkerConfig::memory_limit_bytes`], padrão 1 GiB):
-//!   - **Linux:** `setrlimit(RLIMIT_AS)` no filho, entre o `fork` e o `exec`. Uma alocação acima
-//!     do limite falha e o Rust aborta com `memory allocation of N bytes failed`; o supervisor
-//!     reconhece essa mensagem no `stderr` e devolve [`PdfError::MemoryLimit`]. O filho também
-//!     recebe `MALLOC_ARENA_MAX=2`, para as arenas da glibc não gastarem espaço de endereços;
+//!   - **Linux:** `setrlimit(RLIMIT_AS)` no filho, entre o `fork` e o `exec` (limite rígido do
+//!     kernel). Uma alocação acima do limite falha; o supervisor trata como
+//!     [`PdfError::MemoryLimit`] uma morte por `SIGABRT` (o Rust aborta com `memory allocation
+//!     of N bytes failed`) e qualquer pânico, aborto ou erro do worker cuja mensagem fale em
+//!     falha de alocação (`memory allocation of`, `capacity overflow`, `out of memory`…). O
+//!     filho também recebe `MALLOC_ARENA_MAX=2`, para as arenas da glibc não gastarem espaço de
+//!     endereços;
 //!   - **macOS** (onde `RLIMIT_AS` não é aplicado pelo kernel): o supervisor mede a memória do
 //!     filho a cada [`PdfWorkerConfig::poll_interval`] (padrão 50 ms) com `proc_pid_rusage`
 //!     (o maior entre `ri_resident_size`, o RSS, e `ri_phys_footprint`, que inclui a memória
-//!     comprimida) e manda `SIGKILL` acima do limite;
+//!     comprimida) e manda `SIGKILL` acima do limite. **O limite não é rígido:** entre duas
+//!     medições o worker pode passar do teto pelo que conseguir alocar nesse intervalo (nos
+//!     testes, 256 MiB de limite pararam o worker com ~400 MiB medidos);
 //!   - **outros sistemas:** sem limite de memória (só o timeout).
 //! - **falha, pânico ou morte do worker** viram [`PdfError::WorkerFailed`] ou
 //!   [`PdfError::WorkerUnavailable`]; nada disso derruba o chamador.
@@ -29,7 +34,9 @@
 //!
 //! Nenhum filho fica órfão: o supervisor sempre mata e recolhe o worker antes de devolver (também
 //! num pânico do chamador, pelo `Drop` do guarda), e o próprio worker se encerra se o processo
-//! pai desaparecer.
+//! pai desaparecer (vigia do `parent_id()` em todo Unix; no Linux também
+//! `prctl(PR_SET_PDEATHSIG, SIGKILL)`, que vale enquanto a thread que chamou
+//! [`render_pdf_isolated`] existir, e ela fica bloqueada até o fim da compilação).
 
 use std::ffi::OsString;
 use std::io::{BufReader, Read};
@@ -62,8 +69,16 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// interessa num pânico ou aborto).
 const STDERR_TAIL_BYTES: usize = 16 * 1024;
 
-/// Texto com que o Rust aborta quando uma alocação falha (é o que o `RLIMIT_AS` provoca).
-const ALLOC_FAILURE_MARKER: &str = "memory allocation of";
+/// Textos que indicam falta de memória num pânico, aborto ou erro do worker: o aborto padrão do
+/// Rust (`memory allocation of N bytes failed`, que é o que o `RLIMIT_AS` provoca), o pânico de
+/// `try_reserve`/`with_capacity` e mensagens comuns de alocadores.
+const ALLOC_FAILURE_MARKERS: [&str; 5] = [
+    "memory allocation of",
+    "capacity overflow",
+    "out of memory",
+    "failed to allocate",
+    "allocation failed",
+];
 
 /// Como subir e limitar o worker do PDF.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,17 +348,26 @@ fn interpret_reply(
     config: &PdfWorkerConfig,
     pid: u32,
 ) -> Result<Vec<u8>, PdfError> {
+    // Falta de memória sem medição do supervisor: no Linux é o `RLIMIT_AS` que interrompe.
+    let memory_error = || {
+        config
+            .memory_limit_bytes
+            .map(|limit_bytes| PdfError::MemoryLimit {
+                limit_bytes,
+                observed_bytes: None,
+                pid,
+            })
+    };
     let frame = match reply {
         Ok(Some(frame)) => frame,
         // EOF ou quadro truncado: o worker morreu sem responder.
         Ok(None) | Err(ProtocolError::Truncated | ProtocolError::Io(_)) => {
-            if let Some(limit) = config.memory_limit_bytes {
-                if stderr_tail.contains(ALLOC_FAILURE_MARKER) {
-                    return Err(PdfError::MemoryLimit {
-                        limit_bytes: limit,
-                        observed_bytes: None,
-                        pid,
-                    });
+            // No Linux, com `RLIMIT_AS`, o aborto (`SIGABRT`) é a forma normal de a alocação que
+            // estoura o limite terminar o worker, mesmo que o `stderr` não diga nada útil.
+            let aborted_under_rlimit = cfg!(target_os = "linux") && aborted(status);
+            if mentions_allocation_failure(stderr_tail) || aborted_under_rlimit {
+                if let Some(error) = memory_error() {
+                    return Err(error);
                 }
             }
             return Err(PdfError::WorkerFailed(format!(
@@ -368,6 +392,20 @@ fn interpret_reply(
             let (kind, message) = decode_error(&frame.payload).map_err(|e| {
                 PdfError::WorkerFailed(format!("resposta de erro inválida do worker: {e}"))
             })?;
+            // Pânico por falta de memória (em qualquer SO) ou, no Linux, um erro de compilação ou
+            // de exportação vindo de um `try_reserve` que o `RLIMIT_AS` fez falhar.
+            let may_be_memory = match kind {
+                WorkerErrorKind::Panic => true,
+                WorkerErrorKind::Compile | WorkerErrorKind::Export => {
+                    cfg!(target_os = "linux")
+                }
+                WorkerErrorKind::InvalidInput | WorkerErrorKind::BadRequest => false,
+            };
+            if may_be_memory && mentions_allocation_failure(&message) {
+                if let Some(error) = memory_error() {
+                    return Err(error);
+                }
+            }
             Err(match kind {
                 WorkerErrorKind::InvalidInput => PdfError::InvalidInput(message),
                 WorkerErrorKind::Compile => PdfError::Compile(message),
@@ -384,6 +422,26 @@ fn interpret_reply(
             "o worker respondeu com um quadro de pedido".into(),
         )),
     }
+}
+
+/// O texto (stderr ou mensagem de erro do worker) fala em falha de alocação?
+fn mentions_allocation_failure(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ALLOC_FAILURE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// O worker terminou por `SIGABRT` (o `abort` do Rust quando uma alocação falha)?
+#[cfg(unix)]
+fn aborted(status: Option<ExitStatus>) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.and_then(|s| s.signal()) == Some(libc::SIGABRT)
+}
+
+#[cfg(not(unix))]
+fn aborted(_status: Option<ExitStatus>) -> bool {
+    false
 }
 
 fn describe_status(status: Option<ExitStatus>) -> String {
@@ -464,7 +522,9 @@ impl Drop for ChildGuard {
 mod limits {
     use std::process::Command;
 
-    /// Linux: `RLIMIT_AS` = limite (sem passar do teto rígido atual) e `MALLOC_ARENA_MAX=2`.
+    /// Linux: `RLIMIT_AS` = limite (sem passar do teto rígido atual), `MALLOC_ARENA_MAX=2` e
+    /// `PR_SET_PDEATHSIG = SIGKILL` (o kernel mata o worker se o pai morrer), seguido da
+    /// conferência de que o pai não morreu entre o `fork` e o `prctl`.
     /// Unix em geral: `RLIMIT_CORE` = 0 (um aborto por falta de memória não grava um core com o
     /// conteúdo do documento).
     #[cfg(unix)]
@@ -479,11 +539,15 @@ mod limits {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = memory_limit;
+        // Pid deste processo, que será o `getppid()` do filho enquanto este processo viver.
+        #[cfg(target_os = "linux")]
+        let parent_pid = libc::pid_t::try_from(std::process::id()).ok();
 
         // SAFETY: o fecho roda no filho entre `fork` e `exec`, onde só funções seguras para
-        // sinais assíncronos podem ser chamadas. Ele só chama `setrlimit` (async-signal-safe) com
-        // structs na pilha e `io::Error::last_os_error` (lê `errno`, sem alocar); não toca em
-        // locks nem no alocador.
+        // sinais assíncronos podem ser chamadas. Ele só chama `setrlimit`, `prctl` e `getppid`
+        // (async-signal-safe) com structs e valores na pilha, e `io::Error::last_os_error` /
+        // `from_raw_os_error` (só leem ou guardam um número, sem alocar); não toca em locks nem
+        // no alocador.
         unsafe {
             command.pre_exec(move || {
                 let no_core = libc::rlimit {
@@ -492,6 +556,21 @@ mod limits {
                 };
                 if libc::setrlimit(libc::RLIMIT_CORE, &no_core) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // O `prctl` lê o 2º argumento como `unsigned long`: passa o sinal já nesse
+                    // tamanho, não como `int` numa posição variádica.
+                    const PARENT_DEATH_SIGNAL: libc::c_ulong = libc::SIGKILL as libc::c_ulong;
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, PARENT_DEATH_SIGNAL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Se o pai morreu antes do `prctl`, o sinal nunca viria: não sobe o worker.
+                    if let Some(parent) = parent_pid {
+                        if libc::getppid() != parent {
+                            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                        }
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 if let Some(limit) = address_space {
@@ -511,10 +590,12 @@ mod limits {
     #[cfg(not(unix))]
     pub(super) fn apply(_command: &mut Command, _memory_limit: Option<u64>) {}
 
-    /// Não pede mais espaço de endereços do que o teto rígido herdado permite (isso falharia
-    /// com `EPERM` no filho).
+    /// Converte o limite para `rlim_t` (32 bits no Linux de 32 bits: satura no máximo, que lá
+    /// equivale a "sem limite", acima de todo o espaço de endereços) e não pede mais espaço de
+    /// endereços do que o teto rígido herdado permite (isso falharia com `EPERM` no filho).
     #[cfg(target_os = "linux")]
-    fn clamp_to_hard_address_space_limit(limit: u64) -> u64 {
+    fn clamp_to_hard_address_space_limit(limit: u64) -> libc::rlim_t {
+        let limit = libc::rlim_t::try_from(limit).unwrap_or(libc::rlim_t::MAX);
         let mut current = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -618,6 +699,92 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, PdfError::WorkerFailed(_)));
+    }
+
+    fn error_frame(kind: WorkerErrorKind, message: &str) -> Frame {
+        Frame {
+            frame_type: FrameType::Error,
+            payload: super::super::protocol::encode_error(kind, message),
+        }
+    }
+
+    #[test]
+    fn allocation_panic_reply_is_a_memory_error_only_with_a_limit() {
+        let config = PdfWorkerConfig::new("x");
+        for message in [
+            "capacity overflow",
+            "memory allocation of 8 bytes failed",
+            "Out Of Memory",
+        ] {
+            let reply = Ok(Some(error_frame(WorkerErrorKind::Panic, message)));
+            assert!(
+                matches!(
+                    interpret_reply(reply, None, "", &config, 3),
+                    Err(PdfError::MemoryLimit { pid: 3, .. })
+                ),
+                "{message}"
+            );
+        }
+        let other_panic = Ok(Some(error_frame(
+            WorkerErrorKind::Panic,
+            "index out of bounds",
+        )));
+        assert!(matches!(
+            interpret_reply(other_panic, None, "", &config, 3),
+            Err(PdfError::WorkerFailed(_))
+        ));
+        let unlimited = config.with_memory_limit(None);
+        let reply = Ok(Some(error_frame(
+            WorkerErrorKind::Panic,
+            "capacity overflow",
+        )));
+        assert!(matches!(
+            interpret_reply(reply, None, "", &unlimited, 3),
+            Err(PdfError::WorkerFailed(_))
+        ));
+    }
+
+    #[test]
+    fn allocation_compile_error_is_a_memory_error_only_on_linux() {
+        let config = PdfWorkerConfig::new("x");
+        let reply = Ok(Some(error_frame(
+            WorkerErrorKind::Compile,
+            "- memory allocation failed",
+        )));
+        let result = interpret_reply(reply, None, "", &config, 4);
+        if cfg!(target_os = "linux") {
+            assert!(
+                matches!(result, Err(PdfError::MemoryLimit { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(PdfError::Compile(_))), "{result:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_sigabrt_is_a_memory_error_only_on_linux() {
+        use std::os::unix::process::ExitStatusExt;
+        // Estado de espera de um processo morto por sinal: o número do sinal nos bits baixos.
+        let aborted_status = ExitStatus::from_raw(libc::SIGABRT);
+        assert!(aborted(Some(aborted_status)));
+        assert!(!aborted(Some(ExitStatus::from_raw(0))));
+        assert!(!aborted(None));
+
+        let config = PdfWorkerConfig::new("x");
+        let result = interpret_reply(Ok(None), Some(aborted_status), "", &config, 5);
+        if cfg!(target_os = "linux") {
+            assert!(
+                matches!(result, Err(PdfError::MemoryLimit { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(PdfError::WorkerFailed(_))),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
