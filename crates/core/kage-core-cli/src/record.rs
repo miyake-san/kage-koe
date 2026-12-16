@@ -24,18 +24,26 @@ use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::RecordArgs;
 
+/// Transcrição ao vivo montada: o VAD em uso e o backend do Apple Speech de cada canal.
+struct LiveStt {
+    transcription: Transcription,
+    vad_name: &'static str,
+    backends: live::ChannelBackends,
+}
+
 /// Monta a transcrição ao vivo, ou explica por que ela ficou desligada (o áudio grava assim mesmo).
 fn transcription(
     mode: CaptureMode,
     languages: &ChannelLanguages,
     bleed_gate: Option<BleedGateConfig>,
-) -> Result<(Transcription, &'static str), String> {
+) -> Result<LiveStt, String> {
     let channels = recording::channels_for(mode);
-    // Cada idioma usado (mic e, no dual-track, o do sistema) precisa do modelo on-device.
+    // Cada idioma usado (mic e, no dual-track, o do sistema) precisa de um backend pronto.
     live::ensure_speech_ready_for(languages, channels)?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let recognizer = live::apple_sequential_by_channel(languages, channels, true, tx)
-        .map_err(|e| format!("Apple Speech: {e}"))?;
+    let (recognizer, backends) =
+        live::apple_sequential_with_backends(languages, channels, true, tx)
+            .map_err(|e| format!("Apple Speech: {e}"))?;
     let vad = VadConfig::meeting_default();
     let mut vad_name = "";
     let detectors = channels
@@ -47,8 +55,8 @@ fn transcription(
             (ch, detector)
         })
         .collect();
-    Ok((
-        Transcription {
+    Ok(LiveStt {
+        transcription: Transcription {
             recognizer,
             events: rx,
             vad,
@@ -56,7 +64,24 @@ fn transcription(
             bleed_gate,
         },
         vad_name,
-    ))
+        backends,
+    })
+}
+
+/// `{"mic": "analyzer", "remote": "legacy"}` para a saída `--json`.
+fn backends_json(backends: &live::ChannelBackends) -> serde_json::Value {
+    backends
+        .iter()
+        .map(|(ch, b)| {
+            let key = match ch {
+                AudioChannelSource::LocalMic => "mic",
+                AudioChannelSource::SystemAudio => "remote",
+                AudioChannelSource::Mixed => "mixed",
+            };
+            (key.to_string(), serde_json::Value::from(b.as_str()))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// Apaga a linha de status. O flush importa: avisos vão para o stderr, que não tem buffer, e
@@ -171,7 +196,9 @@ pub async fn run(
             }
         }
     };
-    let vad_name = stt.as_ref().map(|(_, name)| *name);
+    let vad_name = stt.as_ref().map(|s| s.vad_name);
+    // Backend do Apple Speech por canal (vazio sem transcrição).
+    let backends = stt.as_ref().map(|s| s.backends.clone()).unwrap_or_default();
 
     let backend_events: BackendEventSink = Arc::new(move |ev: BackendEvent| {
         // Trocas de dispositivo chegam pelo barramento; o resto é diagnóstico.
@@ -209,15 +236,18 @@ pub async fn run(
         bus,
         Box::new(MacProcessTapBackend::new()),
         request,
-        stt.map(|(t, _)| t),
+        stt.map(|s| s.transcription),
         languages.clone(),
     )
     .await?;
 
     if !json {
+        let engine = live::describe_backends(&backends);
         let what = match (mode, vad_name) {
             (_, None) => "só áudio".to_string(),
-            (CaptureMode::MicOnly, Some(vad)) => format!("mic, {}, VAD {vad}", languages.mic),
+            (CaptureMode::MicOnly, Some(vad)) => {
+                format!("mic, {}, {engine}, VAD {vad}", languages.mic)
+            }
             (CaptureMode::MeetingDualTrack, Some(vad)) => {
                 let langs = if languages.mic == languages.remote {
                     languages.mic.clone()
@@ -229,7 +259,7 @@ pub async fn run(
                 } else {
                     "bleed gate desligado"
                 };
-                format!("Você + Remoto, {langs}, VAD {vad}, {gate}")
+                format!("Você + Remoto, {langs}, {engine}, VAD {vad}, {gate}")
             }
         };
         println!(
@@ -292,6 +322,7 @@ pub async fn run(
                 "transcript_json_path": f.transcript_json_path,
                 "segments": outcome.segments_saved,
                 "languages": { "mic": languages.mic, "remote": languages.remote },
+                "stt_backends": (!backends.is_empty()).then(|| backends_json(&backends)),
                 "bleed_gate": outcome.bleed_discarded.map(|n| serde_json::json!({
                     "discarded": n,
                     "ratio_threshold": bleed_gate.map(|g| g.ratio_threshold),

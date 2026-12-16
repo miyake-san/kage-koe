@@ -14,12 +14,6 @@ import Foundation
 import KageMacFFI
 import Speech
 
-/// Erro do Speech para "nenhuma fala reconhecida" (kAFAssistantErrorDomain 1110): não é falha.
-private func isNoSpeechError(_ error: Error) -> Bool {
-    let ns = error as NSError
-    return ns.domain == "kAFAssistantErrorDomain" && (ns.code == 1110 || ns.code == 203)
-}
-
 final class LegacySpeechSession: SpeechUtteranceSession {
     private let recognizer: SFSpeechRecognizer
     private let format: AVAudioFormat
@@ -134,14 +128,11 @@ final class LegacySpeechSession: SpeechUtteranceSession {
         }
         if let error {
             tasks[id] = nil
-            if isNoSpeechError(error) {
-                // Fala sem palavras reconhecíveis: fecha a utterance com texto vazio.
-                emit(id: id, start: startMs, end: startMs, text: "", confidence: -1, isFinal: true,
-                     errorCode: 0, errorText: nil)
-            } else {
-                emit(id: id, start: startMs, end: startMs, text: "", confidence: -1, isFinal: true,
-                     errorCode: Int32((error as NSError).code), errorText: error.localizedDescription)
-            }
+            // Fala sem palavras reconhecíveis sai como `KAGE_SPEECH_ERR_NO_SPEECH` (o Rust fecha a
+            // fala com texto vazio); os outros erros levam o código do reconhecedor.
+            let (code, text) = finalErrorFields(error)
+            emit(id: id, start: startMs, end: startMs, text: "", confidence: -1, isFinal: true,
+                 errorCode: code, errorText: text)
         }
     }
 

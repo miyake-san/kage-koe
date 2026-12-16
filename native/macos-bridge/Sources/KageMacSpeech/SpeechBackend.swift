@@ -31,6 +31,29 @@ final class SpeechSessionBox {
     init(_ impl: SpeechUtteranceSession) { self.impl = impl }
 }
 
+/// "Nenhuma fala reconhecida" no áudio: `kAFAssistantErrorDomain` 1110 ("No speech detected") e 203,
+/// que o `SFSpeechRecognizer` devolve para trechos só com ruído ou silêncio. Não é falha.
+/// (O `SpeechAnalyzer` não tem um código equivalente em `SFSpeechError.Code`; sem fala, o
+/// `results` dele termina sem resultados finais e a fala fecha com texto vazio.)
+func isNoSpeechError(_ error: Error) -> Bool {
+    let ns = error as NSError
+    return ns.domain == "kAFAssistantErrorDomain" && (ns.code == 1110 || ns.code == 203)
+}
+
+/// Código e texto do evento final de uma fala que terminou em erro. Fala vazia vira
+/// `KAGE_SPEECH_ERR_NO_SPEECH`, que o Rust transforma num final vazio; os outros erros levam o
+/// código do reconhecedor e, no texto, o domínio (para o diagnóstico em hardware).
+func finalErrorFields(_ error: Error) -> (code: Int32, text: String) {
+    if isNoSpeechError(error) {
+        return (status(KAGE_SPEECH_ERR_NO_SPEECH), error.localizedDescription)
+    }
+    let ns = error as NSError
+    let raw = Int32(truncatingIfNeeded: ns.code)
+    // 0 seria "sem erro" e -8 seria "fala vazia" para o Rust: nenhum erro real pode virar um deles.
+    let code = (raw == 0 || raw == status(KAGE_SPEECH_ERR_NO_SPEECH)) ? status(KAGE_SPEECH_ERR_INTERNAL) : raw
+    return (code, "\(error.localizedDescription) (\(ns.domain) \(ns.code))")
+}
+
 /// Entrega um evento ao Rust. As strings só valem durante o callback (o Rust copia).
 /// Quem chama deve garantir que a sessão não foi destruída (lock + flag `closed`).
 func emitSpeechEvent(callback: KageSpeechCallbackFn, userData: UnsafeMutableRawPointer?, id: UInt64,

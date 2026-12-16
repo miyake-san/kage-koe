@@ -14,7 +14,10 @@ extern "C" {
 /// v2 (T10): backend `SpeechAnalyzer` (macOS 26) ao lado do `SFSpeechRecognizer`. Mudanças:
 /// `kage_speech_check_locale` e `kage_speech_session_create` recebem o backend concreto; novos
 /// `kage_speech_backend_available` e `kage_speech_install_locale_assets`; novos status -6 e -7.
-#define KAGE_SPEECH_ABI_VERSION 2u
+/// v3 (T22): `KAGE_SPEECH_ERR_NO_SPEECH` (-8) no `error_code` do evento final: áudio sem fala
+/// reconhecível é um final vazio, não uma falha (antes o legado mandava `error_code = 0` e o
+/// analyzer mandava o código cru do erro).
+#define KAGE_SPEECH_ABI_VERSION 3u
 
 /// Motor de reconhecimento concreto. A política "Auto" (preferir o analyzer, cair para o legado)
 /// vive no Rust (`AppleSpeechBackend`), que sonda os dois e passa aqui sempre um valor concreto.
@@ -50,6 +53,10 @@ typedef enum KageSpeechStatus {
     /// Idioma suportado pelo `SpeechAnalyzer`, mas os assets não estão instalados (nunca baixados
     /// implicitamente; ver `kage_speech_install_locale_assets`).
     KAGE_SPEECH_ERR_ASSETS_NOT_INSTALLED = -7,
+    /// Só no `error_code` do evento final: o reconhecedor não achou fala no áudio (ex.:
+    /// `kAFAssistantErrorDomain` 1110, "No speech detected"). Não é falha: o Rust o trata como
+    /// um final vazio, que não entra na transcrição nem conta como erro.
+    KAGE_SPEECH_ERR_NO_SPEECH = -8,
     KAGE_SPEECH_ERR_INTERNAL = -99
 } KageSpeechStatus;
 
@@ -63,7 +70,8 @@ typedef struct KageSpeechEventC {
     /// -1 quando indisponível (parciais não têm confiança).
     float confidence;
     bool is_final;
-    /// 0 = OK. Em erro, `is_final = true` e `text_utf8` vazio.
+    /// 0 = OK. Em erro, `is_final = true` e `text_utf8` vazio. `KAGE_SPEECH_ERR_NO_SPEECH` = áudio
+    /// sem fala (final vazio, não é falha); qualquer outro valor é o código do erro do reconhecedor.
     int32_t error_code;
     const char* error_utf8;
 } KageSpeechEventC;

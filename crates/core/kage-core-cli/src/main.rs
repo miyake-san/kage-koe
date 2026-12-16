@@ -1,7 +1,7 @@
 //! CLI headless do Anel Interno (`kage-core`).
 //!
 //! Escopo restrito ao Core (RFC 07 §1.2.4): `record`, `transcribe`, `sessions`, `search`, `status`,
-//! `doctor`, `models`. Exportações agendadas, resumos, conversão e MCP pertencem à CLI externa `kage`
+//! `doctor`, `models`, `speech` (Apple Speech: estado e assets do `SpeechAnalyzer`). Exportações agendadas, resumos, conversão e MCP pertencem à CLI externa `kage`
 //! (`apps/cli`). `transcribe`/`models` chegam na fatia 4 do Marco 0.
 
 use std::error::Error;
@@ -76,6 +76,56 @@ enum Command {
     },
     /// Gerencia modelos locais (listar, baixar, verificar, remover).
     Models(ModelsArgs),
+    /// Apple Speech: estado dos backends e instalação dos assets do `SpeechAnalyzer` (macOS 26).
+    Speech(SpeechArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct SpeechArgs {
+    #[command(subcommand)]
+    pub action: SpeechActionArgs,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum SpeechActionArgs {
+    /// Mostra a permissão, o estado do idioma no `SpeechAnalyzer` e no `SFSpeechRecognizer` e qual
+    /// backend uma gravação usaria. Só consulta: não pede permissão nem baixa nada.
+    Status {
+        /// Idioma BCP-47 (ex.: pt-BR, en-US).
+        #[arg(value_name = "LOCALE", value_parser = parse_locale)]
+        locale: String,
+    },
+    /// Baixa e instala os assets do `SpeechAnalyzer` para o idioma (pode levar minutos). É o
+    /// único comando que baixa modelos do Apple Speech; já instalado, não faz nada.
+    Install {
+        /// Idioma BCP-47 (ex.: pt-BR, en-US).
+        #[arg(value_name = "LOCALE", value_parser = parse_locale)]
+        locale: String,
+    },
+}
+
+impl SpeechActionArgs {
+    /// Idioma pedido (os dois subcomandos recebem um).
+    pub fn locale(&self) -> &str {
+        match self {
+            Self::Status { locale } | Self::Install { locale } => locale,
+        }
+    }
+}
+
+/// Idioma BCP-47 de forma simples (`pt-BR`, `zh-Hans-CN`, `en_US`): letras, dígitos, `-` e `_`.
+fn parse_locale(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    let valid = !s.is_empty()
+        && s.len() <= 35
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if valid {
+        Ok(s.to_string())
+    } else {
+        Err(format!("`{s}` não é um idioma BCP-47 (ex.: pt-BR, en-US)"))
+    }
 }
 
 #[derive(Args, Debug)]
@@ -183,10 +233,15 @@ pub struct RecordArgs {
 }
 
 impl Command {
-    /// Comandos que pedem permissões do TCC (microfone, áudio do sistema, fala).
+    /// Comandos que pedem (ou consultam) permissões do TCC (microfone, áudio do sistema, fala). O
+    /// `speech` só consulta, mas o status da permissão é o do processo responsável: sem o
+    /// relançamento, ele leria o do terminal.
     fn needs_tcc(&self) -> bool {
         cfg!(all(target_os = "macos", feature = "macos-live"))
-            && matches!(self, Self::Record(_) | Self::Transcribe { .. })
+            && matches!(
+                self,
+                Self::Record(_) | Self::Transcribe { .. } | Self::Speech(_)
+            )
     }
 
     /// Nome do comando para o log: nunca os argumentos (termos de busca, títulos, caminhos).
@@ -199,6 +254,7 @@ impl Command {
             Self::Record(_) => "record",
             Self::Transcribe { .. } => "transcribe",
             Self::Models(_) => "models",
+            Self::Speech(_) => "speech",
         }
     }
 }
@@ -280,6 +336,17 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
                 ModelsActionArgs::Remove { id } => models::ModelsAction::Remove { id },
             };
             models::run(paths, action, cli.json).await?;
+        }
+        #[cfg(all(target_os = "macos", feature = "macos-live"))]
+        Command::Speech(args) => run_speech(args.action, cli.json).await?,
+        #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+        Command::Speech(args) => {
+            return Err(format!(
+                "{}: este kage-core foi compilado sem Apple Speech; no macOS, use \
+                 `cargo build -p kage-core-cli --features macos-live`",
+                args.action.locale()
+            )
+            .into())
         }
         #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
         Command::Transcribe { .. } => {
@@ -391,6 +458,69 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
                     h.snippet.split_whitespace().collect::<Vec<_>>().join(" "),
                     h.dir_path.display()
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `kage-core speech status|install <locale>` (Apple Speech; só no macOS com `macos-live`).
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+async fn run_speech(action: SpeechActionArgs, json: bool) -> Result<(), Box<dyn Error>> {
+    use kage_core_cli::live::{self, SpeechStatus};
+
+    fn status_json(s: &SpeechStatus) -> serde_json::Value {
+        serde_json::json!({
+            "locale": s.locale,
+            "authorization": format!("{:?}", s.authorization),
+            "backend_env": s.requested.as_str(),
+            "analyzer_available": s.probe.analyzer_available,
+            "analyzer": format!("{:?}", s.probe.analyzer),
+            "legacy": format!("{:?}", s.probe.legacy),
+            "in_use": s.decision.ok().map(|b| b.as_str()),
+            "ready": s.is_ready(),
+            "reason": s.decision.err().map(|r| format!("{r:?}")),
+        })
+    }
+
+    // As consultas e o download bloqueiam (a ponte espera o Swift): fora das threads do runtime.
+    let query = |locale: String| async move {
+        tokio::task::spawn_blocking(move || SpeechStatus::query(&locale))
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let locale = action.locale().to_string();
+    match action {
+        SpeechActionArgs::Status { .. } => {
+            let status = query(locale).await?;
+            if json {
+                return print_json(&status_json(&status));
+            }
+            for line in status.lines() {
+                println!("{line}");
+            }
+        }
+        SpeechActionArgs::Install { .. } => {
+            if !json {
+                println!(
+                    "Instalando os assets do SpeechAnalyzer para {locale} (pode baixar centenas \
+                     de MB e levar minutos)…"
+                );
+            }
+            let target = locale.clone();
+            tokio::task::spawn_blocking(move || live::install_speech_assets(&target))
+                .await
+                .map_err(|e| e.to_string())??;
+            let status = query(locale).await?;
+            if json {
+                return print_json(&serde_json::json!({
+                    "installed": true,
+                    "status": status_json(&status),
+                }));
+            }
+            println!("✓ assets instalados");
+            for line in status.lines() {
+                println!("{line}");
             }
         }
     }
@@ -558,6 +688,14 @@ mod tests {
         }
     }
 
+    fn speech(args: &[&str]) -> Result<SpeechActionArgs, clap::Error> {
+        let argv = ["kage-core", "speech"].iter().chain(args);
+        match Cli::try_parse_from(argv)?.command {
+            Command::Speech(a) => Ok(a.action),
+            _ => unreachable!("subcomando speech"),
+        }
+    }
+
     #[test]
     fn transcribe_session_takes_the_file_options_but_not_the_file() {
         let (path, a) = try_transcribe(&[
@@ -603,6 +741,59 @@ mod tests {
             let err = try_transcribe(&argv).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{extra:?}: {err}");
         }
+    }
+
+    #[test]
+    fn speech_install_and_status_take_a_locale() {
+        assert_eq!(
+            speech(&["install", "pt-BR"]).unwrap(),
+            SpeechActionArgs::Install {
+                locale: "pt-BR".into()
+            }
+        );
+        assert_eq!(
+            speech(&["status", "en-US"]).unwrap(),
+            SpeechActionArgs::Status {
+                locale: "en-US".into()
+            }
+        );
+        assert_eq!(
+            speech(&["status", "zh-Hans-CN"]).unwrap().locale(),
+            "zh-Hans-CN"
+        );
+        assert_eq!(speech(&["install", " ja_JP "]).unwrap().locale(), "ja_JP");
+        let cli =
+            Cli::try_parse_from(["kage-core", "--json", "speech", "status", "pt-BR"]).unwrap();
+        assert!(cli.json, "--json vale no speech");
+        assert_eq!(cli.command.log_name(), "speech", "o log não leva o idioma");
+    }
+
+    #[test]
+    fn speech_rejects_missing_or_invalid_locales_and_unknown_actions() {
+        for bad in [
+            &["install"][..],
+            &["status"],
+            &[],
+            &["install", ""],
+            &["install", "pt BR"],
+            &["status", "../etc"],
+            &["install", "-x"],
+            &["status", "1pt"],
+            &["download", "pt-BR"],
+        ] {
+            assert!(speech(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_locale(&"a".repeat(36)).is_err(), "teto de tamanho");
+    }
+
+    #[test]
+    fn speech_commands_relaunch_for_tcc_only_with_apple_speech() {
+        let cli = Cli::try_parse_from(["kage-core", "speech", "status", "pt-BR"]).unwrap();
+        assert_eq!(
+            cli.command.needs_tcc(),
+            cfg!(all(target_os = "macos", feature = "macos-live")),
+            "o status da permissão é o do processo responsável"
+        );
     }
 
     #[test]

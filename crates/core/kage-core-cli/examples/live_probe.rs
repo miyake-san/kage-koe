@@ -6,6 +6,8 @@
 //! - Mostra a legenda parcial (`  Você: …`) enquanto a pessoa fala, quando o reconhecedor está livre,
 //!   e imprime cada frase como `[mm:ss] Você: …` (microfone) ou `[mm:ss] Remoto: …` (sistema) logo
 //!   depois do fim dela.
+//! - Mostra o motor em uso (`SpeechAnalyzer` ou `SFSpeechRecognizer`, por canal se diferirem); a
+//!   escolha segue `KAGE_APPLE_SPEECH_BACKEND` (`auto`, `analyzer` ou `legacy`).
 //! - Uma tarefa por vez no reconhecedor (`SequentialRecognizer`, "ao vivo quando livre"): o
 //!   SFSpeechRecognizer cancelava tarefas concorrentes (erro 301); a fala sobreposta espera a vez.
 //! - Grava `audio.wav` (esquerda = mic, direita = sistema) e `transcript.txt` numa pasta
@@ -24,6 +26,7 @@ use kage_core_audio::{
 };
 use kage_core_bus::{AudioChannelSource, CaptureMode, SessionId};
 use kage_core_cli::live::{self, AnyVad};
+use kage_core_cli::recording::ChannelLanguages;
 use kage_core_stt::{SequentialRecognizer, SttStreamEvent};
 use kage_core_vad::{SegmentEvent, SpeechSegmenter, VadConfig};
 
@@ -161,10 +164,17 @@ fn main() {
         AudioChannelSource::LocalMic,
         AudioChannelSource::SystemAudio,
     ];
-    let recognizer = Arc::new(
-        live::apple_sequential(&locale, &channels, true, tx)
-            .unwrap_or_else(|e| panic!("Apple Speech: {e}")),
-    );
+    // O backend (`SpeechAnalyzer` ou `SFSpeechRecognizer`) depende de KAGE_APPLE_SPEECH_BACKEND,
+    // do macOS e dos assets instalados; cada canal informa o que realmente abriu.
+    let (recognizer, backends) = live::apple_sequential_with_backends(
+        &ChannelLanguages::uniform(locale.as_str()),
+        &channels,
+        true,
+        tx,
+    )
+    .unwrap_or_else(|e| panic!("Apple Speech: {e}"));
+    let engine = live::describe_backends(&backends);
+    let recognizer = Arc::new(recognizer);
     let (mic_vad, vad_name) = live::make_vad(&config);
     let (sys_vad, _) = live::make_vad(&config);
     let levels = Arc::new(Mutex::new(Levels::default()));
@@ -218,7 +228,7 @@ fn main() {
         )
         .expect("falha ao iniciar a captura");
 
-    println!("Transcrevendo ao vivo por {secs}s ({locale}, VAD: {vad_name}, ao vivo quando livre). Fale e toque algum áudio…\n");
+    println!("Transcrevendo ao vivo por {secs}s ({locale}, {engine}, VAD: {vad_name}, ao vivo quando livre). Fale e toque algum áudio…\n");
     let (mut finals, mut errors) = (Vec::new(), 0u64);
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
@@ -253,6 +263,7 @@ fn main() {
         stats.timeouts,
         stats.provider_errors.max(errors)
     );
+    println!("  motor: {engine}");
     println!(
         "  nível máximo: Você {} · Remoto {}",
         fmt_level(l.mic_peak_db),

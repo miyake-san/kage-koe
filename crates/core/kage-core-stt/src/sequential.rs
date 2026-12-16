@@ -767,6 +767,125 @@ mod tests {
         );
     }
 
+    /// Sessão cuja finalização falha, como o `finalizeAndFinishThroughEndOfInput` do
+    /// `SpeechAnalyzer`: de forma assíncrona (final com erro) ou síncrona (`end_utterance` com
+    /// `Err`). Conta as liberações: no `AppleSpeechSession`, o `Drop` chama o `destroy` nativo,
+    /// que solta o analyzer de cada fala ainda aberta.
+    struct FailingFinalizeSession {
+        channel: AudioChannelSource,
+        tx: Sender<SttStreamEvent>,
+        current: Option<(u64, u64)>,
+        sync_failure: bool,
+        released: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StreamingSttSession for FailingFinalizeSession {
+        fn provider_id(&self) -> &'static str {
+            "failing-finalize"
+        }
+        fn begin_utterance(&mut self, id: u64, start_ms: u64) -> Result<(), ProviderFailure> {
+            self.current = Some((id, start_ms));
+            Ok(())
+        }
+        fn push_audio(&mut self, _: &[f32]) -> Result<(), ProviderFailure> {
+            Ok(())
+        }
+        fn end_utterance(&mut self) -> Result<(), ProviderFailure> {
+            let (id, start) = self.current.take().expect("fala aberta");
+            if self.sync_failure {
+                return Err(ProviderFailure::Transient("finalização falhou".into()));
+            }
+            let _ = self.tx.send(SttStreamEvent {
+                channel: self.channel,
+                utterance_id: id,
+                start_ms: start,
+                end_ms: start,
+                text: "[erro -99: finalização falhou]".into(),
+                is_final: true,
+                confidence: None,
+                provider: "failing-finalize".into(),
+            });
+            Ok(())
+        }
+    }
+
+    impl Drop for FailingFinalizeSession {
+        fn drop(&mut self) {
+            self.released
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn failed_finalization_releases_the_sessions_without_stalling_the_queue() {
+        let (res_tx, res_rx) = channel();
+        let (out_tx, out_rx) = channel();
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (mic, sys) = (
+            AudioChannelSource::LocalMic,
+            AudioChannelSource::SystemAudio,
+        );
+        let sessions = HashMap::from([
+            (
+                mic,
+                FailingFinalizeSession {
+                    channel: mic,
+                    tx: res_tx.clone(),
+                    current: None,
+                    sync_failure: false,
+                    released: Arc::clone(&released),
+                },
+            ),
+            (
+                sys,
+                FailingFinalizeSession {
+                    channel: sys,
+                    tx: res_tx.clone(),
+                    current: None,
+                    sync_failure: true,
+                    released: Arc::clone(&released),
+                },
+            ),
+        ]);
+        // Prazo longo: se a fila esperasse por um final que nunca vem, o teste estouraria o tempo.
+        let recognizer = SequentialRecognizer::spawn_with_grace(
+            sessions,
+            res_rx,
+            out_tx,
+            Duration::from_secs(30),
+        );
+        let started = Instant::now();
+        recognizer.begin(mic, 0, vec![0.1; 1_600]);
+        recognizer.end(chunk(mic, 0, 100));
+        recognizer.submit(chunk(sys, 200, 100));
+        let stats = recognizer.finish();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a falha não trava a fila"
+        );
+        assert_eq!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "as duas sessões são liberadas no fim, mesmo com a finalização falhando"
+        );
+        // Mic: ao vivo falha, é refeito inteiro uma vez e falha de novo. Sistema: falha síncrona.
+        assert_eq!(
+            stats,
+            SequentialStats {
+                submitted: 3,
+                finals: 0,
+                timeouts: 0,
+                provider_errors: 3,
+                live: 1,
+            }
+        );
+        assert!(
+            out_rx.try_iter().all(|e| e.is_error()),
+            "nenhum erro vira texto de transcrição"
+        );
+    }
+
     #[test]
     fn failed_live_utterance_is_recognized_again_whole() {
         let (res_tx, res_rx) = channel();

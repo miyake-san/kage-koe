@@ -261,14 +261,27 @@ final class AnalyzerSpeechSession: SpeechUtteranceSession {
         running.removeAll()
         current = nil
         lock.unlock()
-        for utterance in pending {
-            utterance.input.finish()
-            utterance.resultsTask?.cancel()
-            Task { await utterance.analyzer.cancelAndFinishNow() }
-        }
+        // Com `closed`, nada mais toca nestas falas (`handle`/`finish` saem cedo).
+        pending.forEach(Self.teardown)
     }
 
     // MARK: Internos
+
+    /// Libera uma fala que não vai produzir mais nada (erro, cancelamento ou `destroy`): fecha a
+    /// entrada, cancela a tarefa do `results` e o próprio `SpeechAnalyzer`. Idempotente.
+    ///
+    /// Sem isto, uma finalização que falha deixava o analyzer, o transcriber (com o modelo) e a
+    /// tarefa do `results` vivos até o fim do processo: o `results` nunca terminava e o ciclo
+    /// `Utterance → resultsTask → closure → Utterance` não se desfazia.
+    /// Chame com o `lock` da sessão, ou depois que nenhum outro caminho puder tocar na fala.
+    private static func teardown(_ utterance: Utterance) {
+        utterance.input.finish()
+        let task = utterance.resultsTask
+        utterance.resultsTask = nil
+        task?.cancel()
+        let analyzer = utterance.analyzer
+        Task { await analyzer.cancelAndFinishNow() }
+    }
 
     /// Fecha a entrada da fala e pede a finalização; o evento final sai quando o `results` termina.
     /// Pode ser chamado com ou sem `lock` (não toca no estado protegido).
@@ -278,7 +291,13 @@ final class AnalyzerSpeechSession: SpeechUtteranceSession {
             do {
                 try await utterance.analyzer.finalizeAndFinishThroughEndOfInput()
             } catch {
-                self?.finish(utterance, error: error)
+                if let self {
+                    // Emite o final com erro (o Rust refaz a fala) e libera o analyzer.
+                    self.finish(utterance, error: error)
+                } else {
+                    // Sessão já destruída: ninguém mais toca nesta fala.
+                    Self.teardown(utterance)
+                }
             }
         }
     }
@@ -335,7 +354,7 @@ final class AnalyzerSpeechSession: SpeechUtteranceSession {
                         text: body, confidence: -1, isFinal: false, errorCode: 0, errorText: nil)
     }
 
-    /// Emite o ÚNICO evento final da fala (texto acumulado, ou erro).
+    /// Emite o ÚNICO evento final da fala (texto acumulado, ou erro). Em erro, libera o analyzer.
     private func finish(_ utterance: Utterance, error: Error?) {
         lock.lock()
         defer { lock.unlock() }
@@ -345,14 +364,18 @@ final class AnalyzerSpeechSession: SpeechUtteranceSession {
         if current === utterance { current = nil }
 
         if let error {
+            // A fala não termina mais sozinha: solta analyzer, transcriber e a tarefa do `results`.
+            Self.teardown(utterance)
             if error is CancellationError { return }
-            let code = Int32((error as NSError).code)
+            // Sem fala reconhecível vira `KAGE_SPEECH_ERR_NO_SPEECH` (final vazio no Rust).
+            let (code, text) = finalErrorFields(error)
             emitSpeechEvent(callback: callback, userData: userData, id: utterance.id, start: utterance.startMs,
                             end: utterance.startMs, text: "", confidence: -1, isFinal: true,
-                            errorCode: code == 0 ? Int32(status(KAGE_SPEECH_ERR_INTERNAL)) : code,
-                            errorText: error.localizedDescription)
+                            errorCode: code, errorText: text)
             return
         }
+        // Caminho normal: o `results` terminou; a tarefa acaba sozinha e o ciclo se desfaz.
+        utterance.resultsTask = nil
         let first = utterance.firstStart ?? 0
         let confidence: Float = utterance.confidenceCount > 0
             ? Float(utterance.confidenceSum / Double(utterance.confidenceCount))

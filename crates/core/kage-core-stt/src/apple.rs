@@ -15,7 +15,13 @@
 //!
 //! # Assets
 //! Nada é baixado implicitamente. Com o idioma do analyzer ausente, a sessão falha com uma
-//! mensagem que diz como instalar ([`install_locale_assets`], explícito) e o `Auto` usa o legado.
+//! mensagem que diz como instalar ([`install_locale_assets`], explícito; na CLI,
+//! `kage-core speech install <locale>`) e o `Auto` usa o legado.
+//!
+//! # Fala vazia
+//! Áudio sem fala reconhecível (`kAFAssistantErrorDomain` 1110 no legado) chega da ponte como
+//! `KAGE_SPEECH_ERR_NO_SPEECH` e vira um final com texto vazio ([`event_text`]): não conta como
+//! erro do provedor e não entra na transcrição.
 //!
 //! # Uma tarefa de reconhecimento por processo
 //! Vale para o legado (hardware, 2026-12-07: a segunda tarefa cancela a primeira, `erro 301`). Para
@@ -37,9 +43,20 @@ use crate::streaming::{StreamingSttSession, SttStreamEvent};
 pub const PROVIDER_ID: &str = "apple_speech";
 /// Deve coincidir com `KAGE_SPEECH_ABI_VERSION` em `kage_speech_types.h`.
 /// v2 (T10): backend `SpeechAnalyzer`; `check_locale`/`session_create` recebem o backend concreto.
-pub const EXPECTED_SPEECH_ABI_VERSION: u32 = 2;
+/// v3 (T22): `KAGE_SPEECH_ERR_NO_SPEECH` no evento final (fala vazia).
+pub const EXPECTED_SPEECH_ABI_VERSION: u32 = 3;
 /// Variável de ambiente que sobrescreve o backend padrão (`auto`, `analyzer`, `legacy`).
 pub const BACKEND_ENV_VAR: &str = "KAGE_APPLE_SPEECH_BACKEND";
+
+/// Comando da CLI que instala os assets do `SpeechAnalyzer` para `locale` (download explícito).
+pub fn install_command(locale: &str) -> String {
+    format!("kage-core speech install {locale}")
+}
+
+/// Comando da CLI que mostra o estado dos dois backends para `locale` (só consulta).
+pub fn status_command(locale: &str) -> String {
+    format!("kage-core speech status {locale}")
+}
 
 const KAGE_SPEECH_OK: i32 = 0;
 const KAGE_SPEECH_ERR_INVALID_ARG: i32 = -1;
@@ -49,6 +66,7 @@ const KAGE_SPEECH_ERR_ON_DEVICE_UNAVAILABLE: i32 = -4;
 const KAGE_SPEECH_ERR_NO_UTTERANCE: i32 = -5;
 const KAGE_SPEECH_ERR_BACKEND_UNAVAILABLE: i32 = -6;
 const KAGE_SPEECH_ERR_ASSETS_NOT_INSTALLED: i32 = -7;
+const KAGE_SPEECH_ERR_NO_SPEECH: i32 = -8;
 const KAGE_SPEECH_BACKEND_ANALYZER: i32 = 1;
 const KAGE_SPEECH_BACKEND_LEGACY: i32 = 2;
 
@@ -211,6 +229,51 @@ impl ResolvedBackend {
             Self::Legacy => "legacy",
         }
     }
+
+    /// Nome do motor da Apple, para mostrar ao usuário (`SpeechAnalyzer` ou `SFSpeechRecognizer`).
+    pub fn engine_name(self) -> &'static str {
+        match self {
+            Self::Analyzer => "SpeechAnalyzer",
+            Self::Legacy => "SFSpeechRecognizer",
+        }
+    }
+}
+
+/// Por que nenhum backend atende o idioma: a forma pública do `Err` de [`resolve_backend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotReady {
+    /// Permissão de Reconhecimento de Fala negada ou ainda não pedida.
+    Permission,
+    /// `SpeechAnalyzer`: os assets do idioma não estão instalados (nada é baixado sozinho;
+    /// [`install_command`]).
+    AnalyzerAssetsMissing,
+    /// `SFSpeechRecognizer`: o modelo on-device do idioma não está instalado (Ajustes › Teclado ›
+    /// Ditado).
+    OnDeviceModelMissing,
+    /// `SpeechAnalyzer` pedido num macOS sem ele (antes do 26).
+    AnalyzerUnavailable,
+    /// Nenhum backend suporta o idioma.
+    UnsupportedLocale,
+}
+
+impl NotReady {
+    fn from_code(code: i32) -> Self {
+        match code {
+            KAGE_SPEECH_ERR_TCC => Self::Permission,
+            KAGE_SPEECH_ERR_ASSETS_NOT_INSTALLED => Self::AnalyzerAssetsMissing,
+            KAGE_SPEECH_ERR_ON_DEVICE_UNAVAILABLE => Self::OnDeviceModelMissing,
+            KAGE_SPEECH_ERR_BACKEND_UNAVAILABLE => Self::AnalyzerUnavailable,
+            _ => Self::UnsupportedLocale,
+        }
+    }
+}
+
+/// [`resolve_backend`] com o motivo em forma pública (para mensagens de CLI e `speech status`).
+pub fn diagnose(
+    requested: AppleSpeechBackend,
+    probe: &BackendProbe,
+) -> Result<ResolvedBackend, NotReady> {
+    resolve_backend(requested, probe).map_err(NotReady::from_code)
 }
 
 /// O que cada backend responde para um idioma (resultado das sondagens da ponte).
@@ -367,13 +430,23 @@ fn probe(locale: &CStr, requested: AppleSpeechBackend) -> BackendProbe {
     }
 }
 
+/// Estado de cada backend para `locale` (os que `requested` usaria; `Auto` sonda os dois). Só
+/// consulta: nunca baixa assets nem pede permissão. Combine com [`diagnose`].
+pub fn probe_locale(locale: &str, requested: AppleSpeechBackend) -> BackendProbe {
+    match CString::new(locale) {
+        Ok(c) => probe(&c, requested),
+        Err(_) => BackendProbe {
+            analyzer_available: requested != AppleSpeechBackend::Legacy && analyzer_available(),
+            analyzer: LocaleStatus::Unsupported,
+            legacy: LocaleStatus::Unsupported,
+        },
+    }
+}
+
 /// Disponibilidade do idioma para `backend`, já aplicando a política (`Auto` = "algum backend
 /// serve"). Só consulta: não pede permissão nem baixa nada.
 pub fn check_locale_with(locale: &str, backend: AppleSpeechBackend) -> LocaleStatus {
-    let Ok(c) = CString::new(locale) else {
-        return LocaleStatus::Unsupported;
-    };
-    effective_status(backend, &probe(&c, backend))
+    effective_status(backend, &probe_locale(locale, backend))
 }
 
 /// Como [`check_locale_with`] usando `KAGE_APPLE_SPEECH_BACKEND` (valor inválido vale `Auto` aqui;
@@ -401,6 +474,19 @@ struct CallbackCtx {
     channel: AudioChannelSource,
 }
 
+/// Texto de um evento da ponte a partir do `error_code`:
+/// - `0`: o texto reconhecido;
+/// - `KAGE_SPEECH_ERR_NO_SPEECH` (áudio sem fala): texto vazio. É um final vazio, não um erro: não
+///   passa em [`SttStreamEvent::is_error`] e o `transcript.txt` descarta finais vazios;
+/// - outro código: `[erro N: …]` (o formato que [`SttStreamEvent::is_error`] reconhece).
+fn event_text(error_code: i32, text: String, error_text: impl FnOnce() -> String) -> String {
+    match error_code {
+        0 => text,
+        KAGE_SPEECH_ERR_NO_SPEECH => String::new(),
+        code => format!("[erro {code}: {}]", error_text()),
+    }
+}
+
 unsafe extern "C" fn on_event(user_data: *mut c_void, event: *const KageSpeechEventC) {
     if user_data.is_null() || event.is_null() {
         return;
@@ -417,10 +503,7 @@ unsafe extern "C" fn on_event(user_data: *mut c_void, event: *const KageSpeechEv
             unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
         }
     };
-    let mut body = text(ev.text_utf8);
-    if ev.error_code != 0 {
-        body = format!("[erro {}: {}]", ev.error_code, text(ev.error_utf8));
-    }
+    let body = event_text(ev.error_code, text(ev.text_utf8), || text(ev.error_utf8));
     let _ = ctx.tx.send(SttStreamEvent {
         channel: ctx.channel,
         utterance_id: ev.utterance_id,
@@ -471,9 +554,10 @@ fn failure_for_locale(code: i32, locale: &str) -> ProviderFailure {
     }
     ProviderFailure::InvalidRequest(format!(
         "{context}: os assets do SpeechAnalyzer para este idioma não estão instalados e nada é \
-         baixado automaticamente. Instale com \
-         `kage_core_stt::apple::install_locale_assets(\"{locale}\")` (download explícito), ou use \
-         {BACKEND_ENV_VAR}=legacy (SFSpeechRecognizer: Ajustes › Teclado › Ditado)"
+         baixado automaticamente. Instale com `{}` (download explícito; na API, \
+         `kage_core_stt::apple::install_locale_assets(\"{locale}\")`), ou use \
+         {BACKEND_ENV_VAR}=legacy (SFSpeechRecognizer: Ajustes › Teclado › Ditado)",
+        install_command(locale)
     ))
 }
 
@@ -693,6 +777,7 @@ mod tests {
                 "KAGE_SPEECH_ERR_ASSETS_NOT_INSTALLED",
                 KAGE_SPEECH_ERR_ASSETS_NOT_INSTALLED,
             ),
+            ("KAGE_SPEECH_ERR_NO_SPEECH", KAGE_SPEECH_ERR_NO_SPEECH),
             ("KAGE_SPEECH_BACKEND_ANALYZER", KAGE_SPEECH_BACKEND_ANALYZER),
             ("KAGE_SPEECH_BACKEND_LEGACY", KAGE_SPEECH_BACKEND_LEGACY),
             ("KAGE_SPEECH_LOCALE_NEEDS_DOWNLOAD", 1),
@@ -906,10 +991,115 @@ mod tests {
             panic!("esperava InvalidRequest, veio {err:?}");
         };
         assert!(msg.contains("install_locale_assets(\"pt-BR\")"), "{msg}");
+        assert!(msg.contains("kage-core speech install pt-BR"), "{msg}");
         assert!(msg.contains("nada é baixado automaticamente"), "{msg}");
         assert!(msg.contains(BACKEND_ENV_VAR), "{msg}");
         let old_os = failure_for_locale(KAGE_SPEECH_ERR_BACKEND_UNAVAILABLE, "pt-BR");
         assert!(matches!(old_os, ProviderFailure::InvalidRequest(m) if m.contains("macOS 26")));
+    }
+
+    /// Entrega um evento à ponte Rust como a Swift faria e devolve o que chega ao canal.
+    fn deliver(error_code: i32, text: &CStr, error_text: &CStr) -> SttStreamEvent {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = CallbackCtx {
+            tx,
+            channel: AudioChannelSource::SystemAudio,
+        };
+        let event = KageSpeechEventC {
+            utterance_id: 7,
+            start_ms: 1_000,
+            end_ms: 1_000,
+            text_utf8: text.as_ptr(),
+            confidence: -1.0,
+            is_final: true,
+            error_code,
+            error_utf8: error_text.as_ptr(),
+        };
+        // SAFETY: `ctx` e `event` (e as strings) vivem durante a chamada, como na ponte.
+        unsafe { on_event(&ctx as *const CallbackCtx as *mut c_void, &event) };
+        rx.try_recv().expect("o callback entrega um evento")
+    }
+
+    #[test]
+    fn no_speech_error_becomes_an_empty_final_not_an_error() {
+        // `kAFAssistantErrorDomain` 1110 ("No speech detected") chega da Swift como -8.
+        let ev = deliver(KAGE_SPEECH_ERR_NO_SPEECH, c"", c"No speech detected");
+        assert!(ev.is_final);
+        assert_eq!(ev.text, "", "fala vazia é um final vazio");
+        assert!(!ev.is_error(), "e não conta como erro do provedor");
+        assert_eq!(ev.utterance_id, 7, "o final fecha a fala certa");
+
+        // Os outros erros continuam visíveis como `[erro N: …]`.
+        let ev = deliver(
+            301,
+            c"",
+            c"Recognition request was canceled (kLSRErrorDomain 301)",
+        );
+        assert!(ev.is_error());
+        assert_eq!(
+            ev.text,
+            "[erro 301: Recognition request was canceled (kLSRErrorDomain 301)]"
+        );
+        let ev = deliver(KAGE_SPEECH_OK, c"bom dia", c"");
+        assert_eq!(ev.text, "bom dia");
+        assert!(!ev.is_error());
+    }
+
+    #[test]
+    fn event_text_maps_error_codes() {
+        let never = || -> String { panic!("o texto do erro só é lido em erro de verdade") };
+        assert_eq!(event_text(0, "olá".into(), never), "olá");
+        assert_eq!(
+            event_text(KAGE_SPEECH_ERR_NO_SPEECH, String::new(), never),
+            ""
+        );
+        // -99 = KAGE_SPEECH_ERR_INTERNAL.
+        assert_eq!(
+            event_text(-99, String::new(), || "x".into()),
+            "[erro -99: x]"
+        );
+    }
+
+    #[test]
+    fn engine_names_are_the_apple_api_names() {
+        assert_eq!(ResolvedBackend::Analyzer.engine_name(), "SpeechAnalyzer");
+        assert_eq!(ResolvedBackend::Legacy.engine_name(), "SFSpeechRecognizer");
+        assert_eq!(install_command("ja-JP"), "kage-core speech install ja-JP");
+        assert_eq!(status_command("ja-JP"), "kage-core speech status ja-JP");
+    }
+
+    #[test]
+    fn diagnose_names_the_reason() {
+        let auto = AppleSpeechBackend::Auto;
+        let assets = probe_of(
+            true,
+            LocaleStatus::NeedsDownload,
+            LocaleStatus::NeedsDownload,
+        );
+        assert_eq!(
+            diagnose(auto, &assets),
+            Err(NotReady::AnalyzerAssetsMissing)
+        );
+        let old_os = probe_of(
+            false,
+            LocaleStatus::Unsupported,
+            LocaleStatus::NeedsDownload,
+        );
+        assert_eq!(diagnose(auto, &old_os), Err(NotReady::OnDeviceModelMissing));
+        assert_eq!(
+            diagnose(AppleSpeechBackend::Analyzer, &old_os),
+            Err(NotReady::AnalyzerUnavailable)
+        );
+        let tcc = probe_of(
+            true,
+            LocaleStatus::PermissionDenied,
+            LocaleStatus::PermissionDenied,
+        );
+        assert_eq!(diagnose(auto, &tcc), Err(NotReady::Permission));
+        let none = probe_of(true, LocaleStatus::Unsupported, LocaleStatus::Unsupported);
+        assert_eq!(diagnose(auto, &none), Err(NotReady::UnsupportedLocale));
+        let ready = probe_of(true, LocaleStatus::Ready, LocaleStatus::Ready);
+        assert_eq!(diagnose(auto, &ready), Ok(ResolvedBackend::Analyzer));
     }
 
     #[test]
