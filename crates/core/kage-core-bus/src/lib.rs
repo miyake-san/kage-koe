@@ -151,6 +151,12 @@ pub enum CoreEvent {
         channel: AudioChannelSource,
         message: String,
     },
+    /// A análise (VAD/STT) da sessão foi desligada porque o `AnalysisSink` entrou em pânico
+    /// (em `on_audio` ou no `Drop`). A gravação em disco continua até o fim da sessão.
+    AudioAnalysisDisabled {
+        session_id: SessionId,
+        reason: String,
+    },
     TranscriptSegmentReady {
         segment: TranscriptSegment,
     },
