@@ -4,22 +4,24 @@
 //! Cada cliente implementa [`RoutedProvider<ChatRequest, ChatResponse>`](kage_core_router::RoutedProvider)
 //! do `kage-core-router`, então o `ResilientRouter` cuida de failover, circuit breaker, retry e
 //! do filtro de privacidade: os clientes cloud declaram `ProviderLocality::CloudApi` e o Ollama
-//! num endereço de loopback declara `OnDeviceLocalModel`, logo `AirGappedLocalOnly` só deixa o
-//! Ollama local.
+//! num endereço de loopback, com modelo que não seja "cloud" (`-cloud`/`:cloud`), declara
+//! `OnDeviceLocalModel`, logo `AirGappedLocalOnly` só deixa o Ollama local.
 //!
 //! # Configuração
 //! URL base e modelo são **obrigatórios** ([`LlmEndpoint`]): não há modelo padrão embutido.
 //! A URL base é a raiz da API, sem o caminho do endpoint (ex.: `https://api.anthropic.com`,
 //! `https://api.openai.com`, `https://generativelanguage.googleapis.com`,
-//! `http://127.0.0.1:11434`); cada cliente acrescenta o caminho do seu endpoint.
+//! `http://127.0.0.1:11434`); cada cliente acrescenta o caminho do seu endpoint. A base não
+//! aceita credenciais, consulta (`?…`) nem fragmento, e um cliente com chave fora do loopback
+//! exige `https` (a chave nunca trafega em claro).
 //!
 //! # Segredos
 //! A chave é lida do [`SecretVault`](kage_core_bus::SecretVault)
 //! (`SecretKey::LlmApiKey("<provedor>")`) **a cada chamada** e nunca é guardada no cliente. Ela
 //! vai só num cabeçalho marcado como sensível (nunca na URL), é removida de qualquer mensagem de
 //! erro (inclusive do corpo devolvido pelo servidor) e os redirecionamentos HTTP ficam
-//! desligados, para que o cabeçalho com a chave nunca siga para outro host. Cofre sem a chave
-//! vira `ProviderFailure::Auth`.
+//! desligados, para que o cabeçalho com a chave nunca siga para outro host. Cofre sem a chave,
+//! bloqueado ou com falha no backend vira `ProviderFailure::Auth`.
 //!
 //! # Erros
 //! Status HTTP de erro passam por `ProviderFailure::from_http_status` (com `Retry-After`);

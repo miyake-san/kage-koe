@@ -55,6 +55,37 @@ impl SecretVault for MemoryVault {
     }
 }
 
+/// Cofre que sempre falha com o erro escolhido (para testar `Locked` e `Backend`).
+pub enum FailingVault {
+    Locked,
+    /// Falha do backend com esta mensagem (que nunca deve chegar ao erro do cliente).
+    Backend(String),
+}
+
+impl FailingVault {
+    fn error(&self) -> VaultError {
+        match self {
+            Self::Locked => VaultError::Locked,
+            Self::Backend(message) => VaultError::Backend(message.clone()),
+        }
+    }
+}
+
+#[async_trait]
+impl SecretVault for FailingVault {
+    async fn get(&self, _key: &SecretKey) -> Result<RedactedSecret, VaultError> {
+        Err(self.error())
+    }
+
+    async fn set(&self, _key: &SecretKey, _value: &RedactedSecret) -> Result<(), VaultError> {
+        Err(self.error())
+    }
+
+    async fn delete(&self, _key: &SecretKey) -> Result<(), VaultError> {
+        Err(self.error())
+    }
+}
+
 /// Pedido recebido pelo [`MockServer`].
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {

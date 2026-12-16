@@ -147,6 +147,54 @@ pub fn extract_json(reply: &str) -> Result<Value, LlmError> {
     serde_json::from_str(inner).map_err(|e| LlmError::Provider(format!("JSON inválido: {e}")))
 }
 
+/// Rótulo usado quando o cliente não informa quem respondeu (mock, cliente sem router).
+pub const UNKNOWN_PROVIDER: &str = "llm";
+
+/// Resumo gerado + o(s) provedor(es) que responderam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedSummary {
+    pub markdown: String,
+    /// `provider_id` de quem respondeu; vários (map-reduce com failover no meio) vêm separados
+    /// por vírgula, na ordem da primeira resposta. [`UNKNOWN_PROVIDER`] quando ninguém informou.
+    pub provider_used: String,
+}
+
+/// Provedores distintos que responderam, na ordem.
+#[derive(Default)]
+struct Providers(Vec<String>);
+
+impl Providers {
+    fn record(&mut self, provider: Option<String>) {
+        if let Some(p) = provider.map(|p| sanitize_label(&p)) {
+            if !p.is_empty() && !self.0.contains(&p) {
+                self.0.push(p);
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        if self.0.is_empty() {
+            UNKNOWN_PROVIDER.to_string()
+        } else {
+            self.0.join(",")
+        }
+    }
+}
+
+/// O rótulo vai no frontmatter YAML: só `[A-Za-z0-9._:-]`, o resto vira `_` (sem injeção).
+fn sanitize_label(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Gera o resumo. `clock` injetável grava `generated_at`.
 pub async fn generate(
     llm: &Arc<dyn LlmClient>,
@@ -154,21 +202,34 @@ pub async fn generate(
     ctx: &FurnishedContext,
     clock: &(dyn Fn() -> DateTime<Utc> + Send + Sync),
 ) -> Result<String, LlmError> {
+    Ok(generate_with_provenance(llm, t, ctx, clock).await?.markdown)
+}
+
+/// Como [`generate`], devolvendo também quem respondeu (vai no frontmatter e no `provenance`).
+pub async fn generate_with_provenance(
+    llm: &Arc<dyn LlmClient>,
+    t: &Template,
+    ctx: &FurnishedContext,
+    clock: &(dyn Fn() -> DateTime<Utc> + Send + Sync),
+) -> Result<GeneratedSummary, LlmError> {
     let (system, _user) = build_prompts(t, ctx);
+    let mut providers = Providers::default();
     let summary =
         if estimate_tokens(&format!("{}\n{}", ctx.notes, ctx.transcript)) > CONTEXT_BUDGET_TOKENS {
-            map_reduce(llm, &system, ctx).await?
+            map_reduce(llm, &system, ctx, &mut providers).await?
         } else {
             let reply = llm
-                .complete(&system, &prompt_for(&ctx.notes, &ctx.transcript))
+                .complete_with_provenance(&system, &prompt_for(&ctx.notes, &ctx.transcript))
                 .await?;
-            extract_json(&reply)?
+            providers.record(reply.provider);
+            extract_json(&reply.text)?
         };
 
+    let provider_used = providers.label();
     let generated_at = clock().to_rfc3339();
     let provenance = json!({
         "template_id": t.id,
-        "provider_used": "llm",
+        "provider_used": provider_used,
         "generated_at": generated_at,
     });
     let notes = json!(ctx.notes);
@@ -177,9 +238,12 @@ pub async fn generate(
     // Frontmatter de proveniência (RFC 04 §3.2.2): template_id, provider e generated_at.
     let frontmatter = format!(
         "---\ntemplate_id: {}\nprovider: {}\ngenerated_at: {}\n---\n\n",
-        t.id, "llm", generated_at
+        t.id, provider_used, generated_at
     );
-    Ok(format!("{frontmatter}{body}"))
+    Ok(GeneratedSummary {
+        markdown: format!("{frontmatter}{body}"),
+        provider_used,
+    })
 }
 
 fn prompt_for(notes: &str, transcript: &str) -> String {
@@ -194,12 +258,16 @@ async fn map_reduce(
     llm: &Arc<dyn LlmClient>,
     system: &str,
     ctx: &FurnishedContext,
+    providers: &mut Providers,
 ) -> Result<Value, LlmError> {
     let chunks = split_transcript(&ctx.transcript, 4_000, 150);
     let mut extracts = Vec::new();
     for chunk in &chunks {
-        let reply = llm.complete(system, &prompt_for(&ctx.notes, chunk)).await?;
-        if let Ok(v) = extract_json(&reply) {
+        let reply = llm
+            .complete_with_provenance(system, &prompt_for(&ctx.notes, chunk))
+            .await?;
+        providers.record(reply.provider);
+        if let Ok(v) = extract_json(&reply.text) {
             extracts.push(v);
         }
     }
@@ -211,8 +279,9 @@ async fn map_reduce(
         serde_json::to_string(&extracts).unwrap_or_else(|_| "[]".into()),
         OUTPUT_FIELDS.join(", "),
     );
-    let reply = llm.complete(system, &reduce_prompt).await?;
-    extract_json(&reply)
+    let reply = llm.complete_with_provenance(system, &reduce_prompt).await?;
+    providers.record(reply.provider);
+    extract_json(&reply.text)
 }
 
 #[cfg(test)]
@@ -249,6 +318,21 @@ mod tests {
         assert!(low.contains("auditoria fiscal"));
         assert!(markdown.contains("2026-12-11T10:00:00"));
         assert!(markdown.contains("Ana"));
+    }
+
+    #[test]
+    fn provider_label_is_distinct_ordered_and_yaml_safe() {
+        let mut p = Providers::default();
+        assert_eq!(p.label(), UNKNOWN_PROVIDER);
+        p.record(None);
+        p.record(Some("openai".into()));
+        p.record(Some("ollama_local".into()));
+        p.record(Some("openai".into()));
+        assert_eq!(p.label(), "openai,ollama_local");
+        let mut hostile = Providers::default();
+        hostile.record(Some("x\nevil: true".into()));
+        assert_eq!(hostile.label(), "x_evil:_true");
+        assert!(!hostile.label().contains('\n'));
     }
 
     #[test]

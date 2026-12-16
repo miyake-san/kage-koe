@@ -19,6 +19,8 @@ reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Zera a cópia temporária da chave usada no cabeçalho (mesma versão do grafo, via kage-core-bus).
+zeroize = "=1.9.2"
 
 [dev-dependencies]
 # Os testes de integração (`tests/`) usam o servidor local e o cofre em memória.

@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub use generate::{
-    build_prompts, estimate_tokens, extract_json, fuse, generate, split_transcript,
-    FurnishedContext, CONTEXT_BUDGET_TOKENS,
+    build_prompts, estimate_tokens, extract_json, fuse, generate, generate_with_provenance,
+    split_transcript, FurnishedContext, GeneratedSummary, CONTEXT_BUDGET_TOKENS, UNKNOWN_PROVIDER,
 };
-pub use llm::{LlmClient, LlmError, MockLlm};
+pub use llm::{LlmClient, LlmError, LlmReply, MockLlm};
 pub use persist::{summarize_and_persist, PersistSummaryError, PersistedSummary};
 pub use routed::{ChatRouter, RoutedLlmClient};
 pub use templates::{builtin, parse_template, render, Template};
@@ -83,19 +83,13 @@ impl SummarizerEngine for TemplateSummarizer {
         );
         let now = || chrono::Utc::now();
         // Preserva a classificação do router (`Auth`, `InvalidRequest`…) quando houver.
-        let markdown = generate(&self.llm, &template, &ctx, &now)
+        let generated = generate_with_provenance(&self.llm, &template, &ctx, &now)
             .await
             .map_err(LlmError::into_provider_failure)?;
         Ok(SummaryOutput {
-            markdown,
-            provider_used: self.llm_provider_label(),
+            markdown: generated.markdown,
+            provider_used: generated.provider_used,
         })
-    }
-}
-
-impl TemplateSummarizer {
-    fn llm_provider_label(&self) -> String {
-        "llm".to_string()
     }
 }
 

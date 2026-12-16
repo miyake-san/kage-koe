@@ -9,7 +9,8 @@ async-trait.workspace = true
 chrono.workspace = true
 kage-core-bus = { path = "../../core/kage-core-bus" }
 kage-core-router = { path = "../../core/kage-core-router" }
-# Só a porta `SessionStore::update_summary` (RFC 07 §1: storage é opcional do summarizer).
+# Usada só pela porta `SessionStore::update_summary` (`summarize_and_persist`). A dependência é
+# obrigatória; na RFC 07 §1 o storage aparece na coluna de dependências opcionais do summarizer.
 kage-core-storage = { path = "../../core/kage-core-storage" }
 # Clientes LLM BYOK roteados (T15). O `kage-mod-llm` não depende do summarizer.
 kage-mod-llm = { path = "../kage-mod-llm" }

@@ -5,8 +5,10 @@
 //! - `KAGE_LLM_BASE_URL`: raiz da API (ex.: `https://api.anthropic.com`);
 //! - `KAGE_LLM_MODEL`: id do modelo (obrigatório; não há modelo padrão).
 //!
-//! A chave é lida do Keychain (`OsKeyringVault`, service padrão do `VaultConfig`, conta
-//! `llm.<provedor>.api_key`), gravada antes pelo próprio mantenedor.
+//! A chave é lida do Keychain pelo `OsKeyringVault`, no service `dev.miyake.kagekoe` (o padrão
+//! do `VaultConfig`) e na conta `llm.<provedor>.api_key` (`llm.anthropic.api_key`,
+//! `llm.openai.api_key` ou `llm.gemini.api_key`). O próprio mantenedor a grava antes. O Ollama
+//! não usa chave.
 
 use std::sync::Arc;
 

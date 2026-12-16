@@ -8,6 +8,7 @@ use kage_core_bus::{RedactedSecret, SecretKey, SecretVault, VaultError};
 use kage_core_router::{parse_retry_after, ProviderFailure};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::Url;
+use zeroize::Zeroizing;
 
 use crate::{LlmConfigError, LlmEndpoint, MAX_RESPONSE_BYTES};
 
@@ -73,6 +74,12 @@ impl HttpCore {
         if base.host_str().is_none() || base.cannot_be_a_base() {
             return Err(LlmConfigError::InvalidBaseUrl("URL sem host".into()));
         }
+        // Consulta (`?key=…`) ou fragmento na base: segredo fora do cofre ou URL mal montada.
+        if base.query().is_some() || base.fragment().is_some() {
+            return Err(LlmConfigError::InvalidBaseUrl(
+                "a URL base não aceita consulta (`?…`) nem fragmento (`#…`)".into(),
+            ));
+        }
         let loopback = is_loopback(&base);
 
         let secret_name = default_secret.map(|default| {
@@ -82,6 +89,13 @@ impl HttpCore {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default.to_string())
         });
+        // Cliente com chave fora do loopback: só HTTPS, para a chave nunca trafegar em claro
+        // (nem ficar visível a um proxy HTTP).
+        if secret_name.is_some() && !loopback && base.scheme() != "https" {
+            return Err(LlmConfigError::InvalidBaseUrl(
+                "provedor com chave exige https fora do loopback".into(),
+            ));
+        }
 
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_millis(endpoint.timeout_ms))
@@ -125,7 +139,9 @@ impl HttpCore {
         url
     }
 
-    /// Lê a chave do cofre (a cada chamada). Ausente ou cofre bloqueado → `Auth`.
+    /// Lê a chave do cofre (a cada chamada). Ausente, cofre bloqueado ou falha do backend →
+    /// `Auth` (sem retry: um retry reabriria o pedido de acesso do Keychain). A chave volta sem
+    /// espaços nas pontas (quebra de linha colada no Keychain).
     pub(crate) async fn api_key(
         &self,
         vault: &dyn SecretVault,
@@ -153,21 +169,28 @@ impl HttpCore {
                     key.account_name()
                 )))
             }
-            Err(VaultError::Backend(e)) => {
-                return Err(ProviderFailure::Transient(format!(
-                    "{}: falha ao ler o cofre: {e}",
-                    self.provider_id()
+            // O texto do backend não é repassado: só a conta, que não é segredo.
+            Err(VaultError::Backend(_)) => {
+                return Err(ProviderFailure::Auth(format!(
+                    "{}: falha do backend do cofre ao ler `{}`",
+                    self.provider_id(),
+                    key.account_name()
                 )))
             }
         };
-        if secret.expose().trim().is_empty() {
+        let trimmed = secret.expose().trim();
+        if trimmed.is_empty() {
             return Err(ProviderFailure::Auth(format!(
                 "{}: chave `{}` vazia no cofre",
                 self.provider_id(),
                 key.account_name()
             )));
         }
-        Ok(secret)
+        if trimmed.len() == secret.expose().len() {
+            return Ok(secret);
+        }
+        // A cópia aparada também é zerada no `Drop` (`RedactedSecret` usa `Zeroizing`).
+        Ok(RedactedSecret::new(trimmed.to_string()))
     }
 
     /// Cabeçalho sensível com o valor da chave (`prefix` + chave), sem nunca citar o valor.
@@ -176,13 +199,14 @@ impl HttpCore {
         prefix: &str,
         secret: &RedactedSecret,
     ) -> Result<HeaderValue, ProviderFailure> {
-        let mut value =
-            HeaderValue::from_str(&format!("{prefix}{}", secret.expose())).map_err(|_| {
-                ProviderFailure::Auth(format!(
-                    "{}: a chave do cofre tem caracteres inválidos para um cabeçalho HTTP",
-                    self.provider_id()
-                ))
-            })?;
+        // A `String` temporária com a chave é zerada ao sair do escopo.
+        let raw = Zeroizing::new(format!("{prefix}{}", secret.expose()));
+        let mut value = HeaderValue::from_str(raw.as_str()).map_err(|_| {
+            ProviderFailure::Auth(format!(
+                "{}: a chave do cofre tem caracteres inválidos para um cabeçalho HTTP",
+                self.provider_id()
+            ))
+        })?;
         value.set_sensitive(true);
         Ok(value)
     }
@@ -365,6 +389,43 @@ mod tests {
             core("https://user:senha@api.example.invalid"),
             Err(LlmConfigError::InvalidBaseUrl(_))
         ));
+        for with_query_or_fragment in [
+            "https://api.example.invalid/?key=abc",
+            "https://api.example.invalid/v1#x",
+            "http://127.0.0.1:1/?key=abc",
+        ] {
+            assert!(
+                matches!(
+                    core(with_query_or_fragment),
+                    Err(LlmConfigError::InvalidBaseUrl(_))
+                ),
+                "{with_query_or_fragment}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_client_requires_https_outside_loopback() {
+        // Com chave: http só no loopback.
+        for plain in [
+            "http://api.example.invalid",
+            "http://192.168.0.10:11434",
+            "http://10.0.0.5",
+        ] {
+            assert!(
+                matches!(core(plain), Err(LlmConfigError::InvalidBaseUrl(m)) if m.contains("https")),
+                "{plain}"
+            );
+        }
+        assert!(core("https://api.example.invalid").is_ok());
+        assert!(core("http://127.0.0.1:8080").is_ok());
+        assert!(core("http://localhost:8080").is_ok());
+        // Sem chave (Ollama), http numa máquina da rede continua aceito.
+        let keyless = HttpCore::new(
+            LlmEndpoint::new("o", "http://192.168.0.10:11434", "m"),
+            None,
+        );
+        assert!(keyless.is_ok());
     }
 
     #[test]
@@ -390,7 +451,7 @@ mod tests {
         assert!(core("http://127.0.0.1:1").unwrap().is_loopback());
         assert!(core("http://localhost:1").unwrap().is_loopback());
         assert!(core("http://[::1]:1").unwrap().is_loopback());
-        assert!(!core("http://192.168.0.10:11434").unwrap().is_loopback());
+        assert!(!core("https://192.168.0.10:11434").unwrap().is_loopback());
         assert!(!core("https://api.example.invalid").unwrap().is_loopback());
     }
 

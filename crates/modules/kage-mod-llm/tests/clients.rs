@@ -8,10 +8,13 @@ use kage_core_router::{
     PrivacyProfile, ProviderFailure, ProviderLocality, ResilientRouter, RetryPolicy, RouteDomain,
     RoutePolicy, RoutedProvider,
 };
-use kage_mod_llm::test_support::{MemoryVault, MockResponse, MockServer};
+use kage_mod_llm::test_support::{
+    FailingVault, MemoryVault, MockResponse, MockServer, RecordedRequest,
+};
 use kage_mod_llm::{
     build_provider, AnthropicClient, ChatRequest, ChatResponse, DynChatProvider, GeminiClient,
-    LlmEndpoint, LlmProviderConfig, OllamaClient, OpenAiClient, ProviderKind, ANTHROPIC_VERSION,
+    LlmConfigError, LlmEndpoint, LlmProviderConfig, OllamaClient, OpenAiClient, ProviderKind,
+    ANTHROPIC_VERSION, MAX_RESPONSE_BYTES,
 };
 
 /// Chave falsa; nenhum teste usa chave real.
@@ -197,34 +200,129 @@ async fn missing_key_is_auth_failure_without_any_request() {
     }
 }
 
+/// Chave que o cliente mandou no pedido (qualquer um dos três cabeçalhos).
+fn echoed_key(req: &RecordedRequest) -> String {
+    req.header("x-api-key")
+        .or(req.header("x-goog-api-key"))
+        .or(req.header("authorization"))
+        .unwrap_or_default()
+        .trim_start_matches("Bearer ")
+        .to_string()
+}
+
+fn assert_no_key(err: &ProviderFailure, context: &str) {
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    assert!(!display.contains(FAKE_KEY), "{context}: {display}");
+    assert!(!debug.contains(FAKE_KEY), "{context}: {debug}");
+    assert!(display.contains("[REDACTED]"), "{context}: {display}");
+}
+
 #[tokio::test]
 async fn api_key_never_appears_in_error_display_or_debug() {
-    // O servidor ecoa a chave recebida no corpo do 401 e num cabeçalho (pior caso).
+    // O servidor ecoa no corpo do 401 a chave recebida (pior caso).
     let server = MockServer::start(|req| {
-        let echoed = req
-            .header("x-api-key")
-            .or(req.header("x-goog-api-key"))
-            .or(req.header("authorization"))
-            .unwrap_or_default()
-            .to_string();
+        let echoed = echoed_key(req);
         MockResponse::json(
             401,
             format!(r#"{{"error":{{"message":"Incorrect API key provided: {echoed}"}}}}"#),
         )
-        .with_header("x-echo", &echoed)
     });
     for kind in cloud_kinds() {
         let c = client(kind, &server);
         let err = c.execute(&request()).await.unwrap_err();
         assert!(matches!(err, ProviderFailure::Auth(_)), "{kind:?}: {err:?}");
-        let display = err.to_string();
-        let debug = format!("{err:?}");
-        assert!(!display.contains(FAKE_KEY), "{kind:?}: {display}");
-        assert!(!debug.contains(FAKE_KEY), "{kind:?}: {debug}");
-        assert!(display.contains("[REDACTED]"), "{kind:?}: {display}");
+        assert_no_key(&err, &format!("{kind:?}"));
     }
     // A chave chegou mesmo ao servidor: a redação é que a escondeu.
     assert_eq!(server.request_count(), 3);
+}
+
+#[tokio::test]
+async fn key_echoed_in_wrongly_typed_field_is_redacted_from_parse_error() {
+    // 200 com a chave num campo de tipo errado: o erro do serde_json repete o valor recebido.
+    // O Ollama fica de fora: não tem chave (não há segredo a vazar).
+    for (kind, field) in [
+        (ProviderKind::Anthropic, "content"),
+        (ProviderKind::OpenAi, "choices"),
+        (ProviderKind::Gemini, "candidates"),
+    ] {
+        let server = MockServer::start(move |req| {
+            MockResponse::json(200, format!(r#"{{"{field}":"{}"}}"#, echoed_key(req)))
+        });
+        let err = client(kind, &server).execute(&request()).await.unwrap_err();
+        assert!(
+            matches!(&err, ProviderFailure::Transient(m) if m.contains("malformada")),
+            "{kind:?}: {err:?}"
+        );
+        assert_no_key(&err, &format!("{kind:?}/{field}"));
+    }
+}
+
+#[tokio::test]
+async fn key_with_surrounding_whitespace_is_trimmed_and_still_redacted() {
+    let server = MockServer::start(|req| {
+        MockResponse::json(401, format!(r#"{{"error":"bad key {}"}}"#, echoed_key(req)))
+    });
+    let vault = Arc::new(MemoryVault::with_llm_key(
+        "anthropic",
+        &format!("  {FAKE_KEY}\n"),
+    ));
+    let c = AnthropicClient::new(endpoint("anthropic", &server), vault).unwrap();
+    let err = c.execute(&request()).await.unwrap_err();
+    assert_eq!(server.requests()[0].header("x-api-key"), Some(FAKE_KEY));
+    assert_no_key(&err, "chave com quebra de linha");
+}
+
+#[tokio::test]
+async fn locked_or_failing_vault_is_auth_without_backend_text_or_request() {
+    let server = MockServer::fixed(MockResponse::json(200, OPENAI_OK));
+    for vault in [
+        FailingVault::Locked,
+        FailingVault::Backend("detalhe-interno-do-backend".into()),
+    ] {
+        let c = OpenAiClient::new(endpoint("openai", &server), Arc::new(vault)).unwrap();
+        let err = c.execute(&request()).await.unwrap_err();
+        assert!(matches!(err, ProviderFailure::Auth(_)), "{err:?}");
+        assert!(err.to_string().contains("llm.openai.api_key"), "{err}");
+        assert!(!format!("{err:?}").contains("detalhe-interno"), "{err:?}");
+    }
+    assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn keyed_clients_refuse_plain_http_outside_loopback() {
+    for kind in cloud_kinds() {
+        let cfg = LlmProviderConfig {
+            kind,
+            endpoint: LlmEndpoint::new("p", "http://api.example.invalid", "modelo-falso"),
+        };
+        let err = build_provider(&cfg, vault_with("p")).err();
+        assert!(
+            matches!(&err, Some(LlmConfigError::InvalidBaseUrl(m)) if m.contains("https")),
+            "{kind:?}: {err:?}"
+        );
+    }
+    // Sem chave, o Ollama aceita http num host da rede (e vira CloudApi).
+    let cfg = LlmProviderConfig {
+        kind: ProviderKind::Ollama,
+        endpoint: LlmEndpoint::new("o", "http://192.168.0.10:11434", "m"),
+    };
+    let ollama = build_provider(&cfg, vault_with("p")).unwrap();
+    assert_eq!(ollama.locality(), ProviderLocality::CloudApi);
+}
+
+#[tokio::test]
+async fn response_above_size_cap_is_transient_error() {
+    let server = MockServer::fixed(MockResponse::json(200, "x".repeat(MAX_RESPONSE_BYTES + 1)));
+    let err = client(ProviderKind::Ollama, &server)
+        .execute(&request())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ProviderFailure::Transient(m) if m.contains("acima de")),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -404,6 +502,54 @@ async fn airgapped_router_only_reaches_ollama() {
         .await
         .unwrap();
     assert_eq!(out.provider_id, "anthropic");
+}
+
+#[tokio::test]
+async fn airgapped_router_never_calls_ollama_cloud_model() {
+    // Ollama no loopback, mas com modelo "cloud": o daemon o repassaria para fora.
+    let cloud = MockServer::fixed(MockResponse::json(200, OLLAMA_OK));
+    let local = MockServer::fixed(MockResponse::json(200, OLLAMA_OK));
+    let providers: Vec<DynChatProvider> = vec![
+        Arc::new(
+            OllamaClient::new(LlmEndpoint::new(
+                "ollama_cloud",
+                cloud.base_url(),
+                "gpt-oss:120b-cloud",
+            ))
+            .unwrap(),
+        ),
+        Arc::new(
+            OllamaClient::new(LlmEndpoint::new(
+                "ollama_local",
+                local.base_url(),
+                "modelo-falso:7b",
+            ))
+            .unwrap(),
+        ),
+    ];
+    let router = ResilientRouter::new(providers, None, RouteDomain::Llm);
+
+    let only_cloud = router
+        .execute(
+            &request(),
+            &policy(PrivacyProfile::AirGappedLocalOnly, &["ollama_cloud"]),
+        )
+        .await;
+    assert!(only_cloud.is_err(), "nenhum candidato local elegível");
+
+    let out = router
+        .execute(
+            &request(),
+            &policy(
+                PrivacyProfile::AirGappedLocalOnly,
+                &["ollama_cloud", "ollama_local"],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.provider_id, "ollama_local");
+    assert_eq!(cloud.request_count(), 0, "modelo cloud nunca chamado");
+    assert_eq!(local.request_count(), 1);
 }
 
 #[tokio::test]

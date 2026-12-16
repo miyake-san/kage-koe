@@ -25,11 +25,31 @@ impl LlmError {
     }
 }
 
+/// Resposta com a proveniência: `provider` é o `provider_id` que respondeu, quando o cliente
+/// sabe (por exemplo, depois de um failover no router).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmReply {
+    pub text: String,
+    pub provider: Option<String>,
+}
+
 /// Cliente LLM genérico (injetado, mock nos testes).
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     /// Devolve o texto de resposta para `system_prompt` + `user_prompt`.
     async fn complete(&self, system_prompt: &str, user_prompt: &str) -> Result<String, LlmError>;
+
+    /// Como [`LlmClient::complete`], com o provedor que respondeu. O padrão não sabe o provedor.
+    async fn complete_with_provenance(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<LlmReply, LlmError> {
+        Ok(LlmReply {
+            text: self.complete(system_prompt, user_prompt).await?,
+            provider: None,
+        })
+    }
 }
 
 /// Mock determinístico que devolve um JSON pré-definido.

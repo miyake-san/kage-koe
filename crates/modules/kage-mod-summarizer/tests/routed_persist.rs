@@ -112,6 +112,13 @@ async fn summary_fails_over_from_anthropic_to_openai() {
     assert!(out.markdown.to_lowercase().contains("auditoria fiscal"));
     assert_eq!(anthropic.request_count(), 1, "Anthropic tentado primeiro");
     assert_eq!(openai.request_count(), 1, "failover para a OpenAI");
+    // Quem respondeu depois do failover aparece na saída e no frontmatter.
+    assert_eq!(out.provider_used, "openai");
+    assert!(
+        out.markdown.contains("\nprovider: openai\n"),
+        "{}",
+        out.markdown
+    );
     // O prompt do summarizer chegou à OpenAI com o sistema e a transcrição delimitada.
     let body = openai.requests()[0].json();
     assert_eq!(body["messages"][0]["role"], "system");
@@ -196,6 +203,7 @@ async fn summarize_and_persist_writes_summary_md_and_indexes_it() {
         .unwrap();
     assert_eq!(persisted.session_id, id);
     assert_eq!(persisted.template_id, "executive-minutes");
+    assert_eq!(persisted.provider_used, "ollama_local");
 
     let on_disk = std::fs::read_to_string(dir.join("summary.md")).unwrap();
     assert_eq!(on_disk, persisted.markdown);
