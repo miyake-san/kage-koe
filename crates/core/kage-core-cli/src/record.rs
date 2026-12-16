@@ -203,12 +203,14 @@ pub async fn run(
     // Sinais antes da captura: um Ctrl+C logo no início também encerra com limpeza.
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
-    let mut rec = recording::start(
+    // Os mesmos idiomas das sessões do reconhecedor: cada segmento leva o locale do seu canal.
+    let mut rec = recording::start_with_languages(
         store,
         bus,
         Box::new(MacProcessTapBackend::new()),
         request,
         stt.map(|(t, _)| t),
+        languages.clone(),
     )
     .await?;
 
