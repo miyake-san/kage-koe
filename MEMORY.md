@@ -54,7 +54,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Onda 2, lote 5 integrado e consolidado (âncora: tag `onda2-lote5-base` = `60b93c6`). O lote 6 só abre quando o mantenedor pedir. |
+| T29, T30, T27, T19 | (a registrar) | 2026-12-16 | 🔵 Lote 6, sublote 6a (âncora: tag `onda2-lote6-base` = `1c06611`). Integração: T30, T29, T27, T19. Depois: 6b (T18, T22, T26) e 6c (T23, T28). O push deste lote ainda **não** foi aprovado. |
 
 **Branches do lote 5 mantidas** (worktrees já removidos): `worktree-agent-a19d29ec6fa86e588` (T24 `860d124`, `6b7bebc`), `worktree-agent-aa9d3dff9892a1712` (T25 `895718c`, `9719b5a`), `worktree-agent-a7e4081b83dd17126` (T21 `6baea7e`, `446c5bb`), `worktree-agent-a214378ee642d1a6d` (T16 `f82888e`), `worktree-agent-a0ab35a37ebe77081` (T15 `7dc3931`, `d832799`). Podem ser apagadas depois do push.
 

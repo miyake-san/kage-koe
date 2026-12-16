@@ -363,6 +363,8 @@ Antes de despachar qualquer tarefa, o orquestrador escreve a ficha dela (área d
 | T26 | Crate `kage-worker-protocol` (core) com o protocolo IPC: `kage-core-stt` e `kage-worker-stt` dependem dela, o ciclo stt ↔ worker some e o `whisper.rs` fica só no binário do worker | T17 |
 | T27 | Promover o `RichDoc` da T13 ao `ir.rs` (IR estruturado da RFC 04 §3.3.1): `markdown.rs` produz o IR rico, os emissores Typst/DOCX o consomem, sem uma segunda leitura do Markdown | T13, T21 |
 | T28 | Análise (VAD/STT) num thread próprio com canal limitado (RFC 01 §3.3), para que um `AnalysisSink` lento nunca atrase a drenagem dos anéis; a CLI passa a mostrar `analysis_disabled` | T24 |
+| T29 | Campo `language` no `TranscriptSegment` (bus, storage v4, CLI e STT) | T16 |
+| T30 | Checkout do CI sem `actions/checkout` (repositório SHA-256) | T20 |
 
 ### Divisão em lotes (aprovada pelo mantenedor em 2026-12-15; o lote 4 começa agora)
 
@@ -373,7 +375,7 @@ O critério é o mesmo da onda 1: nenhuma tarefa de um lote edita o mesmo arquiv
 | ----- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **4** ✅ | T13, T14, T17, T20 | Áreas disjuntas: conversor + `apps/cli` (T13); storage e filas (T14); crate nova do worker STT (T17); CI e docs (T20)                                              |
 | **5** ✅ | T15, T16, T21, T24, T25 | T15 mexe no summarizer e na crate nova `kage-mod-llm`; T16 na CLI (`record`); T21 no conversor (depois da T13); T24 só no `kage-core-audio/src/ingest.rs`; T25 no router, em `router_jobs.rs` e no mapeamento de erro do `whisper_worker.rs`. Integração: T24 e T25 primeiro, porque a `ProviderFailure` nova pode exigir ajuste na T15 |
-| **6** | T18, T19, T22, T23, T26, T27, T28 | T18, T19, T22 e T23 mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6). T26 mexe em stt/worker e T27 no conversor (depois da T21) |
+| **6** 🔵 | T18, T19, T22, T23, T26, T27, T28 (+ T29, T30) | T18, T19, T22 e T23 mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6). T26 mexe em stt/worker e T27 no conversor (depois da T21) |
 
 
 Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
@@ -397,6 +399,84 @@ Decisões sobre as pendências do lote 4 (2026-12-15, delegadas pelo mantenedor 
 - **Contrato de `DurableJobQueue` e `ProviderFailure`:** corrigir agora, enquanto a fila não tem consumidor (T25).
 - **Dependências fora da tabela da RFC 07:** `libc`, `serde_json` e o protocolo IPC da T17 ficam como estão. O ciclo stt ↔ worker e o `RichDoc` paralelo ao IR são desfeitos (T26 e T27).
 - **`opt-level = 3` do Typst:** **aplicado** no `Cargo.toml` da raiz para 9 crates (`typst-eval`, `-layout`, `-library`, `-realize`, `-pdf`, `-syntax`, `krilla`, `rustybuzz`, `ttf-parser`). `emit_pdf` em debug: de 8,00 s para 0,61 s; o primeiro build fica cerca de 20 s mais longo.
+
+### Lote 6 (aberto em 2026-12-16): sublotes e fichas
+
+O mantenedor pediu o lote 6 e o campo `language` no `TranscriptSegment` (T29). Várias tarefas mexem nos mesmos arquivos da CLI, então o lote roda em **3 sublotes sequenciais**, cada um com áreas disjuntas:
+
+| Sublote | Tarefas | Por quê |
+|---|---|---|
+| **6a** 🔵 | T29, T27, T19, T30 | A T29 mexe no bus, no storage e em todo ponto que constrói `TranscriptSegment`; as outras não encostam nesses arquivos |
+| **6b** | T18, T22, T26 | Partem do campo `language` integrado. T18: `transcribe.rs`/`transcription.rs` + storage; T22: `apple.rs`, ponte Swift, `live.rs`; T26: crate nova + `whisper_worker.rs`. `main.rs` (T18 e T22) tem conflito só de adição |
+| **6c** | T23, T28 | T23 mexe no `transcribe` depois da T18; T28 no `ingest.rs` e no `record.rs` |
+
+As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integração do 6a: **T30, T29, T27, T19**.
+
+### T29: Campo `language` no `TranscriptSegment` · Marco 1 (decisão do mantenedor, 2026-12-16)
+
+- **Status:** 🔵 em andamento · **Lote 6a** · **Depende de:** T16 integrada.
+- **Área:**
+  - `crates/core/kage-core-bus/src/lib.rs`: só o `TranscriptSegment` (e testes de serde dele);
+  - `crates/core/kage-core-storage/**`, exceto `src/vault/**`, `src/router_jobs.rs` e `src/pipeline_jobs.rs`; migração nova `core_storage` v4 (`0004_…sql`);
+  - `crates/core/kage-core-stt/src/streaming.rs` e `src/whisper_worker.rs`: só onde o segmento é construído;
+  - `crates/core/kage-core-cli/src/{transcription.rs, recording.rs, live.rs}`.
+- **Exceções:** nenhuma. `main.rs` e `lib.rs` da CLI não mudam (a T19 mexe neles). Se outro arquivo precisar mudar para compilar, pare e descreva.
+- **Ler:** `kage-core-bus` (`TranscriptSegment`); RFC 07 §3.3 (DDL de `transcript_segments`); `session_store.rs` (`append_segments`, leitura do índice, `transcript.json`); `kage-core-cli/src/recording.rs` e `transcription.rs` (`ChannelLanguages`, da T16); ficha da T16.
+- **Critérios de aceite:**
+  1. `TranscriptSegment` ganha `language: Option<String>` (tag BCP-47, por exemplo `pt-BR`), com `#[serde(default, skip_serializing_if = "Option::is_none")]`. Um `transcript.json` antigo, sem o campo, continua sendo lido (teste).
+  2. **Storage:** migração `core_storage` v4 acrescenta `language TEXT` (nulo) a `transcript_segments`.
+     - `append_segments` grava o campo, a leitura o devolve, e o `transcript.json` o inclui.
+     - Teste de atualização de um banco v3 com dados para v4, sem perda; rodar a migração de novo não faz nada; o teste de contagem/versão é atualizado com o motivo.
+     - A reconstrução do índice a partir do disco preserva o idioma.
+  3. **CLI:** `record` e `transcribe` preenchem o idioma de cada segmento com o locale do canal (`--lang` para Você, `--lang-remote` para Remoto). Testes com o `EchoStt`: segmento "Você" com `pt-BR` e "Remoto" com `en-US`.
+  4. **STT:** os provedores que constroem segmentos (`streaming.rs`, `whisper_worker.rs`) preenchem o idioma quando o conhecem (o pedido ou o resultado), senão `None`.
+  5. O `transcript.txt` continua igual (o idioma não aparece no texto).
+- **Fora do escopo:** detecção automática de idioma; exibir o idioma no `search`.
+
+### T30: Checkout do CI num repositório SHA-256 · Marco 1 (empacotamento)
+
+- **Status:** 🔵 em andamento · **Lote 6a** · **Depende de:** T20 integrada.
+- **Área:** `.github/workflows/ci.yml`.
+- **Exceções:** nenhuma.
+- **Contexto:** o 1º run (49834538613, 2026-12-16) falhou no checkout do job `linux`: o repositório usa `objectformat = sha256`, e o `actions/checkout@v4` faz `git init` em SHA-1 e depois `git fetch origin +<sha-256>`, que responde "couldn't find remote ref". O job `macos` não conseguiu runner (capacidade do GitHub).
+- **Critérios de aceite:**
+  1. Os dois jobs fazem o checkout sem o `actions/checkout`, com passos `git` explícitos: `git init --object-format=sha256`, `git remote add`, `git fetch --depth=1 origin "$GITHUB_SHA"` e `git checkout --detach FETCH_HEAD`.
+     - Autenticação pelo `${{ github.token }}` via `http.extraheader` só na linha do fetch, sem gravar o token no `.git/config` e sem imprimi-lo.
+     - Funciona em `push` e `pull_request` (no PR, buscar o `github.event.pull_request.head.sha`, ou documentar o comportamento).
+  2. O resto do workflow não muda: permissões somente leitura, sem segredos, sem `pull_request_target`.
+  3. Validação local: `ruby -e 'require "yaml"; YAML.load_file(ARGV[0])'` (ou equivalente disponível) e, se houver, `actionlint`. Os comandos de checkout são testados num repositório SHA-256 local criado no próprio teste (por exemplo `git init --object-format=sha256` + `file://`), e o relatório mostra a saída.
+  4. Comentário no topo do workflow explicando por que não usa `actions/checkout`.
+- **Fora do escopo:** mudar o formato do repositório; Dependabot; ações por SHA.
+
+### T27: Promover o `RichDoc` ao `ir.rs` · Marco 2, fatia 3
+
+- **Status:** 🔵 em andamento · **Lote 6a** · **Depende de:** T13 e T21 integradas.
+- **Área:** `crates/modules/kage-mod-converter/**`, exceto `src/pdf/**` (T04/T21) e `src/bin/**`.
+- **Exceções:** nenhuma.
+- **Ler:** RFC 04 §3.3.1–§3.3.4; `src/ir.rs`, `src/markdown.rs`, `src/typst_emit.rs`, `src/typst_emit/rich.rs`, `src/docx.rs`, `src/render.rs`; ficha e status da T13.
+- **Critérios de aceite:**
+  1. O `DocumentIr` passa a ser estruturado (blocos e inlines: títulos, parágrafos com ênfase/negrito/código/links, listas ordenadas/não ordenadas/de tarefas com aninhamento, tabelas, citações, blocos de código, linha horizontal, notas de rodapé, imagens como texto alternativo). `markdown.rs` produz esse IR numa só leitura do Markdown.
+  2. Os emissores Typst e DOCX consomem o IR; o `RichDoc` e a segunda leitura via `comrak` somem.
+  3. HTML/TXT/SRT/VTT continuam passando nos testes atuais, sem enfraquecê-los (testes atualizados, não removidos).
+  4. Os limites da T13 continuam: orçamento global de nós/bytes, `MAX_DEPTH`, URL ≤ 2.000 bytes, escape de toda pontuação ASCII; o teste hostil por AST do Typst continua verde.
+  5. Os bytes do PDF de um documento de referência ficam iguais aos de antes da troca (teste de regressão), ou a diferença é explicada no relatório.
+- **Fora do escopo:** formatos novos; mudar o tema `executive-clean`; o worker do PDF.
+
+### T19: Logs estruturados com redação de segredos · Marco 1
+
+- **Status:** 🔵 em andamento · **Lote 6a** · **Depende de:** nada.
+- **Área:**
+  - `crates/core/kage-core-cli/src/logging.rs` (novo), `src/main.rs` (só a inicialização e as flags de log), `src/lib.rs` (só o `pub mod`), `Cargo.toml`;
+  - `apps/cli/src/main.rs` (só a inicialização) e `apps/cli/Cargo.toml`.
+- **Exceções:** nenhuma. Não espalhe `tracing::` por outras crates nesta tarefa.
+- **Ler:** RFC 06 (logs e segredos); `kage-core-storage/src/paths.rs` (`AppRuntimeDirs.logs_dir`); `kage-core-bus` (`RedactedSecret`); `kage-mod-llm/src/http.rs` (redação já existente).
+- **Critérios de aceite:**
+  1. `tracing` + `tracing-subscriber` (versões exatas), com saída em arquivo JSON por linha em `AppRuntimeDirs.logs_dir` (rotação diária ou por tamanho, com teto de arquivos) e saída legível no stderr só com `-v`/`RUST_LOG`.
+  2. **Redação:** uma camada que troca por `[REDACTED]` padrões de segredo em qualquer campo ou mensagem (cabeçalhos `Authorization`/`x-api-key`/`x-goog-api-key`, `Bearer …`, chaves com prefixos conhecidos como `sk-`, `sk-ant-`, `AIza`, e valores longos de alta entropia em campos chamados `key`/`token`/`secret`/`password`). Testes com cada padrão, mais um teste de ponta a ponta que loga um segredo e lê o arquivo sem achá-lo.
+  3. Falha ao abrir o diretório de logs nunca impede o comando de rodar (cai para stderr com aviso).
+  4. `kage-core` e `kage` inicializam o log; `kage-core status` continua mostrando o `logs_dir`.
+  5. Nenhum log de conteúdo de transcrição ou de áudio por padrão (só ids, tempos e contagens).
+- **Fora do escopo:** instrumentar o core inteiro; telemetria remota.
 
 ### Lote 5 (aberto em 2026-12-15): fichas
 
