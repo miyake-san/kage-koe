@@ -229,7 +229,7 @@ brew install actionlint
 ```bash
 actionlint .github/workflows/ci.yml
 ```
-Se o job `linux` falhar em "Dependências de sistema", confira os nomes dos pacotes apt (`pkg-config`, `libdbus-1-dev`). Se falhar em clippy ou test, cole o log: as causas prováveis (itens só de macOS sob `-D warnings`, `libdbus-sys`) estão no relatório da T20.
+Se o job `linux` falhar em "Dependências de sistema", confira os nomes dos pacotes apt (`pkg-config`, `libdbus-1-dev`). Se falhar em clippy ou test, cole o log: as causas prováveis (itens só de macOS sob `-D warnings`, `libdbus-sys`) estão no relatório da T20. **T21:** o job `linux` também é o primeiro a compilar e rodar o código só-Linux do worker de PDF (`setrlimit(RLIMIT_AS)`, `PR_SET_PDEATHSIG`); o teste a observar é `memory_hog_is_killed_with_a_memory_error` em `kage-mod-converter`.
 
 ### 2m. `kage convert` (T13; sem permissões do macOS)
 
@@ -241,6 +241,57 @@ cargo run -p kage-cli -- convert docs/handoff/tarefas.md --to pdf -o "$HOME/Desk
 cargo run -p kage-cli -- convert docs/handoff/tarefas.md --to docx -o "$HOME/Desktop/tarefas.docx"
 ```
 Sem `--force`, o comando recusa sobrescrever um arquivo que já existe. Anote o que ficou feio (as tabelas largas do `tarefas.md` são um bom teste).
+
+Desde a T21, o PDF é gerado num processo filho (`kage __pdf-worker`) com timeout de 30 s e limite de 1 GiB. Na 1ª execução depois de compilar, o macOS pode levar de 2 a 11 s avaliando o binário novo; não é travamento.
+
+### 2n. Bleed gate e idioma por canal (T16; pede microfone e áudio do sistema)
+
+Fique **sem fone**, com um vídeo falado tocando nos alto-falantes em volume normal. Em cada gravação de 90 s: uns 30 s calado, uns 30 s falando por cima do vídeo e uns 30 s com o vídeo pausado, falando. Primeiro com o gate ligado (padrão), depois desligado. Faça tudo no mesmo terminal, porque o `export` só vale nele:
+```bash
+export KAGE_KOE_DATA_DIR="$HOME/kage-teste"
+```
+```bash
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Bleed ligado" --duration 90
+```
+```bash
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Bleed desligado" --duration 90 --no-bleed-gate
+```
+```bash
+cargo run -p kage-core-cli --bin kage-core -- sessions --limit 2
+```
+Esperado: na 1ª gravação, a linha "bleed gate: N falas do mic descartadas" com N > 0 e quase nenhuma fala do vídeo como "Você:"; na 2ª, o vídeo aparece também como "Você:"; nas duas, a sua voz aparece como "Você:". Compare os `transcript.txt` das duas pastas. Se a sua voz sumir por cima do vídeo, teste um limiar menor; se o eco passar, um maior:
+```bash
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Bleed 0.15" --duration 60 --bleed-ratio 0.15 --json
+```
+```bash
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Bleed 0.35" --duration 60 --bleed-ratio 0.35 --json
+```
+Idioma por canal: com um vídeo em inglês, fale em português. As linhas "Remoto:" devem sair em inglês e as "Você:" em português. Se o modelo `en-US` não estiver instalado, a transcrição é desligada com um aviso que cita `en-US`:
+```bash
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Idiomas" --duration 60 --lang pt-BR --lang-remote en-US
+```
+Retranscrição com o gate do áudio gravado sem ele (troque `<pasta>` pela pasta da sessão "Bleed desligado"); a saída deve mostrar "bleed gate: N falas do mic descartadas":
+```bash
+cargo run -p kage-core-cli --features macos-live --bin kage-core -- transcribe "<pasta>/audio.flac" --title "Retranscricao com gate" --lang-remote en-US
+```
+Cole as linhas do resumo (falas descartadas, `--json`) e diga se a sua voz sumiu ou se o eco passou: isso calibra o `--bleed-ratio` padrão.
+
+### 2o. Resumo com um LLM de verdade (T15; opcional, usa rede e o Keychain)
+
+Grave a chave no Keychain por conta própria. O comando pede o valor sem eco; ela nunca aparece no terminal nem nos logs. Troque `anthropic` por `openai` ou `gemini` na conta, se for o caso:
+```bash
+security add-generic-password -U -s dev.miyake.kagekoe -a llm.anthropic.api_key -w
+```
+No mesmo terminal, escolha o provedor, a URL base e o modelo (troque `SEU_MODELO_AQUI` pelo id do modelo que quiser usar). Para outro provedor, `KAGE_LLM_KIND` vira `openai`, `gemini` ou `ollama`, e a URL base vira `https://api.openai.com`, `https://generativelanguage.googleapis.com` ou `http://127.0.0.1:11434`:
+```bash
+export KAGE_LLM_KIND=anthropic
+export KAGE_LLM_BASE_URL=https://api.anthropic.com
+export KAGE_LLM_MODEL=SEU_MODELO_AQUI
+```
+```bash
+cargo test -p kage-mod-summarizer --test live_llm -- --ignored --nocapture
+```
+Esperado: o resumo em Markdown impresso, com `template_id: executive-minutes` e o provedor que respondeu no frontmatter, e o teste ok. Na 1ª leitura, o macOS pode pedir para liberar o acesso ao item do Keychain.
 
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 

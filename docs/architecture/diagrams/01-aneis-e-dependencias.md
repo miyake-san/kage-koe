@@ -37,7 +37,8 @@ flowchart LR
     subgraph EXTERNO["Anel Externo: crates/modules/*, apps/cli e apps/desktop"]
         kagecli["apps/cli, pacote kage-cli<br/>(binario kage)"]
         summ["kage-mod-summarizer"]
-        conv["kage-mod-converter"]
+        llm["kage-mod-llm<br/>(clientes BYOK)"]
+        conv["kage-mod-converter<br/>(+ binario kage-pdf-worker)"]
         sched["kage-mod-scheduler"]
         cal["kage-mod-calendar"]
         voice["kage-mod-voice-studio"]
@@ -69,6 +70,10 @@ flowchart LR
     %% Anel Externo consumindo o Core (nunca o contrario)
     summ --> bus
     summ --> router
+    summ --> storage
+    summ --> llm
+    llm --> bus
+    llm --> router
     kagecli --> conv
     sched --> bus
     sched -.->|"declarada, sem uso"| storage
@@ -97,7 +102,8 @@ Folhas sem dependência interna (em `[dependencies]`): `kage-core-bus`, `kage-co
 | `kage-mod-dictation`, `kage-mod-voice-studio`, `kage-mod-mcp` e `kage-core-diarization` são cascas finas. | Cada `src/lib.rs` tem entre 23 e 55 linhas (tipos e traits); a lógica ainda não existe. Por isso 6 das setas do Anel Externo para o Core (todas tracejadas e rotuladas) são intenção, não uso. Só `dictation -> bus`, `scheduler -> bus`, `summarizer -> bus/router` e `desktop -> bus/storage` (esta última não verificável pelo lint, pois a crate está fora do workspace) aparecem como contínuas. |
 | `kage-mod-calendar` e `kage-mod-converter` não dependem do Core. | Recebem dados por parâmetro (`.ics` local, `DocumentIr`). Quem compõe o conversor é o `apps/cli`; o calendário ainda não é composto por ninguém. |
 | `apps/cli` (pacote `kage-cli`, binário `kage`) existe e só depende de `kage-mod-converter` (mais `clap` e `thiserror`). | `apps/cli/Cargo.toml` e `cargo tree --workspace --offline -e normal --depth 1`. O único subcomando é `kage convert` (`apps/cli/src/main.rs`). Não depende de nenhuma crate `kage-core-*`; o `Cargo.toml` registra que os comandos que leem sessões (e, com eles, o `kage-core-storage`) vêm depois. |
-| As setas para `kage-core-router` (de `kage-core-stt`, `kage-mod-summarizer` e `kage-core-cli`) usam só o tipo `ProviderFailure`. A de `kage-core-storage` usa `DurableJobQueue` e os tipos de job. | `grep kage_core_router` no código: nenhum uso de `ResilientRouter` fora da própria crate do router. O Apple Speech do `record` hoje não passa pelo roteador. |
+| Lote 5 (2026-12-16): `kage-mod-llm` (T15) depende de `kage-core-bus` (`SecretVault`) e `kage-core-router` (`RoutedProvider`, `ResilientRouter`); o summarizer passa a depender dele e do `kage-core-storage` (`update_summary`). O conversor ganha o binário `kage-pdf-worker` (T21). | `Cargo.toml` de `kage-mod-llm` e `kage-mod-summarizer`; `kage-mod-llm` não depende do summarizer. |
+| As setas para `kage-core-router` (de `kage-core-stt` e `kage-core-cli`) usam só o tipo `ProviderFailure`; o `kage-mod-llm` usa o `ResilientRouter` (T15). A de `kage-core-storage` usa `DurableJobQueue` e os tipos de job. | `grep kage_core_router` no código: nenhum uso de `ResilientRouter` fora da própria crate do router. O Apple Speech do `record` hoje não passa pelo roteador. |
 | `apps/desktop/src-tauri` está em `exclude` do workspace. | `Cargo.toml` da raiz. Só declara `kage-core-bus`, `kage-core-storage`, `tauri`, `serde*`. Não entra em `cargo test --workspace`. |
 
 ## Ponte Swift (macOS)

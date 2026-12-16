@@ -362,6 +362,7 @@ Antes de despachar qualquer tarefa, o orquestrador escreve a ficha dela (área d
 | T25 | Contrato de `DurableJobQueue`: separar `now_ms` do prazo do lease em `claim_due_jobs`, fencing de posse nos `mark_*`, chave de idempotência sem colisão, `requeue_stale_jobs` respeitando `attempts`/`max_attempts` (e um único `max_attempts` padrão), `ProviderFailure::Unavailable` (não abre o circuito por 10 min e não bloqueia o failover) e a falha fatal do Whisper migrada para ela | T14, T17 |
 | T26 | Crate `kage-worker-protocol` (core) com o protocolo IPC: `kage-core-stt` e `kage-worker-stt` dependem dela, o ciclo stt ↔ worker some e o `whisper.rs` fica só no binário do worker | T17 |
 | T27 | Promover o `RichDoc` da T13 ao `ir.rs` (IR estruturado da RFC 04 §3.3.1): `markdown.rs` produz o IR rico, os emissores Typst/DOCX o consomem, sem uma segunda leitura do Markdown | T13, T21 |
+| T28 | Análise (VAD/STT) num thread próprio com canal limitado (RFC 01 §3.3), para que um `AnalysisSink` lento nunca atrase a drenagem dos anéis; a CLI passa a mostrar `analysis_disabled` | T24 |
 
 ### Divisão em lotes (aprovada pelo mantenedor em 2026-12-15; o lote 4 começa agora)
 
@@ -371,8 +372,8 @@ O critério é o mesmo da onda 1: nenhuma tarefa de um lote edita o mesmo arquiv
 | Lote  | Tarefas            | Por quê                                                                                                                                                            |
 | ----- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **4** ✅ | T13, T14, T17, T20 | Áreas disjuntas: conversor + `apps/cli` (T13); storage e filas (T14); crate nova do worker STT (T17); CI e docs (T20)                                              |
-| **5** 🔵 | T15, T16, T21, T24, T25 | T15 mexe no summarizer e na crate nova `kage-mod-llm`; T16 na CLI (`record`); T21 no conversor (depois da T13); T24 só no `kage-core-audio/src/ingest.rs`; T25 no router, em `router_jobs.rs` e no mapeamento de erro do `whisper_worker.rs`. Integração: T24 e T25 primeiro, porque a `ProviderFailure` nova pode exigir ajuste na T15 |
-| **6** | T18, T19, T22, T23, T26, T27 | T18, T19, T22 e T23 mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6). T26 mexe em stt/worker e T27 no conversor (depois da T21) |
+| **5** ✅ | T15, T16, T21, T24, T25 | T15 mexe no summarizer e na crate nova `kage-mod-llm`; T16 na CLI (`record`); T21 no conversor (depois da T13); T24 só no `kage-core-audio/src/ingest.rs`; T25 no router, em `router_jobs.rs` e no mapeamento de erro do `whisper_worker.rs`. Integração: T24 e T25 primeiro, porque a `ProviderFailure` nova pode exigir ajuste na T15 |
+| **6** | T18, T19, T22, T23, T26, T27, T28 | T18, T19, T22 e T23 mexem na `kage-core-cli` (`main.rs`, `live.rs`) e a T18 também no storage: o orquestrador isola uma área por tarefa; se não der, viram lotes de 1 ou 2 (a decidir ao abrir o lote 6). T26 mexe em stt/worker e T27 no conversor (depois da T21) |
 
 
 Decisões do mantenedor (2026-12-15), registradas antes do lote 4:
@@ -399,11 +400,21 @@ Decisões sobre as pendências do lote 4 (2026-12-15, delegadas pelo mantenedor 
 
 ### Lote 5 (aberto em 2026-12-15): fichas
 
-Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core entram primeiro, e a T15 por último, porque depende da `ProviderFailure` da T25.
+Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core entram primeiro, e a T15 por último, porque depende da `ProviderFailure` da T25. (Na prática, a T25 entrou antes da T24, porque as áreas são separadas.)
+
+**Lote 5 concluído (2026-12-16):** T24 ✅, T25 ✅, T15 ✅, T21 ⏳ CI Linux, T16 ⏳ hardware. Checagens verdes na árvore final (563 testes passaram, 0 falharam, 7 ignorados). Revisores independentes em T24, T25, T21 e T15: nenhum bloqueante; os achados importantes foram corrigidos pelos subagentes antes da integração. **Pendências que o lote deixou:**
+- **AGENTS.md §3 × sink lento:** um `AnalysisSink` lento (sem pânico) ainda segura a leitura dos anéis seguintes, porque roda no mesmo thread da ingestão. → **T28**.
+- **CLI:** não mostra `CoreEvent::AudioAnalysisDisabled` nem lê `IngestReport.analysis_disabled`.
+- **`ProviderFailure`:** a conexão recusada do Ollama local, o 404 de modelo inexistente e os casos `BACKEND_UNAVAILABLE`/`ASSETS_NOT_INSTALLED` do Apple Speech ainda não usam `Unavailable`; 3xx/404 viram `InvalidRequest` e bloqueiam o failover.
+- **Router:** o `waiter` padrão do `ResilientRouter` é `std::thread::sleep` dentro de código async; a chave de idempotência não deduplica (a derivada da requisição fica para o consumidor da fila); `RecoveryReport` não conta os jobs que o `doctor` manda para `dead_letter`.
+- **Resumos:** `summaries.provider_used` gravado pelo storage continua vazio (`update_summary` não recebe o provedor); consumidor do job `summarize_session` e comando `kage summarize` ainda não existem.
+- **Idioma por segmento:** `TranscriptSegment` sem campo de idioma (decisão do mantenedor; proposta `language: Option<String>`).
+- **PDF:** o código só-Linux da T21 roda pela 1ª vez no CI; no app desktop, o `RLIMIT_AS` de 1 GiB precisa ser medido com as bibliotecas do Tauri.
+- **Flake de tempo real:** `kage-core-audio::tests::dual_track_session_records_aligned_stereo_and_feeds_analysis` (tolerância de ±60 ms) falhou uma vez sob carga em dois worktrees; passou nas reexecuções.
 
 ### T24: Anti-perda no `ingest.rs` (AGENTS.md §3) · Marco 0 (robustez)
 
-- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** nada.
+- **Status:** ✅ concluída · **Lote 5** · **Depende de:** nada. · **Commits:** `860d124` + `6b7bebc` (integrados em `7429b0d` e `e726186`). Revisor independente: sem bloqueantes; 2 ajustes aplicados (o `Drop` do sink que entrou em pânico só roda depois do `recorder.finish()`; flush/fsync também nas voltas ociosas). Latência extra da análise (mock, debug): média 0,9–5,6 ms, máximo 12–36 ms. `IngestReport` ganha `analysis_disabled` e `analysis_delay`; `CoreEvent::AudioAnalysisDisabled`. **Limite:** o sink roda no mesmo thread, então um sink lento (sem pânico) ainda segura a leitura dos anéis seguintes (folga de ~5 s); análise num thread próprio fica como tarefa futura (T28).
 - **Área:**
   - `crates/core/kage-core-audio/src/ingest.rs` (código e testes);
   - `crates/core/kage-core-bus/src/lib.rs`: **só** uma variante nova em `CoreEvent` (por exemplo `AudioAnalysisDisabled { session_id, reason }`).
@@ -424,7 +435,7 @@ Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core
 
 ### T25: Contrato de `DurableJobQueue` + `ProviderFailure::Unavailable` · Marco 2, fatia 1
 
-- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** T14 e T17 integradas.
+- **Status:** ✅ concluída · **Lote 5** · **Depende de:** T14 e T17 integradas. · **Commits:** `895718c` + `9719b5a` (integrados em `02a248e` e `47b8a81`). Revisor independente: sem bloqueantes; ajustes aplicados (a varredura para `dead_letter` só atinge jobs dentro da janela do `claim`; contrato compartilhado mais forte; `Unavailable` em todos os candidatos enfileira com `transient_cooldown`; `enqueue` com `id` repetido vira no-op; ordem de empate estável; `limit = 0` devolve vazio; `Spawn PermissionDenied` → `Unavailable`). Trait nova: `claim_due_jobs(domain, limit, now_ms, lease_until_ms)` e `mark_*`/`schedule_retry` com `&JobLease` (fencing por `attempts` + `lease_until_ms`, sem migração), `QueueError::LeaseLost`, `DEFAULT_MAX_ATTEMPTS = 12`. **Exceção documentada:** o `requeue_stale_jobs` do `doctor` manda para `dead_letter` o job de lease vencido sem tentativas, mesmo sem novo dono.
 - **Área:**
   - `crates/core/kage-core-router/**`;
   - `crates/core/kage-core-storage/src/router_jobs.rs`;
@@ -453,7 +464,7 @@ Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core
 
 ### T21: Motor PDF num worker encerrável · Marco 2, fatia 3 (RFC 07 risco #7)
 
-- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** T04 e T13 integradas.
+- **Status:** ⏳ primeiro run do CI Linux · **Lote 5** · **Depende de:** T04 e T13 integradas. · **Commits:** `6baea7e` + `446c5bb` (integrados em `09d4f0d` e `c477116`). Revisor independente: sem bloqueantes; ajustes aplicados (vigia do pai sem corrida + `PR_SET_PDEATHSIG` no Linux; estouro de memória no Linux reconhecido também por `SIGABRT`/pânico de alocação; tetos do protocolo nos dois lados; `rlim_t` sem assumir 64 bits). Um processo por documento; padrões 30 s e 1 GiB. macOS: `proc_pid_rusage` a cada 50 ms (limite não rígido); Linux: `setrlimit(RLIMIT_AS)` + `MALLOC_ARENA_MAX=2`; todos os Unix: `RLIMIT_CORE=0`. Benchmark em `--release` pelo worker: mediana 37–38 ms (meta < 300 ms). `kage convert --to pdf` usa o worker (`kage __pdf-worker`). **O código só-Linux nunca foi compilado aqui**: o job `linux` do CI é o primeiro teste.
 - **Área:**
   - `crates/modules/kage-mod-converter/src/pdf/**` (por exemplo `pdf/worker.rs` e `pdf/isolated.rs`, novos);
   - `crates/modules/kage-mod-converter/src/bin/kage-pdf-worker.rs` (novo);
@@ -485,7 +496,7 @@ Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core
 
 ### T16: Idioma por canal + "bleed gate" · Marco 1 (qualidade da transcrição)
 
-- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** T01 integrada.
+- **Status:** ⏳ hardware · **Lote 5** · **Depende de:** T01 integrada. · **Commit:** `f82888e` (integrado em `825d7dd`). Sem revisor independente (só CLI, tudo coberto por testes sintéticos). Bleed gate em `kage-core-cli/src/bleed.rs`: RMS em janelas de 40 ms, referência = máximo do sistema em −300/+80 ms, razão 0,25, fala passa com 240 ms de voz própria; ligado por padrão no `record` dual-track e no `transcribe` estéreo (`--no-bleed-gate`, `--bleed-ratio`). **Desvio:** o `TranscriptSegment` não tem campo de idioma, então o idioma por canal vale no reconhecedor e o `language_hint` fica na sessão (campo por segmento = decisão do mantenedor). Corrigido de passagem: `transcribe --channel mic` com arquivo mono.
 - **Área:**
   - `crates/core/kage-core-cli/src/{main.rs, record.rs, recording.rs, live.rs, transcribe.rs, transcription.rs}`;
   - `crates/core/kage-core-cli/src/bleed.rs` (novo) e o `pub mod`/`mod` no `lib.rs` da CLI;
@@ -509,7 +520,7 @@ Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core
 
 ### T15: Clientes LLM BYOK (`kage-mod-llm`) + resumo persistido · Marco 2, fatia 2
 
-- **Status:** 🔵 em andamento · **Lote 5** · **Depende de:** T06, T07 e T11 integradas.
+- **Status:** ✅ concluída (teste com chave real opcional, `#[ignore]`) · **Lote 5** · **Depende de:** T06, T07 e T11 integradas. · **Commits:** `7dc3931` + `d832799` (integrados em `ec6e820` e `8808428`). Revisor independente: sem bloqueantes; ajustes aplicados (chave só por `https` fora do loopback; modelos `*-cloud` do Ollama são `CloudApi`; redação testada nos erros do `serde`; `base_url` sem query/fragmento; falha do cofre → `Auth`; `Zeroizing` + `trim()` da chave; `durable = false` no adaptador; provedor que respondeu vai ao frontmatter). Deps: `reqwest =0.12.28` (`rustls-tls`) e `zeroize =1.9.2`, ambos já no grafo. **Desvio:** o router roteia `ChatRequest`/`ChatResponse` (por chamada do map-reduce), não `SummaryRequest` (RFC 02 §7.4).
 - **Área:**
   - `crates/modules/kage-mod-llm/**` (nova);
   - `crates/modules/kage-mod-summarizer/**`;
