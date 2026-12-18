@@ -94,11 +94,16 @@ impl StreamResampler {
 /// As fontes têm relógios independentes; quando uma trilha atrasa mais que `max_lead_frames`
 /// (dispositivo trocando, stream parado), a trilha atrasada é preenchida com silêncio para que a
 /// outra nunca seja perdida nem fique desalinhada indefinidamente.
+///
+/// O silêncio entra sempre **no fim** da fila da trilha atrasada, depois de tudo o que ela já
+/// empurrou. Quem usa o alinhador (a ingestão) lê [`Self::padded_frames_per_track`] para pôr o
+/// mesmo silêncio na análise daquela trilha e não inseri-lo de novo quando ela voltar.
 pub struct DualTrackAligner {
     mic: VecDeque<f32>,
     system: VecDeque<f32>,
     max_lead_frames: usize,
-    padded_frames: u64,
+    /// Silêncio inserido por trilha: `[mic, sistema]`.
+    padded: [u64; 2],
 }
 
 impl DualTrackAligner {
@@ -107,7 +112,7 @@ impl DualTrackAligner {
             mic: VecDeque::new(),
             system: VecDeque::new(),
             max_lead_frames,
-            padded_frames: 0,
+            padded: [0; 2],
         }
     }
 
@@ -119,9 +124,14 @@ impl DualTrackAligner {
         self.system.extend(samples);
     }
 
-    /// Frames de silêncio inseridos para compensar atraso de uma das trilhas.
+    /// Frames de silêncio inseridos para compensar atraso de uma das trilhas (as duas somadas).
     pub fn padded_frames(&self) -> u64 {
-        self.padded_frames
+        self.padded[0] + self.padded[1]
+    }
+
+    /// Frames de silêncio inseridos em cada trilha: `[mic, sistema]`.
+    pub fn padded_frames_per_track(&self) -> [u64; 2] {
+        self.padded
     }
 
     /// Emite em `out` os frames estéreo prontos. Com `finish = true`, completa a trilha menor com zeros.
@@ -133,13 +143,13 @@ impl DualTrackAligner {
             } else {
                 lead - self.max_lead_frames
             };
-            let lagging = if self.mic.len() < self.system.len() {
-                &mut self.mic
+            let (lagging, idx) = if self.mic.len() < self.system.len() {
+                (&mut self.mic, 0)
             } else {
-                &mut self.system
+                (&mut self.system, 1)
             };
             lagging.extend(std::iter::repeat_n(0.0, excess));
-            self.padded_frames += excess as u64;
+            self.padded[idx] += excess as u64;
         }
         let ready = self.mic.len().min(self.system.len());
         out.reserve(ready * 2);
@@ -223,5 +233,27 @@ mod tests {
         a.drain_into(&mut out, false);
         assert_eq!(out.len(), 40 * 2, "emite tudo além do lead máximo");
         assert_eq!(a.padded_frames(), 40);
+    }
+
+    #[test]
+    fn aligner_reports_padding_per_track() {
+        let mut a = DualTrackAligner::new(10);
+        let mut out = Vec::new();
+        a.push_mic(&[0.5; 50]); // sistema parado: 40 de silêncio no sistema
+        a.drain_into(&mut out, false);
+        assert_eq!(a.padded_frames_per_track(), [0, 40]);
+        a.push_system(&[0.2; 70]); // sistema volta à frente: 50 de silêncio no mic
+        a.drain_into(&mut out, false);
+        assert_eq!(a.padded_frames_per_track(), [50, 40]);
+        a.push_mic(&[0.5; 15]);
+        a.drain_into(&mut out, true); // fim: completa o sistema (10 na fila contra 15 do mic)
+        assert_eq!(a.padded_frames_per_track(), [50, 45]);
+        assert_eq!(a.padded_frames(), 95);
+        // O silêncio entra no fim da fila da trilha atrasada, depois do que ela já empurrou.
+        let system: Vec<f32> = out.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(system.len(), 115);
+        assert_eq!(&system[..40], &[0.0; 40]);
+        assert_eq!(&system[40..110], &[0.2; 70]);
+        assert_eq!(&system[110..], &[0.0; 5]);
     }
 }
