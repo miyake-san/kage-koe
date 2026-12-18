@@ -8,7 +8,18 @@
 
 ---
 
-## Estado atual (2026-12-16)
+## Estado atual (2026-12-18)
+
+- **Lote 6 no `origin`** (push aprovado, `2db8258`) e **CI verde pela 1ª vez** (run 50289365775, Linux e macOS).
+- **Hardware 2026-12-18** (detalhe na seção "Hardware em 2026-12-18" de [`tarefas.md`](docs/handoff/tarefas.md)):
+  - validadas **T10** (SpeechAnalyzer 14/14 e legado 11/11 no `live_probe`), **T17** e **T23** (`whisper-metal` compilou e transcreve pela CLI), **T18**, **T22** e **T29**;
+  - pelo CI, **T20**, **T21** e **T30**.
+- **Achados que viram o lote 7 proposto (T31–T34, aguarda o "pode seguir"):**
+  - **T31, importante:** os timestamps ao vivo da trilha que começa atrasada ficam adiantados pelo atraso (8,96 s na sessão `1b0b6fba`), o que também desalinha o bleed gate; o arquivo está certo.
+  - **T32:** finais só com pontuação (`"."`).
+  - **T33:** o watchdog reconstrói o tap ocioso a cada 3 s.
+  - **T34:** `speech status` antes da 1ª permissão.
+- **T15 com chave real:** o Gemini respondeu 503 (sobrecarga do provedor, classificado como `Transient`); falta só repetir.
 
 - **Lote 6 (onda 2) integrado** (2026-12-16) em 3 sublotes, checagens verdes na árvore final (fmt, test com 657 passados / 0 falhas / 9 ignorados, clippy `-D warnings`, clippy `macos-live`, `swift build`, `verify-boundaries`). Sem revisores independentes (limite de uso); o orquestrador conferiu a migração v4 e o escape do HTML. Detalhes e pendências na seção "Lote 6" de [`tarefas.md`](docs/handoff/tarefas.md).
   - ✅ **T19** logs com redação; **T26** `kage-worker-protocol` (ciclo stt ↔ worker acabou); **T27** `DocumentIr` estruturado (PDF idêntico); **T28** análise num thread próprio (sink lento não atrasa o disco: AGENTS.md §3 cumprido).
@@ -26,7 +37,7 @@
   - **T13** — emissor Typst + DOCX com texto sempre escapado (revisor: sem fuga; 4 ajustes) e o binário **`kage convert`** (`apps/cli`). Benchmark do PDF: mediana 20,6 ms.
   - **T20 ⏳** — CI (`.github/workflows/ci.yml`, jobs linux e macOS) e 3 diagramas Mermaid; o CI só roda depois do push.
 
-- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `3dcb5e0` (T23) · **`origin`:** `1c06611` (push do lote 5); o lote 6 está só local. Push só com nova aprovação explícita.
+- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `3dcb5e0` (T23) · **`origin`:** `2db8258` (push do lote 6, 2026-12-18). Push só com nova aprovação explícita.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
   - **T04 motor PDF Typst** — `kage-mod-converter/src/pdf/`: `KageTypstWorld` com FS virtual em memória (sem disco real, sem rede), fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1) embutidas, `render_pdf` determinístico, `typst =0.15.1`. Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms. Sandbox auditada por revisor: 37 documentos hostis, nenhum escapa. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de 65.535 `FileId`, cache do `comemo`): rodar em worker com timeout (T21).
   - **T08 scheduler** — `kage-mod-scheduler`: cron (croner + chrono-tz, DST testado), catch-up coalescido, lock `fs2`, plano incremental por SHA-256 (`ArtifactHashStore` em memória), destino `LocalFolder` atômico com nomes sanitizados. Sem loop nem SQLite.
@@ -83,19 +94,17 @@
 
 - **Testes em hardware/TCC** (mic, áudio do sistema, fala): o mantenedor roda e cola a saída. Pendentes:
   - **troca de saída de áudio durante a captura (§4.0):** é o que falta para fechar o Marco 0;
-  - **T17, Whisper real** ([`como-testar.md` §2k](docs/handoff/como-testar.md)): `brew install cmake`, compilar com `--features whisper-metal` e rodar o teste `#[ignore]`; **o `WhisperEngine` nunca foi compilado**;
-  - **T20, CI** ([`como-testar.md` §2l](docs/handoff/como-testar.md)): conferir os jobs `linux` e `macos` na aba Actions depois do push (o `linux` é o 1º teste do código só-Linux da T21);
-  - **T16, bleed gate e idioma por canal** ([`como-testar.md` §2n](docs/handoff/como-testar.md)): sem fone, com vídeo tocando; calibra o `--bleed-ratio`;
-  - **T15, LLM real** (opcional, [`como-testar.md` §2o](docs/handoff/como-testar.md)): grava a chave no Keychain por conta própria;
-  - **Lote 6:** Apple Speech, `speech install` e idioma por segmento (T22/T29/T28, §2p); retranscrição (T18, §2q); Whisper na CLI (T17/T26/T23, §2r, precisa de `cmake`); logs (T19, §2s, opcional);
-  - **T13, `kage convert`** ([`como-testar.md` §2m](docs/handoff/como-testar.md)): conferir o PDF e o DOCX à mão (sem permissão do macOS);
-  - **T10, `SpeechAnalyzer` × `SFSpeechRecognizer`** ([`como-testar.md` §2j](docs/handoff/como-testar.md)): o resultado decide se o `SequentialRecognizer` pode virar paralelo.
+  - **T16, bleed gate** ([`como-testar.md` §2n](docs/handoff/como-testar.md)): sem fone, com vídeo tocando; calibra o `--bleed-ratio`. Melhor depois da T31 (hoje o gate ao vivo compara janelas deslocadas quando o sistema começa atrasado);
+  - **T15, LLM real** (opcional, [`como-testar.md` §2o](docs/handoff/como-testar.md)): o 1º teste deu 503 do Gemini; repetir;
+  - **T29:** ver um segmento `en-US` no canal remoto (`record --lang-remote en-US` com fala em inglês tocando);
+  - **T19, logs** (§2s, opcional); **T13, `kage convert`** ([`como-testar.md` §2m](docs/handoff/como-testar.md)): conferir o PDF e o DOCX à mão.
+  - **T10 validada (2026-12-18):** decidir se o `SequentialRecognizer` pode virar paralelo continua fora da onda 2.
 - **Decisões em aberto:**
   - 4: identidade TCC das CLIs;
   - 1–3 da auditoria: `hud`, diarização em processo × worker, G2P do Kokoro (em [`validation-and-improvements.md`](docs/rfcs/validation-and-improvements.md) §5);
   - **onda 2:** decisões de lotes, `ArtifactHashStore`, `kage-mod-llm`, SHA do Whisper, RFC 08 §6 e pendências do lote 4 já tomadas em 2026-12-15 (ver [`tarefas.md`](docs/handoff/tarefas.md)). Para a T17 compilar o Whisper de verdade, o mantenedor precisa de `brew install cmake` (sem ele, a feature `whisper` fica desligada);
-  - **push do lote 6** (só com aprovação): é o que faz o CI corrigido pela T30 rodar;
-  - **próximo trabalho** (sem lote 7 planejado): consumidor das filas, `kage summarize`, motor de workflows (RFC 08), rpath do Swift nos testes `macos-live`.
+  - **lote 7 proposto** (T31–T34, correções do hardware de 2026-12-18): aguarda o "pode seguir";
+  - **depois:** consumidor das filas, `kage summarize`, motor de workflows (RFC 08), rpath do Swift nos testes `macos-live`, `actions/cache` com Node 24.
 - **Push / PR para `main`:** só com aprovação explícita.
 - **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa.
 
@@ -112,6 +121,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-18 | push `1c06611..2db8258`; (docs) | **Push do lote 6 aprovado; CI verde pela 1ª vez.** Hardware do mantenedor (§2o a §2r): T10, T17, T18, T22, T23 e T29 validadas; T20, T21 e T30 confirmadas pelo CI. Achados viram o lote 7 proposto: T31 (timestamps ao vivo da trilha atrasada, 8,96 s), T32 (final `"."`), T33 (watchdog do tap ocioso), T34 (`speech status` sem permissão). Gemini 503 no §2o (provedor). | Claude (orquestrador) |
 | 2026-12-15 | T14 `0e156b9`,`a264fa1`; T17 `4a57e1e`,`9bff4df`; T13 `3130b37`; T20 `3b31d09` (lote 4 integrado e consolidado) | **Lote 4 da onda 2**: filas SQLite e `ArtifactHashStore` no bus (T14); `kage-worker-stt` e Whisper isolado (T17, ⏳ hardware, feature `whisper` nunca compilada); emissor Typst/DOCX e `kage convert` (T13); CI e diagramas (T20, ⏳). Revisores independentes em T13, T14 e T17: nenhum bloqueante; os achados importantes que cabiam na área de cada tarefa foram corrigidos por devolução ao subagente, e o restante (contrato do router, IR, ciclo de crates) ficou registrado como pendência. Decisões do mantenedor registradas: RFC 08 A2, trait no bus, `kage-mod-llm`, SHA-256 do Whisper. | Claude (orquestrador) |
 | 2026-12-15 | `60b93c6` | **Pendências do lote 4 decididas por delegação:** AGENTS.md §2 (`kage-worker-stt`) e §3 (garantia explícita) editados; `opt-level = 3` do Typst aplicado (`emit_pdf` debug 8,00 s → 0,61 s); tarefas novas T24 (anti-perda no `ingest.rs`), T25 (contrato da fila + `ProviderFailure::Unavailable`), T26 (`kage-worker-protocol`) e T27 (`RichDoc` → `ir.rs`). Registro na RFC 07 §6.1.1. | Claude (orquestrador) |
 | 2026-12-16 | T25 `02a248e`,`47b8a81`; T24 `7429b0d`,`e726186`; T16 `825d7dd`; T21 `09d4f0d`,`c477116`; T15 `ec6e820`,`8808428` (lote 5 integrado e consolidado) | **Lote 5 da onda 2**: contrato da fila com fencing e `Unavailable` (T25); disco antes da análise e pânico isolado (T24); bleed gate e idioma por canal (T16, ⏳ hardware); PDF num worker com timeout e limite de memória (T21, ⏳ CI Linux); `kage-mod-llm` e resumo persistido (T15). Revisores em T24, T25, T21 e T15, sem bloqueantes; ajustes devolvidos aos subagentes antes da integração. Sessão interrompida uma vez por limite de uso; os 3 agentes retomaram de onde pararam. Tarefa nova T28 (análise num thread próprio). Push aprovado pelo mantenedor. | Claude (orquestrador) |
