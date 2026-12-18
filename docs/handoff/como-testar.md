@@ -289,9 +289,13 @@ export KAGE_LLM_BASE_URL=https://api.anthropic.com
 export KAGE_LLM_MODEL=SEU_MODELO_AQUI
 ```
 ```bash
+export KAGE_LLM_KIND=gemini
+export KAGE_LLM_BASE_URL=https://generativelanguage.googleapis.com
+export KAGE_LLM_MODEL=gemini-4-hydrogen
+
 cargo test -p kage-mod-summarizer --test live_llm -- --ignored --nocapture
 ```
-Esperado: o resumo em Markdown impresso, com `template_id: executive-minutes` e o provedor que respondeu no frontmatter, e o teste ok. Na 1ª leitura, o macOS pode pedir para liberar o acesso ao item do Keychain.
+Esperado: o resumo em Markdown impresso, com `template_id: executive-minutes` e o provedor que respondeu no frontmatter, e o teste ok. Na 1ª leitura, o macOS abre uma janela dizendo que o binário de teste (`live_llm-…`) quer usar o item `dev.miyake.kagekoe` e pede "a senha das chaves 'login'": é a senha do seu usuário do Mac (a de login), e quem a confere é o próprio macOS, não o programa. Digite e clique em **Permitir** (ou **Sempre Permitir**). Ela aparece porque o item foi criado pelo `security` e só ele está liberado; como o binário de teste muda a cada compilação (ainda sem assinatura persistente, ADR-0003), a pergunta pode voltar depois de recompilar.
 
 ### 2p. Apple Speech: `speech status|install`, backend visível e fala vazia (T22; pede permissão de fala)
 
