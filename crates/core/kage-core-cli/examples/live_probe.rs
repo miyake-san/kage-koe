@@ -129,7 +129,7 @@ fn drain(rx: &Receiver<SttStreamEvent>, finals: &mut Vec<SttStreamEvent>, errors
             *errors += 1;
             print!("\x1b[2K\r");
             println!("  ⚠ {} {}", live::label(ev.channel), ev.text);
-        } else if !ev.text.trim().is_empty() {
+        } else if kage_core_cli::speech_text::has_speech(&ev.text) {
             print!("\x1b[2K\r");
             println!("{}", live::format_line(&ev));
             finals.push(ev);

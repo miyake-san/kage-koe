@@ -38,6 +38,7 @@ use kage_core_vad::{SegmentEvent, SpeechSegmenter, VadConfig, VoiceActivityDetec
 use thiserror::Error;
 
 use crate::bleed::{BleedGateConfig, GateAction, MicBleedFilter};
+use crate::speech_text::has_speech;
 
 /// Idioma de cada canal: `mic` é "Você" (`--lang`), `remote` é "Remoto" (`--lang-remote`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -498,14 +499,14 @@ impl ActiveRecording {
         if let Some(rx) = &self.stt_events {
             while let Ok(ev) = rx.try_recv() {
                 if !ev.is_final {
-                    if !ev.text.trim().is_empty() {
+                    if has_speech(&ev.text) {
                         out.partials.push((ev.channel, ev.text));
                     }
                     continue;
                 }
                 if ev.is_error() {
                     out.provider_errors.push((ev.channel, ev.text));
-                } else if !ev.text.trim().is_empty() {
+                } else if has_speech(&ev.text) {
                     let language = self.languages.as_ref().map(|l| l.for_channel(ev.channel));
                     let segment = ev.to_segment_in(self.session_id, language);
                     out.segments.push(segment.clone());
@@ -685,13 +686,24 @@ mod tests {
         }
     }
 
+    /// O que o reconhecedor falso responde no fim de cada fala.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// `[locale] fala de N ms`.
+        Echo,
+        /// Um erro do provedor (`[erro 301: …]`).
+        Error,
+        /// No mic, uma legenda parcial e depois o final com este texto; nos outros canais, `Echo`.
+        Mic(&'static str),
+    }
+
     /// Reconhecedor falso: responde o final na hora, com o locale e a duração da fala no texto.
     struct EchoStt {
         channel: AudioChannelSource,
         locale: String,
         tx: Sender<SttStreamEvent>,
         current: Option<(u64, u64, usize)>,
-        reply_error: bool,
+        reply: Reply,
     }
 
     impl StreamingSttSession for EchoStt {
@@ -710,21 +722,25 @@ mod tests {
         }
         fn end_utterance(&mut self) -> Result<(), ProviderFailure> {
             let (id, start_ms, n) = self.current.take().expect("fala aberta");
-            let text = if self.reply_error {
-                "[erro 301: Recognition request was canceled]".to_string()
-            } else {
-                format!("[{}] fala de {} ms", self.locale, n / 16)
-            };
-            let _ = self.tx.send(SttStreamEvent {
+            let event = |text: String, is_final: bool| SttStreamEvent {
                 channel: self.channel,
                 utterance_id: id,
                 start_ms,
                 end_ms: start_ms + n as u64 / 16,
                 text,
-                is_final: true,
+                is_final,
                 confidence: Some(0.9),
                 provider: "echo".into(),
-            });
+            };
+            let text = match self.reply {
+                Reply::Error => "[erro 301: Recognition request was canceled]".to_string(),
+                Reply::Mic(text) if self.channel == AudioChannelSource::LocalMic => {
+                    let _ = self.tx.send(event(text.to_string(), false));
+                    text.to_string()
+                }
+                Reply::Echo | Reply::Mic(_) => format!("[{}] fala de {} ms", self.locale, n / 16),
+            };
+            let _ = self.tx.send(event(text, true));
             Ok(())
         }
     }
@@ -754,10 +770,10 @@ mod tests {
         }
     }
 
-    fn transcription(mode: CaptureMode, reply_error: bool) -> Transcription {
+    fn transcription(mode: CaptureMode, reply: Reply) -> Transcription {
         transcription_with(
             mode,
-            reply_error,
+            reply,
             &ChannelLanguages::uniform("pt-BR"),
             Some(BleedGateConfig::default()),
         )
@@ -765,7 +781,7 @@ mod tests {
 
     fn transcription_with(
         mode: CaptureMode,
-        reply_error: bool,
+        reply: Reply,
         languages: &ChannelLanguages,
         bleed_gate: Option<BleedGateConfig>,
     ) -> Transcription {
@@ -778,7 +794,7 @@ mod tests {
                 locale: locale.to_string(),
                 tx: results_tx.clone(),
                 current: None,
-                reply_error,
+                reply,
             })
         })
         .unwrap();
@@ -823,7 +839,7 @@ mod tests {
             EventBus::new(64),
             Box::new(backend),
             request(mode, "Bleed"),
-            Some(transcription_with(mode, false, languages, bleed_gate)),
+            Some(transcription_with(mode, Reply::Echo, languages, bleed_gate)),
             languages.clone(),
         )
         .await
@@ -952,7 +968,7 @@ mod tests {
             bus.clone(),
             Box::new(backend),
             request(mode, "Idiomas"),
-            Some(transcription_with(mode, false, &languages, None)),
+            Some(transcription_with(mode, Reply::Echo, &languages, None)),
             languages,
         )
         .await
@@ -990,7 +1006,7 @@ mod tests {
             EventBus::new(16),
             Box::new(backend),
             request(CaptureMode::MicOnly, "Sem idioma"),
-            Some(transcription(CaptureMode::MicOnly, false)),
+            Some(transcription(CaptureMode::MicOnly, Reply::Echo)),
         )
         .await
         .unwrap();
@@ -1086,7 +1102,7 @@ mod tests {
             bus.clone(),
             Box::new(backend),
             request(CaptureMode::MeetingDualTrack, "Reunião de teste"),
-            Some(transcription(CaptureMode::MeetingDualTrack, false)),
+            Some(transcription(CaptureMode::MeetingDualTrack, Reply::Echo)),
         )
         .await
         .unwrap();
@@ -1199,7 +1215,7 @@ mod tests {
             EventBus::new(16),
             Box::new(backend),
             request(CaptureMode::MicOnly, "Erros"),
-            Some(transcription(CaptureMode::MicOnly, true)),
+            Some(transcription(CaptureMode::MicOnly, Reply::Error)),
         )
         .await
         .unwrap();
@@ -1218,6 +1234,69 @@ mod tests {
         assert!(errors
             .iter()
             .all(|(ch, text)| *ch == AudioChannelSource::LocalMic && text.contains("301")));
+    }
+
+    /// T32 (hardware 2026-12-18): o reconhecedor fechou uma fala do mic com o final `"."`. Ele não
+    /// vira legenda, frase, evento nem linha do `transcript.*`; a fala do sistema segue normal.
+    #[tokio::test]
+    async fn a_punctuation_only_final_is_not_a_phrase() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let bus = EventBus::new(64);
+        let mut events = bus.subscribe();
+        let mode = CaptureMode::MeetingDualTrack;
+        let backend = FiniteMock(MockAudioBackend::new(
+            Some(sine(48_000, 1)),
+            Some(sine(48_000, 2)),
+            Duration::from_secs(2),
+        ));
+        let rec = start(
+            store.clone(),
+            bus.clone(),
+            Box::new(backend),
+            request(mode, "Ponto"),
+            Some(transcription_with(
+                mode,
+                Reply::Mic("."),
+                &ChannelLanguages::uniform("pt-BR"),
+                None,
+            )),
+        )
+        .await
+        .unwrap();
+        let shown = Mutex::new((Vec::new(), Vec::new()));
+        let outcome = rec
+            .stop(|p| {
+                let mut shown = shown.lock().unwrap();
+                shown.0.extend(p.partials.iter().map(|(_, t)| t.clone()));
+                shown.1.extend(p.segments.iter().map(|s| s.text.clone()));
+            })
+            .await
+            .unwrap();
+
+        // O reconhecedor entregou os dois finais; a CLI só aceitou o do sistema.
+        assert_eq!(outcome.stt.unwrap().finals, 2);
+        assert_eq!(outcome.segments_saved, 1, "{outcome:?}");
+        assert_eq!(outcome.finalized.segment_count, 1);
+        let (partials, phrases) = shown.into_inner().unwrap();
+        assert!(partials.is_empty(), "legenda ao vivo: {partials:?}");
+        assert_eq!(phrases.len(), 1, "{phrases:?}");
+        assert!(phrases[0].contains("fala de"), "{phrases:?}");
+
+        let txt = std::fs::read_to_string(&outcome.finalized.transcript_txt_path).unwrap();
+        assert!(txt.contains("Remoto:") && !txt.contains("Você:"), "{txt}");
+        assert_eq!(
+            segment_languages(&outcome),
+            [(AudioChannelSource::SystemAudio, None)]
+        );
+        let mut on_bus = 0;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::TranscriptSegmentReady { segment } = ev {
+                assert_eq!(segment.channel, AudioChannelSource::SystemAudio);
+                on_bus += 1;
+            }
+        }
+        assert_eq!(on_bus, 1);
     }
 
     #[tokio::test]

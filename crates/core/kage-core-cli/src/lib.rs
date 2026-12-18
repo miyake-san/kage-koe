@@ -5,6 +5,7 @@ pub mod bleed;
 pub mod live;
 pub mod logging;
 pub mod recording;
+pub mod speech_text;
 pub mod tcc;
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
 pub mod transcribe;

@@ -394,7 +394,8 @@ pub fn is_error(ev: &SttStreamEvent) -> bool {
     ev.is_error()
 }
 
-/// Grava as frases finais (sem erros nem vazias) em ordem de tempo.
+/// Grava as frases finais (sem erros nem as sem fala, ver [`crate::speech_text::has_speech`]) em
+/// ordem de tempo.
 pub fn write_transcript(path: &Path, finals: &mut [SttStreamEvent]) -> std::io::Result<()> {
     finals.sort_by_key(|e| {
         (
@@ -405,7 +406,7 @@ pub fn write_transcript(path: &Path, finals: &mut [SttStreamEvent]) -> std::io::
     });
     let body: String = finals
         .iter()
-        .filter(|e| !is_error(e) && !e.text.trim().is_empty())
+        .filter(|e| !is_error(e) && crate::speech_text::has_speech(&e.text))
         .map(|e| format_line(e) + "\n")
         .collect();
     std::fs::write(path, body)

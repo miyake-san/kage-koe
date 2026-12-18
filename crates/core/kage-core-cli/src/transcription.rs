@@ -30,6 +30,7 @@ use kage_core_audio::dsp::StreamResampler;
 
 use crate::bleed::{BleedGate, BleedGateConfig, Verdict};
 use crate::recording::ChannelLanguages;
+use crate::speech_text::has_speech;
 
 /// Erros da transcrição em lote.
 #[derive(Debug, Error)]
@@ -659,7 +660,7 @@ fn transcribe_tracks(
     }
     let mut segments: Vec<TranscriptSegment> = events
         .into_iter()
-        .filter(|e| !e.text.trim().is_empty())
+        .filter(|e| has_speech(&e.text))
         .map(|e| TranscriptSegment {
             session_id,
             start_ms: e.start_ms,
@@ -1537,6 +1538,78 @@ mod tests {
                 });
             }
             out
+        }
+    }
+
+    /// Motor falso que responde um texto fixo por canal (T32: o mic devolve `"."`).
+    struct FixedText {
+        chunks: Mutex<Vec<VadSpeechChunk>>,
+        mic: &'static str,
+        system: &'static str,
+    }
+    impl SttEngine for FixedText {
+        fn provider_id(&self) -> &'static str {
+            "fake"
+        }
+        fn submit(&self, chunk: VadSpeechChunk) {
+            self.chunks.lock().unwrap().push(chunk);
+        }
+        fn finish(&self) -> Vec<SttEvent> {
+            self.chunks
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| SttEvent {
+                    channel: c.channel,
+                    start_ms: c.start_ms,
+                    end_ms: c.end_ms,
+                    text: match c.channel {
+                        AudioChannelSource::SystemAudio => self.system,
+                        _ => self.mic,
+                    }
+                    .to_string(),
+                    provider: "fake".into(),
+                })
+                .collect()
+        }
+    }
+
+    /// T32: um final só com pontuação ou marcador (`"."`, `[BLANK_AUDIO]`) não vira segmento.
+    #[tokio::test]
+    async fn finals_without_speech_never_reach_the_transcript() {
+        for (mic, system, kept) in [
+            (".", "Ok.", "Ok."),
+            ("[BLANK_AUDIO]", "はい", "はい"),
+            ("(música)", "12", "12"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let left = burst(48_000, 0.2, 3.0);
+            let right = burst(48_000, 2.0, 3.0);
+            let wav = write_wav(&root.path().join("a.wav"), 48_000, 2, &[left, right]);
+            let engine = Arc::new(FixedText {
+                chunks: Mutex::new(Vec::new()),
+                mic,
+                system,
+            });
+            let out = transcribe_wav(
+                root.path(),
+                engine.clone(),
+                &wav,
+                AudioChannelSource::SystemAudio,
+            )
+            .await
+            .unwrap();
+
+            // O motor recebeu as duas falas; só a do sistema tem fala.
+            assert_eq!(engine.chunks.lock().unwrap().len(), 2);
+            assert_eq!(out.segment_count, 1, "{mic:?}");
+            let txt = std::fs::read_to_string(&out.transcript_txt_path).unwrap();
+            assert!(!txt.contains("Você:"), "{mic:?} entrou no txt: {txt}");
+            assert!(txt.contains(&format!("Remoto: {kept}")), "{txt}");
+            let file: TranscriptFile =
+                serde_json::from_slice(&std::fs::read(&out.transcript_json_path).unwrap()).unwrap();
+            let texts: Vec<_> = file.segments.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, [kept]);
         }
     }
 
