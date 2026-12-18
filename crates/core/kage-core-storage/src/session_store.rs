@@ -1,0 +1,2961 @@
+//! `SessionStore`: pastas legíveis (fonte da verdade) + espelho indexado em SQLite FTS5.
+//!
+//! Ordem invariável *filesystem-first*: o arquivo é gravado atomicamente em disco antes do índice.
+//! Se o índice falhar, `recover_on_startup()` reconcilia a partir do `metadata.json`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use chrono::{DateTime, SecondsFormat, Utc};
+use kage_core_bus::{
+    AudioChannelSource, CaptureMode, SessionId, SessionMetadata, TranscriptSegment,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::atomic::{atomic_write_bytes, sha256_file, sha256_hex, TEMP_MARKER};
+use crate::audio_codec;
+use crate::db::Database;
+use crate::paths::{sanitize_slug, WorkspacePaths};
+use crate::recovery::{repair_ogg_in_place, repair_wav_in_place, RepairedAudio};
+use crate::StorageError;
+
+pub const METADATA_SCHEMA_VERSION: u32 = 1;
+pub const TRANSCRIPT_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_PRIVACY_PROFILE: &str = "HybridWithLocalFallback";
+
+const METADATA_FILE: &str = "metadata.json";
+const TRANSCRIPT_TXT: &str = "transcript.txt";
+const TRANSCRIPT_JSON: &str = "transcript.json";
+/// Cópia do `transcript.json` trocado pela última [`SessionStore::replace_transcript`].
+const TRANSCRIPT_PREV_JSON: &str = "transcript.prev.json";
+const NOTES_FILE: &str = "notes.md";
+const SUMMARY_FILE: &str = "summary.md";
+const WAV_FILE: &str = "audio.wav";
+const FLAC_FILE: &str = "audio.flac";
+/// Ordem de preferência ao detectar o áudio final de uma sessão (FLAC é o padrão, RFC 07 §6.1.2).
+const AUDIO_CANDIDATES: &[(&str, &str)] = &[
+    ("audio.flac", "flac"),
+    ("audio.wav", "wav"),
+    ("audio.opus", "opus"),
+];
+
+/// Formato final do áudio de uma sessão finalizada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalAudioFormat {
+    /// Converte `audio.wav` → `audio.flac` (verificado amostra a amostra) e apaga o WAV.
+    #[default]
+    Flac,
+    /// Mantém o `audio.wav` gravado.
+    Wav,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Recording,
+    Completed,
+    Recovered,
+    Failed,
+}
+
+impl SessionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recording => "recording",
+            Self::Completed => "completed",
+            Self::Recovered => "recovered",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "completed" => Self::Completed,
+            "recovered" => Self::Recovered,
+            "failed" => Self::Failed,
+            _ => Self::Recording,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFileInfo {
+    pub filename: String,
+    pub format: String,
+    #[serde(default)]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default)]
+    pub channels: Option<u16>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub recovered_from_crash: bool,
+}
+
+/// Contrato canônico de `metadata.json` (`schema_version = 1`, RFC 04 §3.1.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMetadataFile {
+    pub schema_version: u32,
+    pub session_id: SessionId,
+    pub slug: String,
+    pub title: String,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    pub capture_mode: CaptureMode,
+    #[serde(default)]
+    pub audio: Option<AudioFileInfo>,
+    #[serde(default)]
+    pub calendar_event_id: Option<String>,
+    #[serde(default)]
+    pub attendees: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub language_hint: Option<String>,
+    #[serde(default)]
+    pub speakers: BTreeMap<String, String>,
+    #[serde(default = "default_privacy_profile")]
+    pub privacy_profile: String,
+    pub status: SessionStatus,
+}
+
+fn default_privacy_profile() -> String {
+    DEFAULT_PRIVACY_PROFILE.to_string()
+}
+
+/// Conteúdo de `transcript.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptFile {
+    pub schema_version: u32,
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub speakers: BTreeMap<String, String>,
+    pub segments: Vec<TranscriptSegment>,
+}
+
+/// Resultado de `finalize_session`, suficiente para publicar `CoreEvent::SessionCompleted`.
+#[derive(Debug, Clone)]
+pub struct FinalizedSession {
+    pub session_id: SessionId,
+    pub session_dir: PathBuf,
+    pub audio_path: Option<PathBuf>,
+    pub transcript_txt_path: PathBuf,
+    pub transcript_json_path: PathBuf,
+    pub segment_count: usize,
+    pub status: SessionStatus,
+    /// Falha não-fatal na conversão para FLAC (o `audio.wav` foi mantido intacto).
+    pub audio_conversion_error: Option<String>,
+}
+
+/// Resultado de [`SessionStore::replace_transcript`].
+#[derive(Debug, Clone)]
+pub struct ReplacedTranscript {
+    pub session_id: SessionId,
+    pub session_dir: PathBuf,
+    pub transcript_txt_path: PathBuf,
+    pub transcript_json_path: PathBuf,
+    /// `transcript.prev.json`, a cópia do `transcript.json` trocado (`None` se não havia um).
+    pub previous_transcript_path: Option<PathBuf>,
+    /// Segmentos finais gravados (os não finais são ignorados, como em `append_segments`).
+    pub segment_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub session_id: SessionId,
+    pub title: String,
+    pub started_at: DateTime<Utc>,
+    pub dir_path: PathBuf,
+    /// Relevância BM25 normalizada (maior = melhor).
+    pub score: f64,
+    pub snippet: String,
+    pub matched_start_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: SessionId,
+    pub title: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub duration_ms: u64,
+    pub capture_mode: String,
+    pub status: SessionStatus,
+    pub dir_path: PathBuf,
+    pub segment_count: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub temp_files_cleaned: usize,
+    pub audio_headers_repaired: usize,
+    pub orphaned_sessions_reindexed: usize,
+    pub interrupted_sessions_recovered: usize,
+    /// Jobs de fila durável (`router_jobs`/`pipeline_jobs`) encontrados em `running` com o
+    /// lease vencido e devolvidos para a fila como `pending` no startup.
+    pub stale_jobs_requeued: usize,
+    /// `.part` que não puderam ser reparados (deixados intactos para inspeção manual).
+    pub unrecoverable_parts: Vec<PathBuf>,
+    /// `.part` modificados recentemente: considerados gravação ativa de outro processo e ignorados.
+    pub skipped_active_parts: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct IndexStats {
+    pub sessions: u64,
+    pub segments: u64,
+    pub recording: u64,
+}
+
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    async fn recover_on_startup(&self) -> Result<RecoveryReport, StorageError>;
+    async fn create_session(
+        &self,
+        session_id: SessionId,
+        mode: CaptureMode,
+        started_at: DateTime<Utc>,
+        metadata: &SessionMetadata,
+    ) -> Result<PathBuf, StorageError>;
+    /// Persiste apenas segmentos `is_final`; retorna quantos foram gravados.
+    async fn append_segments(&self, segments: &[TranscriptSegment]) -> Result<usize, StorageError>;
+    async fn finalize_session(
+        &self,
+        session_id: SessionId,
+        ended_at: DateTime<Utc>,
+    ) -> Result<FinalizedSession, StorageError>;
+    async fn save_manual_notes(
+        &self,
+        session_id: SessionId,
+        markdown: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<String, StorageError>;
+    /// Gravador outbox de resumo: `summary.md` atômico em disco, linha em `summaries` e FTS
+    /// atualizados numa única transação do índice. Devolve o SHA-256 do arquivo gravado.
+    async fn update_summary(
+        &self,
+        session_id: SessionId,
+        markdown: &str,
+        template_id: &str,
+    ) -> Result<String, StorageError>;
+    async fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StorageError>;
+    async fn list_sessions(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SessionSummary>, StorageError>;
+    /// Sessões cujo id começa por `prefix` (com ou sem hífens, sem diferenciar maiúsculas), da
+    /// mais recente para a mais antiga, até `limit`. Um prefixo vazio ou com caracteres fora de
+    /// `[0-9a-fA-F-]` não acha nada.
+    async fn find_sessions_by_id_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>, StorageError>;
+    /// Troca todo o transcript de uma sessão encerrada (retranscrição).
+    ///
+    /// Grava `transcript.json`/`transcript.txt` novos (disco primeiro) e troca os segmentos no
+    /// índice (linhas, `transcript_fts` e `sessions_fts`) numa única transação. O `transcript.json`
+    /// anterior fica em `transcript.prev.json` (só o último). **Atômico:** se qualquer passo
+    /// falhar, os três arquivos voltam ao conteúdo anterior e a transação não é confirmada, então o
+    /// transcript antigo continua intacto no disco e no índice.
+    ///
+    /// Limite: a garantia vale para erros devolvidos. Se o **processo morrer** entre a escrita dos
+    /// arquivos e o `commit`, cada arquivo fica inteiro (escrita atômica), mas o disco (fonte da
+    /// verdade) pode ficar com o `transcript.json` novo, e o índice com o antigo, até a próxima
+    /// troca ou reconstrução do índice; o `transcript.prev.json` guarda o antigo.
+    ///
+    /// Recusa (`StorageError::Conflict`) sessão em gravação (`status = recording` ou um `*.part`
+    /// na pasta) e segmentos de outra sessão. Só os segmentos `is_final` são gravados.
+    async fn replace_transcript(
+        &self,
+        session_id: SessionId,
+        segments: &[TranscriptSegment],
+    ) -> Result<ReplacedTranscript, StorageError>;
+}
+
+/// Pontos de falha injetada de `replace_transcript` (só os testes usam um valor diferente de `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplaceStep {
+    /// `transcript.prev.json` gravado.
+    PrevSaved,
+    /// `transcript.json` novo gravado; o `transcript.txt` ainda é o antigo.
+    JsonWritten,
+    /// Os dois arquivos novos gravados; o índice ainda é o antigo.
+    FilesWritten,
+    /// Dentro da transação do índice, depois de trocar os segmentos e antes do `commit`.
+    IndexWritten,
+}
+
+/// Os três arquivos que `replace_transcript` reescreve, com o conteúdo anterior a ela.
+struct TranscriptSnapshot {
+    files: [(PathBuf, Option<Vec<u8>>); 3],
+}
+
+impl TranscriptSnapshot {
+    fn read(dir: &Path) -> Result<Self, StorageError> {
+        let read = |name: &str| -> Result<(PathBuf, Option<Vec<u8>>), StorageError> {
+            let path = dir.join(name);
+            match fs::read(&path) {
+                Ok(bytes) => Ok((path, Some(bytes))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((path, None)),
+                Err(e) => Err(e.into()),
+            }
+        };
+        Ok(Self {
+            files: [
+                read(TRANSCRIPT_JSON)?,
+                read(TRANSCRIPT_TXT)?,
+                read(TRANSCRIPT_PREV_JSON)?,
+            ],
+        })
+    }
+
+    fn json(&self) -> Option<&[u8]> {
+        self.files[0].1.as_deref()
+    }
+
+    /// Devolve os três arquivos ao conteúdo anterior (cada um por escrita atômica; o que não
+    /// existia é removido) e devolve `cause`. Se a restauração também falhar, as duas causas vão
+    /// numa `StorageError::Recovery`.
+    fn restore(&self, cause: StorageError) -> StorageError {
+        let mut failures = Vec::new();
+        for (path, bytes) in &self.files {
+            let result = match bytes {
+                Some(bytes) => atomic_write_bytes(path, bytes).map(drop),
+                None => match fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                    _ => Ok(()),
+                },
+            };
+            if let Err(e) = result {
+                failures.push(format!("{}: {e}", path.display()));
+            }
+        }
+        if failures.is_empty() {
+            cause
+        } else {
+            StorageError::Recovery(format!(
+                "{cause}; e a restauração do transcript anterior falhou ({})",
+                failures.join("; ")
+            ))
+        }
+    }
+}
+
+/// Uma sessão só pode ter o transcript trocado depois de encerrada.
+fn ensure_not_recording(dir: &Path, meta: &SessionMetadataFile) -> Result<(), StorageError> {
+    if meta.status == SessionStatus::Recording {
+        return Err(StorageError::Conflict(format!(
+            "a sessão {} ainda está em gravação (status `recording`)",
+            meta.session_id
+        )));
+    }
+    if let Some(part) = active_part_file(dir)? {
+        return Err(StorageError::Conflict(format!(
+            "a sessão {} tem gravação ativa ({})",
+            meta.session_id,
+            part.display()
+        )));
+    }
+    Ok(())
+}
+
+/// O primeiro `*.part` (áudio ainda sendo gravado) da pasta da sessão, se houver.
+fn active_part_file(dir: &Path) -> Result<Option<PathBuf>, StorageError> {
+    let mut parts: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "part"))
+        .collect();
+    parts.sort();
+    Ok(parts.into_iter().next())
+}
+
+/// Implementação de referência sobre o workspace local + `_system/index.sqlite`.
+#[derive(Clone)]
+pub struct SqliteSessionStore {
+    paths: WorkspacePaths,
+    db: Database,
+    /// `.part` modificado há menos que isso é tratado como gravação ativa e não é tocado.
+    active_part_grace: Duration,
+    final_audio_format: FinalAudioFormat,
+}
+
+impl SqliteSessionStore {
+    pub fn open(paths: WorkspacePaths) -> Result<Self, StorageError> {
+        paths.ensure_dirs()?;
+        let db = Database::open(&paths.sqlite_path, 3)?;
+        Ok(Self {
+            paths,
+            db,
+            active_part_grace: Duration::from_secs(30),
+            final_audio_format: FinalAudioFormat::default(),
+        })
+    }
+
+    pub fn with_active_part_grace(mut self, grace: Duration) -> Self {
+        self.active_part_grace = grace;
+        self
+    }
+
+    pub fn with_final_audio_format(mut self, format: FinalAudioFormat) -> Self {
+        self.final_audio_format = format;
+        self
+    }
+
+    pub fn paths(&self) -> &WorkspacePaths {
+        &self.paths
+    }
+
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    /// Devolve à fila, como `pending`, os jobs de `router_jobs` e `pipeline_jobs` que ficaram em
+    /// `running` com o lease vencido (o processo morreu no meio de um job). Retorna quantos
+    /// voltaram para `pending`.
+    ///
+    /// Em `router_jobs`, cada `claim` já contou uma tentativa: um job com lease vencido e sem
+    /// tentativas restantes (`attempts >= max_attempts`) vai para `dead_letter`
+    /// (`'lease expirado'`, a mesma regra do `SqliteRouterJobQueue::claim_due_jobs`) e não entra na
+    /// contagem. Assim `attempts` nunca passa de `max_attempts`, qualquer que seja a ordem entre o
+    /// `doctor` e o `claim`.
+    ///
+    /// É a exceção documentada no contrato da fila (`kage_core_router::queue`): roda no startup e
+    /// presume mortos os donos de leases vencidos, sem olhar janela; um dono ainda vivo recebe
+    /// `QueueError::LeaseLost` depois disso.
+    async fn requeue_stale_jobs(&self) -> Result<usize, StorageError> {
+        let now = Utc::now().timestamp_millis();
+        self.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                // `router_jobs` usa `lease_until_ms` + `updated_at_ms`; `pipeline_jobs` usa
+                // `locked_until_ms` + `updated_at_ms`. `status` vira `pending` para re-claim.
+                tx.execute(
+                    "UPDATE router_jobs
+                     SET status = 'dead_letter', last_error_msg = 'lease expirado',
+                         lease_until_ms = NULL, updated_at_ms = ?1
+                     WHERE status = 'in_progress'
+                       AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)
+                       AND attempts >= max_attempts",
+                    params![now],
+                )?;
+                let router = tx.execute(
+                    "UPDATE router_jobs SET status = 'pending', lease_until_ms = NULL, updated_at_ms = ?2
+                     WHERE status = 'in_progress'
+                       AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)
+                       AND attempts < max_attempts",
+                    params![now, now],
+                )?;
+                let pipeline = tx.execute(
+                    "UPDATE pipeline_jobs SET status = 'pending', locked_until_ms = NULL, updated_at_ms = ?2
+                     WHERE status = 'running' AND locked_until_ms <= ?1",
+                    params![now, now],
+                )?;
+                tx.commit()?;
+                Ok(router + pipeline)
+            })
+            .await
+    }
+
+    pub async fn stats(&self) -> Result<IndexStats, StorageError> {
+        self.db
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM sessions),
+                            (SELECT COUNT(*) FROM transcript_segments),
+                            (SELECT COUNT(*) FROM sessions WHERE status = 'recording')",
+                    [],
+                    |r| {
+                        Ok(IndexStats {
+                            sessions: r.get(0)?,
+                            segments: r.get(1)?,
+                            recording: r.get(2)?,
+                        })
+                    },
+                )?)
+            })
+            .await
+    }
+
+    async fn session_dir_of(&self, session_id: SessionId) -> Result<PathBuf, StorageError> {
+        let rel: Option<String> = self
+            .db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT dir_path FROM sessions WHERE id = ?1",
+                    params![session_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?)
+            })
+            .await?;
+        rel.map(|r| self.paths.root_dir.join(r))
+            .ok_or(StorageError::SessionNotFound(session_id))
+    }
+
+    async fn upsert_index(
+        &self,
+        meta: SessionMetadataFile,
+        dir: PathBuf,
+    ) -> Result<(), StorageError> {
+        let rel = self
+            .paths
+            .relative_to_root(&dir)
+            .to_string_lossy()
+            .into_owned();
+        self.db
+            .write(move |c| upsert_session_row(c, &meta, &rel))
+            .await
+    }
+
+    /// Gera `transcript.*`, atualiza `metadata.json` e o índice. Usado por `finalize_session`
+    /// e pela recuperação de sessões interrompidas.
+    async fn finalize_inner(
+        &self,
+        session_id: SessionId,
+        ended_at: DateTime<Utc>,
+        status: SessionStatus,
+    ) -> Result<FinalizedSession, StorageError> {
+        let dir = self.session_dir_of(session_id).await?;
+        let mut meta = read_metadata(&dir)?;
+        let id_text = session_id.to_string();
+        let segments = self.db.read(move |c| load_segments(c, &id_text)).await?;
+
+        let transcript_txt = render_transcript_txt(&meta, &segments);
+        let transcript_json = serde_json::to_vec_pretty(&TranscriptFile {
+            schema_version: TRANSCRIPT_SCHEMA_VERSION,
+            session_id,
+            speakers: meta.speakers.clone(),
+            segments: segments.clone(),
+        })?;
+
+        let txt_path = dir.join(TRANSCRIPT_TXT);
+        let json_path = dir.join(TRANSCRIPT_JSON);
+        atomic_write_bytes(&txt_path, transcript_txt.as_bytes())?;
+        atomic_write_bytes(&json_path, &transcript_json)?;
+
+        // FLAC é CPU-bound (segundos para reuniões longas): fora das threads do runtime async.
+        let audio_conversion_error = if self.final_audio_format == FinalAudioFormat::Flac {
+            let conv_dir = dir.clone();
+            tokio::task::spawn_blocking(move || ensure_flac(&conv_dir))
+                .await
+                .map_err(|e| StorageError::Database(format!("conversão FLAC abortada: {e}")))?
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            None
+        };
+
+        let recovered = meta.audio.as_ref().is_some_and(|a| a.recovered_from_crash);
+        let audio = detect_audio(&dir, recovered)?;
+        let audio_path = audio.as_ref().map(|a| dir.join(&a.filename));
+        meta.audio = audio.or(meta.audio.take());
+        meta.ended_at = Some(ended_at);
+        meta.duration_ms = (ended_at - meta.started_at).num_milliseconds().max(0) as u64;
+        meta.status = status;
+        write_metadata(&dir, &meta)?;
+
+        let transcript_text = plain_transcript_text(&segments);
+        let segment_count = segments.len();
+        let rel = self
+            .paths
+            .relative_to_root(&dir)
+            .to_string_lossy()
+            .into_owned();
+        let meta_for_db = meta.clone();
+        let session_id_text = session_id.to_string();
+        self.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                upsert_session_row(&tx, &meta_for_db, &rel)?;
+                tx.execute(
+                    "UPDATE sessions SET transcript_text = ?2 WHERE id = ?1",
+                    params![meta_for_db.session_id.to_string(), transcript_text],
+                )?;
+                // Outbox (RFC 07 §1.2.2, §3.3): agenda o resumo na MESMA transação da
+                // finalização, antes de qualquer `SessionCompleted` ser publicado.
+                if meta_for_db.status == SessionStatus::Completed {
+                    enqueue_summarize_outbox(&tx, &session_id_text)?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+
+        Ok(FinalizedSession {
+            session_id,
+            session_dir: dir,
+            audio_path,
+            transcript_txt_path: txt_path,
+            transcript_json_path: json_path,
+            segment_count,
+            status,
+            audio_conversion_error,
+        })
+    }
+
+    async fn is_indexed(&self, session_id: SessionId) -> Result<bool, StorageError> {
+        self.db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT 1 FROM sessions WHERE id = ?1",
+                    params![session_id.to_string()],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+            })
+            .await
+    }
+
+    /// Reindexa uma pasta cujo `metadata.json` não está no índice, incluindo `transcript.json`,
+    /// `notes.md` e `summary.md` (para que a busca volte a achar notas e resumos).
+    async fn reindex_orphan(
+        &self,
+        dir: &Path,
+        meta: &SessionMetadataFile,
+    ) -> Result<(), StorageError> {
+        self.upsert_index(meta.clone(), dir.to_path_buf()).await?;
+        let read_md = |name: &str| -> Option<(String, String)> {
+            let bytes = fs::read(dir.join(name)).ok()?;
+            let sha = sha256_hex(&bytes);
+            Some((String::from_utf8_lossy(&bytes).into_owned(), sha))
+        };
+        let (notes, summary) = (read_md(NOTES_FILE), read_md(SUMMARY_FILE));
+        if notes.is_some() || summary.is_some() {
+            let id = meta.session_id.to_string();
+            self.db
+                .write(move |c| {
+                    if let Some((md, sha)) = notes {
+                        c.execute(
+                            "UPDATE sessions SET notes_md = ?2, notes_sha256 = ?3 WHERE id = ?1",
+                            params![id, md, sha],
+                        )?;
+                    }
+                    if let Some((md, sha)) = summary {
+                        c.execute(
+                            "UPDATE sessions SET summary_md = ?2, summary_sha256 = ?3 WHERE id = ?1",
+                            params![id, md, sha],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        let transcript: Option<TranscriptFile> = fs::read(dir.join(TRANSCRIPT_JSON))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        if let Some(t) = transcript {
+            let text = plain_transcript_text(&t.segments);
+            let id = meta.session_id.to_string();
+            self.db
+                .write(move |c| {
+                    let tx = c.transaction()?;
+                    insert_segments(&tx, &t.segments)?;
+                    tx.execute(
+                        "UPDATE sessions SET transcript_text = ?2 WHERE id = ?1",
+                        params![id, text],
+                    )?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn is_recently_modified(&self, path: &Path) -> bool {
+        fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age < self.active_part_grace)
+    }
+
+    /// [`SessionStore::replace_transcript`] com um ponto de falha injetada (`None` em produção).
+    ///
+    /// Ordem: (1) valida e monta os arquivos novos em memória; (2) guarda o conteúdo atual dos
+    /// três arquivos; (3) disco primeiro: `transcript.prev.json`, `transcript.json` e
+    /// `transcript.txt`, cada um por escrita atômica; (4) índice numa transação (apaga os
+    /// segmentos, insere os novos, atualiza `transcript_text`; os gatilhos mantêm os dois FTS).
+    /// Falha em (3) ou (4) devolve os arquivos ao conteúdo de (2); em (4) a transação não chega ao
+    /// `commit`. O `commit` é o último passo que pode falhar.
+    async fn replace_transcript_inner(
+        &self,
+        session_id: SessionId,
+        segments: &[TranscriptSegment],
+        fail_at: Option<ReplaceStep>,
+    ) -> Result<ReplacedTranscript, StorageError> {
+        let dir = self.session_dir_of(session_id).await?;
+        let meta = read_metadata(&dir)?;
+        ensure_not_recording(&dir, &meta)?;
+        if let Some(other) = segments.iter().find(|s| s.session_id != session_id) {
+            return Err(StorageError::Conflict(format!(
+                "segmento da sessão {} entregue para trocar o transcript da sessão {session_id}",
+                other.session_id
+            )));
+        }
+        let mut finals: Vec<TranscriptSegment> =
+            segments.iter().filter(|s| s.is_final).cloned().collect();
+        // Ordenação estável por início: a mesma ordem que `load_segments` (start_ms, seq) devolve.
+        finals.sort_by_key(|s| s.start_ms);
+        let transcript_txt = render_transcript_txt(&meta, &finals);
+        let transcript_json = serde_json::to_vec_pretty(&TranscriptFile {
+            schema_version: TRANSCRIPT_SCHEMA_VERSION,
+            session_id,
+            speakers: meta.speakers.clone(),
+            segments: finals.clone(),
+        })?;
+
+        let snapshot = TranscriptSnapshot::read(&dir)?;
+        let (txt_path, json_path, prev_path) = (
+            dir.join(TRANSCRIPT_TXT),
+            dir.join(TRANSCRIPT_JSON),
+            dir.join(TRANSCRIPT_PREV_JSON),
+        );
+        let injected = |step: ReplaceStep| -> Result<(), StorageError> {
+            if fail_at == Some(step) {
+                return Err(StorageError::Database(format!(
+                    "falha injetada em {step:?}"
+                )));
+            }
+            Ok(())
+        };
+
+        // Disco primeiro (fonte da verdade).
+        let written = (|| -> Result<(), StorageError> {
+            if let Some(old) = snapshot.json() {
+                atomic_write_bytes(&prev_path, old)?;
+            }
+            injected(ReplaceStep::PrevSaved)?;
+            atomic_write_bytes(&json_path, &transcript_json)?;
+            injected(ReplaceStep::JsonWritten)?;
+            atomic_write_bytes(&txt_path, transcript_txt.as_bytes())?;
+            injected(ReplaceStep::FilesWritten)
+        })();
+        if let Err(err) = written {
+            return Err(snapshot.restore(err));
+        }
+
+        // Índice: tudo ou nada numa transação.
+        let segment_count = finals.len();
+        let transcript_text = plain_transcript_text(&finals);
+        let fail_in_tx = fail_at == Some(ReplaceStep::IndexWritten);
+        let id = session_id.to_string();
+        let indexed = self
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "DELETE FROM transcript_segments WHERE session_id = ?1",
+                    params![id],
+                )?;
+                insert_segments(&tx, &finals)?;
+                tx.execute(
+                    "UPDATE sessions SET transcript_text = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, transcript_text, now_rfc3339()],
+                )?;
+                if fail_in_tx {
+                    // Sem `commit`: o `drop` da transação desfaz o DELETE e os INSERTs.
+                    return Err(StorageError::Database(format!(
+                        "falha injetada em {:?}",
+                        ReplaceStep::IndexWritten
+                    )));
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await;
+        if let Err(err) = indexed {
+            return Err(snapshot.restore(err));
+        }
+
+        Ok(ReplacedTranscript {
+            session_id,
+            session_dir: dir,
+            transcript_txt_path: txt_path,
+            transcript_json_path: json_path,
+            previous_transcript_path: snapshot.json().is_some().then_some(prev_path),
+            segment_count,
+        })
+    }
+}
+
+#[async_trait]
+impl SessionStore for SqliteSessionStore {
+    async fn recover_on_startup(&self) -> Result<RecoveryReport, StorageError> {
+        let mut report = RecoveryReport::default();
+
+        for dir in session_dirs(&self.paths.recordings_dir)? {
+            // Captura antes de limpar/reparar para não perder o mtime real do último flush pré-crash.
+            let pre_recovery_activity = last_activity(&dir);
+            report.temp_files_cleaned += clean_temp_files(&dir)?;
+
+            let Ok(mut meta) = read_metadata(&dir) else {
+                continue;
+            };
+
+            let mut repaired: Option<RepairedAudio> = None;
+            let mut has_active_part = false;
+            for (part, final_name, repair) in [
+                (
+                    "audio.wav.part",
+                    "audio.wav",
+                    repair_wav_in_place as fn(&Path) -> _,
+                ),
+                (
+                    "audio.opus.part",
+                    "audio.opus",
+                    repair_ogg_in_place as fn(&Path) -> _,
+                ),
+            ] {
+                let part_path = dir.join(part);
+                if !part_path.exists() {
+                    continue;
+                }
+                if self.is_recently_modified(&part_path) {
+                    report.skipped_active_parts.push(part_path);
+                    has_active_part = true;
+                    continue;
+                }
+                match repair(&part_path) {
+                    Ok(info) => {
+                        fs::rename(&part_path, dir.join(final_name))?;
+                        report.audio_headers_repaired += 1;
+                        repaired = Some(info);
+                    }
+                    Err(_) => report.unrecoverable_parts.push(part_path),
+                }
+            }
+
+            if let Some(info) = repaired {
+                if let Some(mut audio) = detect_audio(&dir, true)? {
+                    audio.sample_rate_hz = audio.sample_rate_hz.or(info.sample_rate_hz);
+                    audio.channels = audio.channels.or(info.channels);
+                    meta.audio = Some(audio);
+                    write_metadata(&dir, &meta)?;
+                }
+            }
+
+            if !self.is_indexed(meta.session_id).await? {
+                self.reindex_orphan(&dir, &meta).await?;
+                report.orphaned_sessions_reindexed += 1;
+            }
+
+            if meta.status == SessionStatus::Recording && !has_active_part {
+                // O processo que gravava morreu: usa a duração exata do áudio recuperado ou o mtime
+                // pré-reparo (nunca o horário em que `doctor` rodou).
+                let audio_ms = repaired
+                    .and_then(|r| r.duration_ms)
+                    .or_else(|| existing_wav_duration_ms(&dir));
+                let ended_at = match audio_ms {
+                    Some(ms) if ms > 0 => {
+                        meta.started_at
+                            + chrono::Duration::milliseconds(ms.min(i64::MAX as u64) as i64)
+                    }
+                    _ => pre_recovery_activity
+                        .unwrap_or_else(Utc::now)
+                        .max(meta.started_at),
+                };
+                self.finalize_inner(meta.session_id, ended_at, SessionStatus::Recovered)
+                    .await?;
+                report.interrupted_sessions_recovered += 1;
+            }
+        }
+        // Requeue de jobs `running` com lease vencido (de `router_jobs` e `pipeline_jobs`).
+        let stale = self.requeue_stale_jobs().await?;
+        report.stale_jobs_requeued += stale;
+
+        Ok(report)
+    }
+
+    async fn create_session(
+        &self,
+        session_id: SessionId,
+        mode: CaptureMode,
+        started_at: DateTime<Utc>,
+        metadata: &SessionMetadata,
+    ) -> Result<PathBuf, StorageError> {
+        let title = metadata.title.clone().unwrap_or_default();
+        let slug = sanitize_slug(if title.trim().is_empty() {
+            "session"
+        } else {
+            &title
+        });
+        let dir = self
+            .paths
+            .allocate_session_dir(started_at, &slug, session_id);
+        fs::create_dir_all(&dir)?;
+
+        let meta = SessionMetadataFile {
+            schema_version: METADATA_SCHEMA_VERSION,
+            session_id,
+            slug,
+            title,
+            started_at,
+            ended_at: None,
+            duration_ms: 0,
+            capture_mode: mode,
+            audio: None,
+            calendar_event_id: metadata.calendar_event_id.clone(),
+            attendees: metadata.attendees.clone(),
+            tags: metadata.tags.clone(),
+            language_hint: metadata.language_hint.clone(),
+            speakers: BTreeMap::new(),
+            privacy_profile: DEFAULT_PRIVACY_PROFILE.to_string(),
+            status: SessionStatus::Recording,
+        };
+        write_metadata(&dir, &meta)?;
+        self.upsert_index(meta, dir.clone()).await?;
+        Ok(dir)
+    }
+
+    async fn append_segments(&self, segments: &[TranscriptSegment]) -> Result<usize, StorageError> {
+        let finals: Vec<TranscriptSegment> =
+            segments.iter().filter(|s| s.is_final).cloned().collect();
+        if finals.is_empty() {
+            return Ok(0);
+        }
+        self.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                let n = insert_segments(&tx, &finals)?;
+                tx.commit()?;
+                Ok(n)
+            })
+            .await
+    }
+
+    async fn finalize_session(
+        &self,
+        session_id: SessionId,
+        ended_at: DateTime<Utc>,
+    ) -> Result<FinalizedSession, StorageError> {
+        self.finalize_inner(session_id, ended_at, SessionStatus::Completed)
+            .await
+    }
+
+    async fn save_manual_notes(
+        &self,
+        session_id: SessionId,
+        markdown: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<String, StorageError> {
+        let dir = self.session_dir_of(session_id).await?;
+        let notes_path = dir.join(NOTES_FILE);
+        if let Some(expected) = expected_sha256 {
+            let current = notes_path
+                .exists()
+                .then(|| sha256_file(&notes_path))
+                .transpose()?;
+            if current.as_deref() != Some(expected) {
+                return Err(StorageError::Conflict(format!(
+                    "{} foi alterado fora do KageKoe (ex.: Obsidian); recarregue antes de salvar",
+                    notes_path.display()
+                )));
+            }
+        }
+        let sha = atomic_write_bytes(&notes_path, markdown.as_bytes())?;
+        let (id, md, sha_db, now) = (
+            session_id.to_string(),
+            markdown.to_string(),
+            sha.clone(),
+            now_rfc3339(),
+        );
+        self.db
+            .write(move |c| {
+                c.execute(
+                    "UPDATE sessions SET notes_md = ?2, notes_sha256 = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![id, md, sha_db, now],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(sha)
+    }
+
+    async fn update_summary(
+        &self,
+        session_id: SessionId,
+        markdown: &str,
+        template_id: &str,
+    ) -> Result<String, StorageError> {
+        let dir = self.session_dir_of(session_id).await?;
+        // 1. Disco primeiro (anti-perda): `summary.md` atômico.
+        let summary_path = dir.join(SUMMARY_FILE);
+        let sha = atomic_write_bytes(&summary_path, markdown.as_bytes())?;
+
+        // 2. Índice: linha em `summaries` + coluna `summary_md` + FTS numa única transação.
+        let (id, md, sha_db, now) = (
+            session_id.to_string(),
+            markdown.to_string(),
+            sha.clone(),
+            now_rfc3339(),
+        );
+        let template = template_id.to_string();
+        let rel = self
+            .paths
+            .relative_to_root(&dir)
+            .to_string_lossy()
+            .into_owned();
+        self.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                // FTS externo lê `summary_md` da tabela de conteúdo: UPDATE dispara o trigger.
+                tx.execute(
+                    "UPDATE sessions SET summary_md = ?2, summary_sha256 = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![id, md, sha_db, now],
+                )?;
+                // Histórico: sempre marca o anterior como inativo e insere o novo como ativo.
+                tx.execute(
+                    "UPDATE summaries SET is_active = 0 WHERE session_id = ?1",
+                    params![id],
+                )?;
+                let summary_id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO summaries
+                        (id, session_id, template_id, output_language, provider_used, privacy_profile,
+                         source_hash, file_rel_path, is_active, created_at)
+                     VALUES (?1, ?2, ?3, '', '', '', ?4, ?5, 1, ?6)",
+                    params![summary_id, id, template, sha_db, rel, now],
+                )?;
+                tx.commit()?;
+                Ok(sha_db)
+            })
+            .await
+    }
+
+    async fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StorageError> {
+        let Some(fts_query) = build_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let root = self.paths.root_dir.clone();
+        self.db
+            .read(move |c| search_sessions(c, &fts_query, limit, &root))
+            .await
+    }
+
+    async fn list_sessions(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SessionSummary>, StorageError> {
+        let root = self.paths.root_dir.clone();
+        self.db
+            .read(move |c| {
+                query_session_summaries(
+                    c,
+                    "ORDER BY s.started_at DESC LIMIT ?1 OFFSET ?2",
+                    params![limit as i64, offset as i64],
+                    &root,
+                )
+            })
+            .await
+    }
+
+    async fn find_sessions_by_id_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>, StorageError> {
+        let hex: String = prefix
+            .trim()
+            .chars()
+            .filter(|c| *c != '-')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        // Só dígitos hexadecimais: nada de curingas do `LIKE` (`%`, `_`) vindos do usuário.
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(Vec::new());
+        }
+        let root = self.paths.root_dir.clone();
+        self.db
+            .read(move |c| {
+                query_session_summaries(
+                    c,
+                    "WHERE replace(s.id, '-', '') LIKE ?1 ORDER BY s.started_at DESC LIMIT ?2",
+                    params![format!("{hex}%"), limit as i64],
+                    &root,
+                )
+            })
+            .await
+    }
+
+    async fn replace_transcript(
+        &self,
+        session_id: SessionId,
+        segments: &[TranscriptSegment],
+    ) -> Result<ReplacedTranscript, StorageError> {
+        self.replace_transcript_inner(session_id, segments, None)
+            .await
+    }
+}
+
+/// `SessionSummary` das linhas de `sessions s` que passam por `tail` (`WHERE`/`ORDER BY`/`LIMIT`).
+fn query_session_summaries(
+    c: &Connection,
+    tail: &str,
+    params: impl rusqlite::Params,
+    root: &Path,
+) -> Result<Vec<SessionSummary>, StorageError> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT s.id, s.title, s.started_at, s.ended_at, s.duration_ms, s.capture_mode, s.status, s.dir_path,
+                (SELECT COUNT(*) FROM transcript_segments t WHERE t.session_id = s.id)
+         FROM sessions s {tail}"
+    ))?;
+    let rows = stmt.query_map(params, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, i64>(8)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, title, started, ended, duration, mode, status, dir, segs) = row?;
+        Ok(SessionSummary {
+            session_id: parse_uuid(&id)?,
+            title,
+            started_at: parse_ts(&started)?,
+            ended_at: ended.as_deref().map(parse_ts).transpose()?,
+            duration_ms: duration.max(0) as u64,
+            capture_mode: mode,
+            status: SessionStatus::parse(&status),
+            dir_path: root.join(dir),
+            segment_count: segs.max(0) as u64,
+        })
+    })
+    .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers de disco
+// ---------------------------------------------------------------------------
+
+fn read_metadata(dir: &Path) -> Result<SessionMetadataFile, StorageError> {
+    Ok(serde_json::from_slice(&fs::read(dir.join(METADATA_FILE))?)?)
+}
+
+fn write_metadata(dir: &Path, meta: &SessionMetadataFile) -> Result<String, StorageError> {
+    atomic_write_bytes(&dir.join(METADATA_FILE), &serde_json::to_vec_pretty(meta)?)
+}
+
+/// Garante `audio.flac` a partir de `audio.wav` e só então apaga o WAV.
+/// Idempotente e seguro contra crash em qualquer ponto:
+/// - só WAV → converte (temporário + rename) e verifica;
+/// - WAV + FLAC (crash entre o rename e a remoção do WAV) → reverifica e apaga o WAV;
+/// - FLAC que não confere com o WAV → descarta o FLAC e mantém o WAV (anti-perda).
+fn ensure_flac(dir: &Path) -> Result<(), StorageError> {
+    let (wav, flac) = (dir.join(WAV_FILE), dir.join(FLAC_FILE));
+    if !wav.is_file() {
+        return Ok(());
+    }
+    if flac.is_file() {
+        let format = audio_codec::read_wav_format(&wav)?;
+        if audio_codec::verify_flac_matches_wav(&flac, &wav, format).is_ok() {
+            fs::remove_file(&wav)?;
+            return Ok(());
+        }
+        fs::remove_file(&flac)?;
+    }
+    audio_codec::convert_wav_to_flac(&wav, &flac)?;
+    fs::remove_file(&wav)?;
+    Ok(())
+}
+
+fn detect_audio(dir: &Path, recovered: bool) -> Result<Option<AudioFileInfo>, StorageError> {
+    for (name, format) in AUDIO_CANDIDATES {
+        let path = dir.join(name);
+        if path.is_file() {
+            let (sample_rate_hz, channels) = match *format {
+                "wav" => read_wav_format(&path),
+                "flac" => audio_codec::read_flac_format(&path)
+                    .map_or((None, None), |(rate, ch)| (Some(rate), Some(ch))),
+                _ => (None, None),
+            };
+            return Ok(Some(AudioFileInfo {
+                filename: (*name).to_string(),
+                format: (*format).to_string(),
+                sample_rate_hz,
+                channels,
+                sha256: Some(sha256_file(&path)?),
+                recovered_from_crash: recovered,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn read_wav_format(path: &Path) -> (Option<u32>, Option<u16>) {
+    use std::io::Read;
+    let mut bytes = [0u8; 36];
+    let read_ok = fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !read_ok || &bytes[0..4] != b"RIFF" || &bytes[12..16] != b"fmt " {
+        return (None, None);
+    }
+    (
+        Some(u32::from_le_bytes(bytes[24..28].try_into().unwrap())),
+        Some(u16::from_le_bytes([bytes[22], bytes[23]])),
+    )
+}
+
+/// Pastas de sessão em `recordings/YYYY/MM/<sessão>/`.
+fn session_dirs(recordings: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let mut out = Vec::new();
+    let subdirs = |p: &Path| -> std::io::Result<Vec<PathBuf>> {
+        if !p.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut v: Vec<PathBuf> = fs::read_dir(p)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        v.sort();
+        Ok(v)
+    };
+    for year in subdirs(recordings)? {
+        for month in subdirs(&year)? {
+            out.extend(subdirs(&month)?);
+        }
+    }
+    Ok(out)
+}
+
+fn clean_temp_files(dir: &Path) -> Result<usize, StorageError> {
+    let mut cleaned = 0;
+    for entry in fs::read_dir(dir)?.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') && name.contains(TEMP_MARKER) && entry.path().is_file() {
+            fs::remove_file(entry.path())?;
+            cleaned += 1;
+        }
+    }
+    Ok(cleaned)
+}
+
+fn existing_wav_duration_ms(dir: &Path) -> Option<u64> {
+    let wav = dir.join("audio.wav");
+    if !wav.exists() {
+        return None;
+    }
+    let fmt = crate::audio_codec::read_wav_format(&wav).ok()?;
+    (fmt.sample_rate_hz > 0)
+        .then(|| fmt.frames().saturating_mul(1000) / u64::from(fmt.sample_rate_hz))
+}
+
+/// Momento aproximado do crash: última escrita no áudio (`.part` ou finalizado) ou no `metadata.json`.
+fn last_activity(dir: &Path) -> Option<DateTime<Utc>> {
+    AUDIO_CANDIDATES
+        .iter()
+        .map(|(name, _)| dir.join(name))
+        .chain(
+            ["audio.wav.part", "audio.opus.part"]
+                .into_iter()
+                .map(|n| dir.join(n)),
+        )
+        .chain(std::iter::once(dir.join(METADATA_FILE)))
+        .filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+        .max()
+        .map(DateTime::<Utc>::from)
+}
+
+fn speaker_label(seg: &TranscriptSegment) -> String {
+    match (&seg.speaker_id, seg.channel) {
+        (Some(id), _) if !id.trim().is_empty() => id.clone(),
+        (_, AudioChannelSource::LocalMic) => "Você".to_string(),
+        (_, AudioChannelSource::SystemAudio) => "Remoto".to_string(),
+        (_, AudioChannelSource::Mixed) => String::new(),
+    }
+}
+
+fn render_transcript_txt(meta: &SessionMetadataFile, segments: &[TranscriptSegment]) -> String {
+    let title = if meta.title.trim().is_empty() {
+        "Sessão"
+    } else {
+        meta.title.as_str()
+    };
+    let mut out = format!(
+        "# {title} ({} UTC)\n\n",
+        meta.started_at.format("%Y-%m-%d %H:%M")
+    );
+    for seg in segments {
+        let secs = seg.start_ms / 1000;
+        let label = speaker_label(seg);
+        let label = meta.speakers.get(&label).cloned().unwrap_or(label);
+        let prefix = format!(
+            "[{:02}:{:02}:{:02}]",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        );
+        if label.is_empty() {
+            out.push_str(&format!("{prefix} {}\n", seg.text.trim()));
+        } else {
+            out.push_str(&format!("{prefix} {label}: {}\n", seg.text.trim()));
+        }
+    }
+    out
+}
+
+fn plain_transcript_text(segments: &[TranscriptSegment]) -> String {
+    segments
+        .iter()
+        .map(|s| s.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Helpers SQL (executados dentro do ator escritor ou do pool leitor)
+// ---------------------------------------------------------------------------
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn ts(dt: &DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn parse_ts(s: &str) -> Result<DateTime<Utc>, StorageError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| StorageError::Database(format!("timestamp inválido `{s}`: {e}")))
+}
+
+fn parse_uuid(s: &str) -> Result<SessionId, StorageError> {
+    s.parse()
+        .map_err(|e| StorageError::Database(format!("UUID inválido `{s}`: {e}")))
+}
+
+fn upsert_session_row(
+    c: &Connection,
+    meta: &SessionMetadataFile,
+    rel_dir: &str,
+) -> Result<(), StorageError> {
+    let now = now_rfc3339();
+    let audio_format = meta
+        .audio
+        .as_ref()
+        .map(|a| a.format.as_str())
+        .unwrap_or("flac"); // padrão RFC 07 §6.1.2 (a coluna da migração v1 ainda tem DEFAULT 'opus')
+    c.execute(
+        "INSERT INTO sessions (
+            id, slug, dir_path, title, started_at, ended_at, duration_ms, capture_mode, audio_format,
+            audio_rel_path, audio_sha256, calendar_event_id, attendees_json, attendees_text, tags_json, tags_text,
+            language_hint, privacy_profile, status, metadata_updated_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?20)
+         ON CONFLICT(id) DO UPDATE SET
+            slug = excluded.slug, dir_path = excluded.dir_path, title = excluded.title,
+            started_at = excluded.started_at, ended_at = excluded.ended_at, duration_ms = excluded.duration_ms,
+            capture_mode = excluded.capture_mode, audio_format = excluded.audio_format,
+            audio_rel_path = excluded.audio_rel_path, audio_sha256 = excluded.audio_sha256,
+            calendar_event_id = excluded.calendar_event_id, attendees_json = excluded.attendees_json,
+            attendees_text = excluded.attendees_text, tags_json = excluded.tags_json, tags_text = excluded.tags_text,
+            language_hint = excluded.language_hint, privacy_profile = excluded.privacy_profile,
+            status = excluded.status, metadata_updated_at = excluded.metadata_updated_at,
+            updated_at = excluded.updated_at",
+        params![
+            meta.session_id.to_string(),
+            meta.slug,
+            rel_dir,
+            meta.title,
+            ts(&meta.started_at),
+            meta.ended_at.as_ref().map(ts),
+            meta.duration_ms as i64,
+            meta.capture_mode.as_str(),
+            audio_format,
+            meta.audio.as_ref().map(|a| a.filename.clone()),
+            meta.audio.as_ref().and_then(|a| a.sha256.clone()),
+            meta.calendar_event_id,
+            serde_json::to_string(&meta.attendees)?,
+            meta.attendees.join(" "),
+            serde_json::to_string(&meta.tags)?,
+            meta.tags.join(" "),
+            meta.language_hint,
+            meta.privacy_profile,
+            meta.status.as_str(),
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Outbox: agenda o job `summarize_session` na fila de pós-processamento. Chamada dentro da
+/// MESMA transação que finaliza a sessão (`finalize_inner`), garantindo que o agendamento
+/// sobrevive até mesmo se o app fechar antes de publicar `SessionCompleted`.
+fn enqueue_summarize_outbox(c: &Connection, session_id: &str) -> Result<(), StorageError> {
+    let now = Utc::now().timestamp_millis();
+    let dedupe_key = format!("summarize:{session_id}");
+    let payload = serde_json::json!({ "session_id": session_id });
+    c.execute(
+        "INSERT INTO pipeline_jobs
+            (id, job_kind, session_id, dedupe_key, payload_json, status, priority,
+             attempts, max_attempts, next_attempt_at_ms, created_at_ms, updated_at_ms)
+         VALUES (?1, 'summarize_session', ?2, ?3, ?4, 'pending', 100, 0, 5, ?5, ?5, ?5)
+         ON CONFLICT(dedupe_key) DO NOTHING",
+        params![
+            Uuid::new_v4().to_string(),
+            session_id,
+            dedupe_key,
+            payload.to_string(),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_segments(c: &Connection, segments: &[TranscriptSegment]) -> Result<usize, StorageError> {
+    let mut next_seq = c.prepare_cached(
+        "SELECT COALESCE(MAX(seq), -1) + 1 FROM transcript_segments WHERE session_id = ?1",
+    )?;
+    let mut insert = c.prepare_cached(
+        "INSERT INTO transcript_segments
+            (session_id, seq, start_ms, end_ms, channel, speaker_id, speaker_label, text, is_final, provider, confidence, language)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    for seg in segments {
+        let id = seg.session_id.to_string();
+        let seq: i64 = next_seq.query_row(params![id], |r| r.get(0))?;
+        insert
+            .execute(params![
+                id,
+                seq,
+                seg.start_ms as i64,
+                seg.end_ms as i64,
+                seg.channel.as_str(),
+                seg.speaker_id,
+                speaker_label(seg),
+                seg.text,
+                seg.is_final,
+                seg.provider,
+                seg.confidence.map(f64::from),
+                seg.language,
+            ])
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(ref f, _)
+                    if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    StorageError::SessionNotFound(seg.session_id)
+                }
+                other => other.into(),
+            })?;
+    }
+    Ok(segments.len())
+}
+
+fn load_segments(c: &Connection, session_id: &str) -> Result<Vec<TranscriptSegment>, StorageError> {
+    let mut stmt = c.prepare(
+        "SELECT session_id, start_ms, end_ms, channel, speaker_id, text, is_final, provider, confidence, language
+         FROM transcript_segments WHERE session_id = ?1 ORDER BY start_ms, seq",
+    )?;
+    let rows = stmt.query_map(params![session_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, bool>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, Option<f64>>(8)?,
+            r.get::<_, Option<String>>(9)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, start, end, channel, speaker_id, text, is_final, provider, confidence, language) =
+            row?;
+        Ok(TranscriptSegment {
+            session_id: parse_uuid(&id)?,
+            start_ms: start.max(0) as u64,
+            end_ms: end.max(0) as u64,
+            channel: match channel.as_str() {
+                "LocalMic" => AudioChannelSource::LocalMic,
+                "SystemAudio" => AudioChannelSource::SystemAudio,
+                _ => AudioChannelSource::Mixed,
+            },
+            speaker_id,
+            text,
+            is_final,
+            provider,
+            confidence: confidence.map(|c| c as f32),
+            language,
+        })
+    })
+    .collect()
+}
+
+/// Converte texto livre em consulta FTS5 segura: cada termo vira `"termo"*` (prefixo, AND implícito).
+/// Impede que operadores/aspas digitados pelo usuário gerem erro de sintaxe ou consultas inesperadas.
+pub(crate) fn build_fts_query(input: &str) -> Option<String> {
+    let terms: Vec<String> = input
+        .split_whitespace()
+        .map(|t| t.replace('"', ""))
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+fn search_sessions(
+    c: &Connection,
+    fts_query: &str,
+    limit: usize,
+    root: &Path,
+) -> Result<Vec<SearchHit>, StorageError> {
+    // Pesos BM25 (RFC 04 §3.1.3): title > notes > summary > transcript > attendees > tags.
+    let mut stmt = c.prepare_cached(
+        "SELECT s.id, s.title, s.started_at, s.dir_path,
+                bm25(sessions_fts, 10.0, 6.0, 4.0, 2.0, 1.5, 1.0) AS rank,
+                snippet(sessions_fts, -1, '[', ']', '…', 12)
+         FROM sessions_fts JOIN sessions s ON s.rowid = sessions_fts.rowid
+         WHERE sessions_fts MATCH ?1
+         ORDER BY rank LIMIT ?2",
+    )?;
+    let mut seg_stmt = c.prepare_cached(
+        "SELECT ts.start_ms FROM transcript_fts JOIN transcript_segments ts ON ts.id = transcript_fts.rowid
+         WHERE transcript_fts MATCH ?1 AND ts.session_id = ?2
+         ORDER BY bm25(transcript_fts) LIMIT 1",
+    )?;
+    let rows = stmt.query_map(params![fts_query, limit as i64], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, f64>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })?;
+    let mut hits = Vec::new();
+    for row in rows {
+        let (id, title, started, dir, rank, snippet) = row?;
+        let matched_start_ms: Option<i64> = seg_stmt
+            .query_row(params![fts_query, id], |r| r.get(0))
+            .optional()?;
+        hits.push(SearchHit {
+            session_id: parse_uuid(&id)?,
+            title,
+            started_at: parse_ts(&started)?,
+            dir_path: root.join(dir),
+            score: -rank,
+            snippet,
+            matched_start_ms: matched_start_ms.map(|v| v.max(0) as u64),
+        });
+    }
+    Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::RuntimeMode;
+    use crate::recovery::test_support::{ogg_page, truncated_wav};
+    use chrono::TimeZone;
+    use uuid::Uuid;
+
+    fn store(root: &Path) -> SqliteSessionStore {
+        SqliteSessionStore::open(WorkspacePaths::from_root(
+            RuntimeMode::Portable,
+            root.to_path_buf(),
+        ))
+        .unwrap()
+        .with_active_part_grace(Duration::ZERO)
+    }
+
+    fn seg(
+        id: SessionId,
+        start_ms: u64,
+        channel: AudioChannelSource,
+        text: &str,
+        is_final: bool,
+    ) -> TranscriptSegment {
+        TranscriptSegment {
+            session_id: id,
+            start_ms,
+            end_ms: start_ms + 2_000,
+            channel,
+            speaker_id: None,
+            text: text.into(),
+            is_final,
+            provider: "test".into(),
+            confidence: Some(0.9),
+            language: None,
+        }
+    }
+
+    /// Como [`seg`], com o idioma do segmento.
+    fn seg_in(
+        id: SessionId,
+        start_ms: u64,
+        channel: AudioChannelSource,
+        text: &str,
+        language: Option<&str>,
+    ) -> TranscriptSegment {
+        TranscriptSegment {
+            language: language.map(str::to_string),
+            ..seg(id, start_ms, channel, text, true)
+        }
+    }
+
+    /// Os segmentos de uma sessão como estão no índice.
+    async fn indexed_segments(store: &SqliteSessionStore, id: SessionId) -> Vec<TranscriptSegment> {
+        let id_text = id.to_string();
+        store
+            .database()
+            .read(move |c| load_segments(c, &id_text))
+            .await
+            .unwrap()
+    }
+
+    fn languages_of(segments: &[TranscriptSegment]) -> Vec<Option<&str>> {
+        segments.iter().map(|s| s.language.as_deref()).collect()
+    }
+
+    #[tokio::test]
+    async fn segment_language_goes_to_index_and_transcript_json_but_not_to_txt() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        store
+            .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Idiomas"))
+            .await
+            .unwrap();
+        store
+            .append_segments(&[
+                seg_in(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "Bom dia a todos.",
+                    Some("pt-BR"),
+                ),
+                seg_in(
+                    id,
+                    3_000,
+                    AudioChannelSource::SystemAudio,
+                    "Good morning.",
+                    Some("en-US"),
+                ),
+                seg_in(
+                    id,
+                    5_000,
+                    AudioChannelSource::SystemAudio,
+                    "sem idioma",
+                    None,
+                ),
+            ])
+            .await
+            .unwrap();
+
+        // Índice: a leitura devolve o idioma gravado.
+        let indexed = indexed_segments(&store, id).await;
+        assert_eq!(
+            languages_of(&indexed),
+            vec![Some("pt-BR"), Some("en-US"), None]
+        );
+
+        let done = store
+            .finalize_session(id, started + chrono::Duration::minutes(1))
+            .await
+            .unwrap();
+
+        // `transcript.json`: o idioma vai em cada segmento, e o `None` fica de fora.
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&done.transcript_json_path).unwrap()).unwrap();
+        let segs = raw["segments"].as_array().unwrap();
+        assert_eq!(segs[0]["language"], "pt-BR");
+        assert_eq!(segs[1]["language"], "en-US");
+        assert!(segs[2].get("language").is_none(), "{}", segs[2]);
+        let tjson: TranscriptFile = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            languages_of(&tjson.segments),
+            vec![Some("pt-BR"), Some("en-US"), None]
+        );
+
+        // `transcript.txt` igual ao de antes: o idioma não aparece no texto.
+        let txt = std::fs::read_to_string(&done.transcript_txt_path).unwrap();
+        assert_eq!(
+            txt,
+            "# Idiomas (2026-12-16 10:00 UTC)\n\n\
+             [00:00:01] Você: Bom dia a todos.\n\
+             [00:00:03] Remoto: Good morning.\n\
+             [00:00:05] Remoto: sem idioma\n"
+        );
+        assert!(!txt.contains("pt-BR") && !txt.contains("en-US"));
+    }
+
+    #[tokio::test]
+    async fn rebuilt_index_keeps_the_segment_language() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 11, 0, 0).unwrap();
+        {
+            let store = store(root.path());
+            store
+                .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Rebuild"))
+                .await
+                .unwrap();
+            store
+                .append_segments(&[
+                    seg_in(
+                        id,
+                        1_000,
+                        AudioChannelSource::LocalMic,
+                        "olá",
+                        Some("pt-BR"),
+                    ),
+                    seg_in(
+                        id,
+                        2_000,
+                        AudioChannelSource::SystemAudio,
+                        "hello",
+                        Some("en-US"),
+                    ),
+                ])
+                .await
+                .unwrap();
+            store
+                .finalize_session(id, started + chrono::Duration::minutes(1))
+                .await
+                .unwrap();
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
+        }
+
+        let store = store(root.path());
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(report.orphaned_sessions_reindexed, 1);
+        assert_eq!(
+            languages_of(&indexed_segments(&store, id).await),
+            vec![Some("pt-BR"), Some("en-US")]
+        );
+    }
+
+    #[tokio::test]
+    async fn old_transcript_json_without_language_is_reindexed_with_null_language() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 11, 1, 9, 0, 0).unwrap();
+        let dir = {
+            let store = store(root.path());
+            store
+                .create_session(id, CaptureMode::MicOnly, started, &meta("Antiga"))
+                .await
+                .unwrap();
+            store
+                .finalize_session(id, started + chrono::Duration::minutes(1))
+                .await
+                .unwrap()
+                .session_dir
+        };
+        // `transcript.json` escrito antes da T29: segmentos sem o campo `language`.
+        let old = format!(
+            r#"{{
+  "schema_version": 1,
+  "session_id": "{id}",
+  "speakers": {{}},
+  "segments": [
+    {{
+      "session_id": "{id}",
+      "start_ms": 2000,
+      "end_ms": 4000,
+      "channel": "LocalMic",
+      "speaker_id": null,
+      "text": "transcrição de antes do idioma",
+      "is_final": true,
+      "provider": "apple_speech",
+      "confidence": null
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(dir.join("transcript.json"), old).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
+        }
+
+        let store = store(root.path());
+        store.recover_on_startup().await.unwrap();
+        let indexed = indexed_segments(&store, id).await;
+        assert_eq!(indexed.len(), 1, "o JSON antigo continua sendo lido");
+        assert_eq!(indexed[0].text, "transcrição de antes do idioma");
+        assert_eq!(indexed[0].language, None);
+        assert_eq!(store.search_fts("transcricao", 10).await.unwrap().len(), 1);
+    }
+
+    /// Sessão encerrada com um transcript de dois segmentos (`antigos`).
+    async fn finalized_session(
+        store: &SqliteSessionStore,
+        id: SessionId,
+        antigos: [&str; 2],
+    ) -> PathBuf {
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 15, 0, 0).unwrap();
+        store
+            .create_session(
+                id,
+                CaptureMode::MeetingDualTrack,
+                started,
+                &meta("Retranscrever"),
+            )
+            .await
+            .unwrap();
+        store
+            .append_segments(&[
+                seg(id, 1_000, AudioChannelSource::LocalMic, antigos[0], true),
+                seg(id, 4_000, AudioChannelSource::SystemAudio, antigos[1], true),
+            ])
+            .await
+            .unwrap();
+        store
+            .finalize_session(id, started + chrono::Duration::minutes(5))
+            .await
+            .unwrap()
+            .session_dir
+    }
+
+    /// Tudo o que `replace_transcript` pode mudar: os três arquivos e o índice (textos dos
+    /// segmentos, `transcript_text` e as linhas dos dois FTS).
+    #[derive(Debug, PartialEq)]
+    struct TranscriptState {
+        json: Option<Vec<u8>>,
+        txt: Option<Vec<u8>>,
+        prev: Option<Vec<u8>>,
+        segments: Vec<String>,
+        transcript_text: String,
+        transcript_fts_rows: i64,
+    }
+
+    async fn transcript_state(
+        store: &SqliteSessionStore,
+        dir: &Path,
+        id: SessionId,
+    ) -> TranscriptState {
+        let id_text = id.to_string();
+        let (transcript_text, transcript_fts_rows) = store
+            .database()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT transcript_text,
+                            (SELECT COUNT(*) FROM transcript_fts WHERE session_id = ?1)
+                     FROM sessions WHERE id = ?1",
+                    params![id_text],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        TranscriptState {
+            json: fs::read(dir.join(TRANSCRIPT_JSON)).ok(),
+            txt: fs::read(dir.join(TRANSCRIPT_TXT)).ok(),
+            prev: fs::read(dir.join(TRANSCRIPT_PREV_JSON)).ok(),
+            segments: indexed_segments(store, id)
+                .await
+                .into_iter()
+                .map(|s| s.text)
+                .collect(),
+            transcript_text,
+            transcript_fts_rows,
+        }
+    }
+
+    fn temp_files_in(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(TEMP_MARKER))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_swaps_index_files_and_search() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let dir = finalized_session(
+            &store,
+            id,
+            ["Revisamos o conversor antigo.", "Orçamento aprovado."],
+        )
+        .await;
+        let old_json = fs::read(dir.join(TRANSCRIPT_JSON)).unwrap();
+        assert_eq!(store.search_fts("conversor", 10).await.unwrap().len(), 1);
+
+        let novos = [
+            seg_in(
+                id,
+                9_000,
+                AudioChannelSource::SystemAudio,
+                "Cronograma do trimestre.",
+                Some("en-US"),
+            ),
+            seg_in(
+                id,
+                2_000,
+                AudioChannelSource::LocalMic,
+                "Orçamento revisado.",
+                Some("pt-BR"),
+            ),
+            seg(id, 3_000, AudioChannelSource::LocalMic, "parcial", false),
+        ];
+        let out = store.replace_transcript(id, &novos).await.unwrap();
+
+        assert_eq!(out.segment_count, 2, "o segmento não final fica de fora");
+        assert_eq!(out.session_dir, dir);
+        assert_eq!(
+            out.previous_transcript_path.as_deref(),
+            Some(dir.join(TRANSCRIPT_PREV_JSON).as_path())
+        );
+        assert_eq!(fs::read(dir.join(TRANSCRIPT_PREV_JSON)).unwrap(), old_json);
+
+        // Disco: em ordem de tempo, com o idioma no JSON e sem ele no TXT.
+        let txt = fs::read_to_string(&out.transcript_txt_path).unwrap();
+        assert_eq!(
+            txt,
+            "# Retranscrever (2026-12-16 15:00 UTC)\n\n\
+             [00:00:02] Você: Orçamento revisado.\n\
+             [00:00:09] Remoto: Cronograma do trimestre.\n"
+        );
+        let tjson: TranscriptFile =
+            serde_json::from_slice(&fs::read(&out.transcript_json_path).unwrap()).unwrap();
+        assert_eq!(
+            languages_of(&tjson.segments),
+            vec![Some("pt-BR"), Some("en-US")]
+        );
+
+        // Índice: segmentos, contagem e as duas buscas (sessão e segmento).
+        let state = transcript_state(&store, &dir, id).await;
+        assert_eq!(
+            state.segments,
+            ["Orçamento revisado.", "Cronograma do trimestre."]
+        );
+        assert_eq!(state.transcript_fts_rows, 2);
+        assert_eq!(
+            store.list_sessions(10, 0).await.unwrap()[0].segment_count,
+            2
+        );
+        let hits = store.search_fts("cronograma", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched_start_ms, Some(9_000));
+        let hits = store.search_fts("orcamento", 10).await.unwrap();
+        assert_eq!(hits[0].matched_start_ms, Some(2_000), "o segmento novo");
+        assert!(
+            store.search_fts("conversor", 10).await.unwrap().is_empty(),
+            "termo que só existia no transcript antigo"
+        );
+
+        // A sessão continua encerrada, e não sobra temporário.
+        assert_eq!(
+            read_metadata(&dir).unwrap().status,
+            SessionStatus::Completed
+        );
+        assert!(temp_files_in(&dir).is_empty());
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_keeps_only_the_last_previous_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let dir = finalized_session(&store, id, ["versão um", "ainda um"]).await;
+
+        store
+            .replace_transcript(
+                id,
+                &[seg(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "versão dois",
+                    true,
+                )],
+            )
+            .await
+            .unwrap();
+        let second_json = fs::read(dir.join(TRANSCRIPT_JSON)).unwrap();
+        store
+            .replace_transcript(
+                id,
+                &[seg(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "versão três",
+                    true,
+                )],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs::read(dir.join(TRANSCRIPT_PREV_JSON)).unwrap(),
+            second_json
+        );
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("transcript"))
+            .collect();
+        assert_eq!(names.len(), 3, "só um anterior: {names:?}");
+
+        // Transcript vazio também é um transcript (retranscrição sem fala).
+        store.replace_transcript(id, &[]).await.unwrap();
+        assert!(indexed_segments(&store, id).await.is_empty());
+        assert!(store.search_fts("tres", 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_failure_at_any_step_keeps_the_old_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let dir = finalized_session(&store, id, ["pauta antiga", "decisão antiga"]).await;
+        // Um `transcript.prev.json` já existente também precisa sobreviver à falha.
+        store
+            .replace_transcript(
+                id,
+                &[seg(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "vigente atual",
+                    true,
+                )],
+            )
+            .await
+            .unwrap();
+        let before = transcript_state(&store, &dir, id).await;
+        assert!(before.prev.is_some());
+
+        for step in [
+            ReplaceStep::PrevSaved,
+            ReplaceStep::JsonWritten,
+            ReplaceStep::FilesWritten,
+            ReplaceStep::IndexWritten,
+        ] {
+            let novos = [seg(
+                id,
+                7_000,
+                AudioChannelSource::SystemAudio,
+                "substituto rejeitado",
+                true,
+            )];
+            let err = store
+                .replace_transcript_inner(id, &novos, Some(step))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("falha injetada"),
+                "{step:?}: {err}"
+            );
+
+            assert_eq!(
+                transcript_state(&store, &dir, id).await,
+                before,
+                "{step:?}: o transcript antigo mudou"
+            );
+            assert_eq!(store.search_fts("vigente", 10).await.unwrap().len(), 1);
+            assert!(store.search_fts("substituto", 10).await.unwrap().is_empty());
+            assert!(temp_files_in(&dir).is_empty(), "{step:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_refuses_active_unknown_or_foreign_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+
+        let unknown = Uuid::new_v4();
+        assert!(matches!(
+            store.replace_transcript(unknown, &[]).await,
+            Err(StorageError::SessionNotFound(id)) if id == unknown
+        ));
+
+        // Ainda gravando (sem `finalize_session`).
+        let recording = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 16, 0, 0).unwrap();
+        store
+            .create_session(recording, CaptureMode::MicOnly, started, &meta("Ao vivo"))
+            .await
+            .unwrap();
+        let err = store.replace_transcript(recording, &[]).await.unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Conflict(m) if m.contains("gravação")),
+            "{err}"
+        );
+
+        // Encerrada no índice, mas com um `.part` sendo escrito na pasta.
+        let id = Uuid::new_v4();
+        let dir = finalized_session(&store, id, ["um", "dois"]).await;
+        let before = transcript_state(&store, &dir, id).await;
+        fs::write(dir.join("audio.wav.part"), b"RIFF").unwrap();
+        let err = store.replace_transcript(id, &[]).await.unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Conflict(m) if m.contains("audio.wav.part")),
+            "{err}"
+        );
+        fs::remove_file(dir.join("audio.wav.part")).unwrap();
+
+        // Segmento de outra sessão.
+        let alheio = seg(Uuid::new_v4(), 0, AudioChannelSource::LocalMic, "x", true);
+        let err = store.replace_transcript(id, &[alheio]).await.unwrap_err();
+        assert!(matches!(err, StorageError::Conflict(_)), "{err}");
+
+        assert_eq!(transcript_state(&store, &dir, id).await, before);
+    }
+
+    #[tokio::test]
+    async fn finds_sessions_by_id_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let started = Utc.with_ymd_and_hms(2026, 12, 16, 17, 0, 0).unwrap();
+        let a: SessionId = "abcdef01-2345-4678-9abc-000000000001".parse().unwrap();
+        let b: SessionId = "abcdef01-2345-4678-9abc-000000000002".parse().unwrap();
+        let c: SessionId = "12345678-0000-4000-8000-000000000000".parse().unwrap();
+        for (i, id) in [a, b, c].into_iter().enumerate() {
+            store
+                .create_session(
+                    id,
+                    CaptureMode::MicOnly,
+                    started + chrono::Duration::minutes(i as i64),
+                    &meta("Prefixo"),
+                )
+                .await
+                .unwrap();
+        }
+        let found = |prefix: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .find_sessions_by_id_prefix(prefix, 10)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.session_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(
+            found("abcdef01").await,
+            [b, a],
+            "ambíguo, mais recente antes"
+        );
+        assert_eq!(found("ABCDEF01-2345-4678-9abc-0000000000").await, [b, a]);
+        assert_eq!(found("abcdef0123454678").await, [b, a], "sem hífens");
+        assert_eq!(found("abcdef01-2345-4678-9abc-000000000001").await, [a]);
+        assert_eq!(found(" 1234 ").await, [c]);
+        assert!(found("ffff").await.is_empty());
+        for bad in ["", "-", "%", "abc_", "12345678%", "zz"] {
+            assert!(found(bad).await.is_empty(), "{bad:?}");
+        }
+        let limited = store
+            .find_sessions_by_id_prefix("abcdef01", 1)
+            .await
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+    }
+
+    fn meta(title: &str) -> SessionMetadata {
+        SessionMetadata {
+            title: Some(title.into()),
+            attendees: vec!["Ana Silva".into()],
+            tags: vec!["arquitetura".into()],
+            language_hint: Some("pt-BR".into()),
+            ..SessionMetadata::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn full_session_lifecycle_writes_disk_contract_and_index() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 5, 14, 0, 0).unwrap();
+
+        let dir = store
+            .create_session(
+                id,
+                CaptureMode::MeetingDualTrack,
+                started,
+                &meta("Revisão Arquitetura"),
+            )
+            .await
+            .unwrap();
+        assert!(dir.ends_with("recordings/2026/12/2026-12-05_14-00_revis-o-arquitetura"));
+        assert_eq!(
+            read_metadata(&dir).unwrap().status,
+            SessionStatus::Recording
+        );
+
+        let written = store
+            .append_segments(&[
+                seg(
+                    id,
+                    4_000,
+                    AudioChannelSource::LocalMic,
+                    "Vamos revisar o conversor Typst.",
+                    true,
+                ),
+                seg(
+                    id,
+                    9_000,
+                    AudioChannelSource::SystemAudio,
+                    "parcial que não deve persistir",
+                    false,
+                ),
+                seg(
+                    id,
+                    12_000,
+                    AudioChannelSource::SystemAudio,
+                    "Precisamos embarcar as fontes.",
+                    true,
+                ),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(written, 2);
+
+        std::fs::write(dir.join("audio.opus"), ogg_page(0, b"OpusHead")).unwrap();
+        let done = store
+            .finalize_session(id, started + chrono::Duration::minutes(42))
+            .await
+            .unwrap();
+
+        assert_eq!(done.segment_count, 2);
+        assert_eq!(done.audio_path, Some(dir.join("audio.opus")));
+        let txt = std::fs::read_to_string(&done.transcript_txt_path).unwrap();
+        assert!(txt.starts_with("# Revisão Arquitetura (2026-12-05 14:00 UTC)"));
+        assert!(txt.contains("[00:00:04] Você: Vamos revisar o conversor Typst."));
+        assert!(txt.contains("[00:00:12] Remoto: Precisamos embarcar as fontes."));
+
+        let tjson: TranscriptFile =
+            serde_json::from_slice(&std::fs::read(&done.transcript_json_path).unwrap()).unwrap();
+        assert_eq!(tjson.segments.len(), 2);
+
+        let m = read_metadata(&dir).unwrap();
+        assert_eq!(m.status, SessionStatus::Completed);
+        assert_eq!(m.duration_ms, 42 * 60 * 1000);
+        assert_eq!(m.audio.as_ref().unwrap().format, "opus");
+        assert!(m.audio.as_ref().unwrap().sha256.is_some());
+
+        let list = store.list_sessions(10, 0).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].segment_count, 2);
+        assert_eq!(list[0].status, SessionStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn search_ignores_accents_and_points_to_segment() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 5, 9, 0, 0).unwrap();
+
+        store
+            .create_session(
+                id,
+                CaptureMode::MeetingDualTrack,
+                started,
+                &meta("Planejamento"),
+            )
+            .await
+            .unwrap();
+        store
+            .create_session(other, CaptureMode::MicOnly, started, &meta("Outra coisa"))
+            .await
+            .unwrap();
+        store
+            .append_segments(&[
+                seg(
+                    id,
+                    1_000,
+                    AudioChannelSource::LocalMic,
+                    "abertura da reunião",
+                    true,
+                ),
+                seg(
+                    id,
+                    65_000,
+                    AudioChannelSource::SystemAudio,
+                    "A decisão sobre a migração foi tomada.",
+                    true,
+                ),
+            ])
+            .await
+            .unwrap();
+        store
+            .finalize_session(id, started + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+
+        let hits = store.search_fts("decisao migracao", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, id);
+        assert_eq!(hits[0].matched_start_ms, Some(65_000));
+        assert!(
+            hits[0].snippet.contains('['),
+            "snippet deve destacar o termo: {}",
+            hits[0].snippet
+        );
+
+        // Prefixo, título e participantes também são pesquisáveis; sintaxe FTS do usuário é neutralizada.
+        assert_eq!(store.search_fts("planej", 10).await.unwrap().len(), 1);
+        assert_eq!(store.search_fts("ana", 10).await.unwrap().len(), 2);
+        assert!(store
+            .search_fts("\"(* OR NEAR", 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store.search_fts("   ", 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn notes_detect_external_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let dir = store
+            .create_session(id, CaptureMode::MicOnly, Utc::now(), &meta("Notas"))
+            .await
+            .unwrap();
+
+        let sha1 = store
+            .save_manual_notes(id, "# Pauta\n- item", None)
+            .await
+            .unwrap();
+        let sha2 = store
+            .save_manual_notes(id, "# Pauta\n- item\n- outro", Some(&sha1))
+            .await
+            .unwrap();
+
+        std::fs::write(dir.join("notes.md"), "editado no Obsidian").unwrap();
+        let conflict = store
+            .save_manual_notes(id, "sobrescrever", Some(&sha2))
+            .await;
+        assert!(matches!(conflict, Err(StorageError::Conflict(_))));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.md")).unwrap(),
+            "editado no Obsidian"
+        );
+
+        assert_eq!(store.search_fts("pauta", 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn segments_for_unknown_session_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let ghost = Uuid::new_v4();
+        let result = store
+            .append_segments(&[seg(ghost, 0, AudioChannelSource::Mixed, "oi", true)])
+            .await;
+        assert!(matches!(result, Err(StorageError::SessionNotFound(id)) if id == ghost));
+    }
+
+    #[tokio::test]
+    async fn recovers_crashed_recording_and_repairs_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 12, 5, 10, 0, 0).unwrap();
+        let dir = {
+            let store = store(root.path());
+            let dir = store
+                .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Crash"))
+                .await
+                .unwrap();
+            store
+                .append_segments(&[seg(
+                    id,
+                    3_000,
+                    AudioChannelSource::LocalMic,
+                    "antes do crash",
+                    true,
+                )])
+                .await
+                .unwrap();
+            dir
+        };
+        // Estado deixado por um SIGKILL: .part com cabeçalho zerado + temporário órfão.
+        std::fs::write(dir.join("audio.wav.part"), truncated_wav(16_000, 1, 32_001)).unwrap();
+        std::fs::write(dir.join(".metadata.json.tmp.999.abcd1234"), b"lixo").unwrap();
+
+        let store = store(root.path());
+        let report = store.recover_on_startup().await.unwrap();
+
+        assert_eq!(report.temp_files_cleaned, 1);
+        assert_eq!(report.audio_headers_repaired, 1);
+        assert_eq!(report.interrupted_sessions_recovered, 1);
+        assert!(report.unrecoverable_parts.is_empty());
+        assert!(!dir.join("audio.wav.part").exists());
+        // Reparo → audio.wav → conversão verificada para FLAC (o WAV só some depois de conferir).
+        assert!(!dir.join("audio.wav").exists());
+        assert!(dir.join("audio.flac").exists());
+
+        let m = read_metadata(&dir).unwrap();
+        assert_eq!(m.status, SessionStatus::Recovered);
+        // `truncated_wav(16_000, 1, 32_001)` tem 32.000 bytes íntegros (= 16.000 frames a 16 kHz
+        // = 1.000 ms): não pode usar o horário de `doctor` (dias depois de `started`).
+        assert_eq!(m.duration_ms, 1_000);
+        let audio = m.audio.unwrap();
+        assert!(audio.recovered_from_crash);
+        assert_eq!(audio.format, "flac");
+        assert_eq!(audio.sample_rate_hz, Some(16_000));
+        assert_eq!(audio.channels, Some(1));
+        assert!(std::fs::read_to_string(dir.join("transcript.txt"))
+            .unwrap()
+            .contains("antes do crash"));
+
+        // Idempotente: uma segunda execução não encontra mais nada a fazer.
+        let again = store.recover_on_startup().await.unwrap();
+        assert_eq!(
+            again.audio_headers_repaired
+                + again.interrupted_sessions_recovered
+                + again.temp_files_cleaned,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn active_part_files_are_left_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SqliteSessionStore::open(WorkspacePaths::from_root(
+            RuntimeMode::Portable,
+            root.path().into(),
+        ))
+        .unwrap()
+        .with_active_part_grace(Duration::from_secs(3600));
+        let id = Uuid::new_v4();
+        let dir = store
+            .create_session(id, CaptureMode::MicOnly, Utc::now(), &meta("Ao vivo"))
+            .await
+            .unwrap();
+        std::fs::write(dir.join("audio.wav.part"), truncated_wav(16_000, 1, 100)).unwrap();
+
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(
+            report.skipped_active_parts,
+            vec![dir.join("audio.wav.part")]
+        );
+        assert_eq!(report.interrupted_sessions_recovered, 0);
+        assert_eq!(
+            read_metadata(&dir).unwrap().status,
+            SessionStatus::Recording
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuilds_index_from_disk_when_database_is_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let started = Utc.with_ymd_and_hms(2026, 11, 30, 16, 45, 0).unwrap();
+        {
+            let store = store(root.path());
+            store
+                .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Retro"))
+                .await
+                .unwrap();
+            store
+                .append_segments(&[seg(
+                    id,
+                    2_000,
+                    AudioChannelSource::SystemAudio,
+                    "lições aprendidas",
+                    true,
+                )])
+                .await
+                .unwrap();
+            let done = store
+                .finalize_session(id, started + chrono::Duration::minutes(30))
+                .await
+                .unwrap();
+            // Notas editadas no Obsidian e um resumo gerado: devem voltar ao índice reconstruído.
+            std::fs::write(
+                done.session_dir.join("notes.md"),
+                "Pauta: orçamento trimestral",
+            )
+            .unwrap();
+            std::fs::write(
+                done.session_dir.join("summary.md"),
+                "Decisão: contratar auditoria",
+            )
+            .unwrap();
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
+        }
+
+        let store = store(root.path());
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(report.orphaned_sessions_reindexed, 1);
+
+        let hits = store.search_fts("licoes", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched_start_ms, Some(2_000));
+        assert_eq!(store.stats().await.unwrap().segments, 1);
+        assert_eq!(
+            store.search_fts("orcamento", 10).await.unwrap().len(),
+            1,
+            "notes.md reindexado"
+        );
+        assert_eq!(
+            store.search_fts("auditoria", 10).await.unwrap().len(),
+            1,
+            "summary.md reindexado"
+        );
+    }
+
+    async fn session_with_wav(root: &Path, store: &SqliteSessionStore) -> (SessionId, PathBuf) {
+        let id = Uuid::new_v4();
+        let dir = store
+            .create_session(
+                id,
+                CaptureMode::MeetingDualTrack,
+                Utc::now(),
+                &meta("Áudio"),
+            )
+            .await
+            .unwrap();
+        assert!(dir.starts_with(root));
+        crate::audio_codec::tests::sine_wav(&dir.join("audio.wav"), 48_000, 2, 48_000);
+        (id, dir)
+    }
+
+    #[tokio::test]
+    async fn finalize_converts_wav_to_verified_flac() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let (id, dir) = session_with_wav(root.path(), &store).await;
+
+        let done = store.finalize_session(id, Utc::now()).await.unwrap();
+
+        assert_eq!(done.audio_conversion_error, None);
+        assert_eq!(done.audio_path, Some(dir.join("audio.flac")));
+        assert!(!dir.join("audio.wav").exists());
+        let audio = read_metadata(&dir).unwrap().audio.unwrap();
+        assert_eq!(
+            (audio.format.as_str(), audio.sample_rate_hz, audio.channels),
+            ("flac", Some(48_000), Some(2))
+        );
+        assert!(audio.sha256.is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(TEMP_MARKER))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn crash_between_flac_rename_and_wav_delete_is_completed_safely() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let (id, dir) = session_with_wav(root.path(), &store).await;
+        // Estado de um crash depois do rename do FLAC e antes de apagar o WAV.
+        crate::audio_codec::convert_wav_to_flac(&dir.join("audio.wav"), &dir.join("audio.flac"))
+            .unwrap();
+
+        store.finalize_session(id, Utc::now()).await.unwrap();
+        assert!(!dir.join("audio.wav").exists());
+        assert!(dir.join("audio.flac").exists());
+    }
+
+    #[tokio::test]
+    async fn mismatched_flac_is_discarded_and_rebuilt_from_wav() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let (id, dir) = session_with_wav(root.path(), &store).await;
+        // Um FLAC de OUTRO áudio ao lado do WAV: nunca pode causar a remoção do WAV correto.
+        let other = root.path().join("other.wav");
+        crate::audio_codec::tests::sine_wav(&other, 16_000, 1, 4_000);
+        crate::audio_codec::convert_wav_to_flac(&other, &dir.join("audio.flac")).unwrap();
+
+        store.finalize_session(id, Utc::now()).await.unwrap();
+        let audio = read_metadata(&dir).unwrap().audio.unwrap();
+        assert_eq!(
+            (audio.sample_rate_hz, audio.channels),
+            (Some(48_000), Some(2)),
+            "FLAC refeito a partir do WAV certo"
+        );
+        assert!(!dir.join("audio.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn wav_final_format_keeps_the_recording_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path()).with_final_audio_format(FinalAudioFormat::Wav);
+        let (id, dir) = session_with_wav(root.path(), &store).await;
+
+        let done = store.finalize_session(id, Utc::now()).await.unwrap();
+        assert_eq!(done.audio_path, Some(dir.join("audio.wav")));
+        assert!(!dir.join("audio.flac").exists());
+    }
+
+    #[tokio::test]
+    async fn session_without_audio_is_indexed_as_flac_by_default() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        store
+            .create_session(id, CaptureMode::MicOnly, Utc::now(), &meta("Sem áudio"))
+            .await
+            .unwrap();
+        let format: String = store
+            .database()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT audio_format FROM sessions WHERE id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(format, "flac");
+    }
+
+    #[test]
+    fn fts_query_builder_neutralizes_syntax() {
+        assert_eq!(
+            build_fts_query("revisão arquitetura").unwrap(),
+            "\"revisão\"* \"arquitetura\"*"
+        );
+        assert_eq!(build_fts_query("a\"b OR").unwrap(), "\"ab\"* \"OR\"*");
+        assert!(build_fts_query("* ( )").is_none());
+    }
+
+    // --- T06: outbox, summaries, re-gradação de jobs e benchmark da busca ---
+
+    #[tokio::test]
+    async fn finalize_enqueues_summarize_outbox_on_same_transaction() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let started = Utc::now();
+        store
+            .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Outbox"))
+            .await
+            .unwrap();
+        store
+            .append_segments(&[seg(
+                id,
+                0,
+                AudioChannelSource::LocalMic,
+                "um termo único outbox",
+                true,
+            )])
+            .await
+            .unwrap();
+        store
+            .finalize_session(id, started + chrono::Duration::seconds(10))
+            .await
+            .unwrap();
+
+        // Outbox: existe exatamente um job `summarize_session` para esta sessão.
+        let db = store.database();
+        let rows: i64 = db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM pipeline_jobs WHERE job_kind = 'summarize_session' AND session_id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        // Idempotente por dedupe: finalizar de novo não cria um segundo job.
+        store
+            .finalize_session(id, started + chrono::Duration::seconds(20))
+            .await
+            .unwrap();
+        let rows: i64 = db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM pipeline_jobs WHERE job_kind = 'summarize_session' AND session_id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn update_summary_writes_disk_and_indexes_fts() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let started = Utc::now();
+        let dir = store
+            .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Resumo"))
+            .await
+            .unwrap();
+        let sha = store
+            .update_summary(
+                id,
+                "Decisão rural: contratar auditoria fiscal",
+                "technical-adr",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SUMMARY_FILE)).unwrap(),
+            "Decisão rural: contratar auditoria fiscal"
+        );
+        assert_eq!(sha, sha256_file(&dir.join(SUMMARY_FILE)).unwrap());
+
+        // A busca acha um termo do resumo (FTS reindexado).
+        let hits = store.search_fts("auditoria", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        let db = store.database();
+        let rows: i64 = db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM summaries WHERE session_id = ?1 AND is_active = 1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        // Segunda versão: o anterior vira inativo, o novo fica ativo.
+        store
+            .update_summary(id, "Rascunho novo com outro conteúdo", "one-on-one")
+            .await
+            .unwrap();
+        let hits = store.search_fts("rascunho", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            reads_count(
+                db,
+                "SELECT COUNT(*) FROM summaries WHERE session_id = ?1 AND is_active = 0",
+                &id
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_requeues_jobs_with_expired_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let db = store.database();
+        // Cria uma sessão para a FK e um job `running` com lease vencido em cada fila.
+        let id = Uuid::new_v4();
+        let started = Utc::now();
+        store
+            .create_session(id, CaptureMode::MeetingDualTrack, started, &meta("Requeue"))
+            .await
+            .unwrap();
+        let now = Utc::now().timestamp_millis();
+        let (sid, now_ms) = (id.to_string(), now);
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO pipeline_jobs (id, job_kind, session_id, dedupe_key, payload_json, status,
+                    next_attempt_at_ms, locked_until_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'stt_reprocess', ?2, 'k1', '{}', 'running', ?3, ?4, ?3, ?3)",
+                params![Uuid::new_v4().to_string(), sid, now_ms - 100, now_ms - 50],
+            )?;
+            c.execute(
+                "INSERT INTO router_jobs (id, domain, session_id, idempotency_key, privacy_profile, payload_ref_json,
+                    status, next_attempt_at_ms, lease_until_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'stt', ?2, 'k2', 'hybrid_with_local_fallback', '{}', 'in_progress', ?3, ?4, ?3, ?3)",
+                params![Uuid::new_v4().to_string(), id.to_string(), now_ms - 100, now_ms - 50],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(report.stale_jobs_requeued, 2);
+        // Ambos voltaram a `pending` e estão claimáveis.
+        let (a, b): (i64, i64) = db
+            .read(move |c| {
+                Ok((
+                    c.query_row(
+                        "SELECT COUNT(*) FROM pipeline_jobs WHERE status = 'pending' AND job_kind = 'stt_reprocess'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM router_jobs WHERE status = 'pending' AND domain = 'stt'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(a, 1);
+        assert_eq!(b, 1);
+    }
+
+    /// T25, critério 4: a sequência `claim_due_jobs` → `requeue_stale_jobs` (via `doctor`) não
+    /// pode devolver a `pending` um job sem tentativas restantes, senão `attempts` passaria de
+    /// `max_attempts` no `claim` seguinte.
+    #[tokio::test]
+    async fn requeue_stale_jobs_respeita_o_teto_de_tentativas() {
+        use crate::router_jobs::SqliteRouterJobQueue;
+        use kage_core_router::{
+            DurableJobQueue, PrivacyProfile, RouteDomain, RouterJob, RouterJobStatus,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let q = SqliteRouterJobQueue::new(store.database().clone());
+        let job = |chave: &str, max_attempts: u32| RouterJob {
+            id: Uuid::new_v4(),
+            domain: RouteDomain::Stt,
+            idempotency_key: chave.into(),
+            privacy_profile: PrivacyProfile::AirGappedLocalOnly,
+            payload_ref_json: "{}".into(),
+            status: RouterJobStatus::Pending,
+            attempts: 0,
+            max_attempts,
+            next_attempt_at_ms: 0,
+            lease_until_ms: None,
+            last_error: None,
+        };
+        let esgotado = job("esgotado", 2);
+        let com_folga = job("com-folga", 3);
+        let (id_esgotado, id_folga) = (esgotado.id, com_folga.id);
+        q.enqueue(esgotado).await.unwrap();
+        q.enqueue(com_folga).await.unwrap();
+
+        // Duas posses que "morrem" sem concluir; os prazos (1970) já venceram no relógio real
+        // que o `requeue_stale_jobs` usa.
+        for (agora, prazo, tentativas) in [(0, 1, 1), (1, 2, 2)] {
+            let lote = q
+                .claim_due_jobs(RouteDomain::Stt, 10, agora, prazo)
+                .await
+                .unwrap();
+            assert_eq!(lote.len(), 2);
+            assert!(lote.iter().all(|j| j.attempts == tentativas));
+        }
+
+        // O `doctor` roda antes do próximo `claim`: só o job com tentativas restantes volta.
+        assert_eq!(store.requeue_stale_jobs().await.unwrap(), 1);
+        let morto = q.get(id_esgotado).await.unwrap().unwrap();
+        assert_eq!(morto.status, RouterJobStatus::DeadLetter);
+        assert_eq!(morto.last_error.as_deref(), Some("lease expirado"));
+        assert_eq!(morto.attempts, 2);
+        let devolvido = q.get(id_folga).await.unwrap().unwrap();
+        assert_eq!(devolvido.status, RouterJobStatus::Pending);
+        assert_eq!(devolvido.attempts, 2);
+
+        // O `claim` seguinte entrega só o job com folga, e `attempts` chega ao teto sem passar.
+        let lote = q
+            .claim_due_jobs(RouteDomain::Stt, 10, 2, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(lote.len(), 1);
+        assert_eq!(lote[0].id, id_folga);
+        assert_eq!(lote[0].attempts, 3);
+        assert_eq!(
+            q.get(id_esgotado).await.unwrap().unwrap().attempts,
+            2,
+            "o job morto não volta"
+        );
+        // Lease vigente (prazo i64::MAX): o `doctor` não mexe nele.
+        assert_eq!(store.requeue_stale_jobs().await.unwrap(), 0);
+    }
+
+    /// Benchmark do Marco 0 (DoD §5): 1.000 sessões × 50 segmentos. A mediana do `search` em
+    /// `--release` deve ser < 1 ms. Rode com `cargo test -p kage-core-storage --release -- --ignored`.
+    #[tokio::test]
+    #[ignore = "benchmark: roda o cronômetro de 1.000 buscas em --release"]
+    async fn benchmark_search_under_1ms_1000x50() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        const SESSIONS: usize = 1_000;
+        const SEGMENTS: usize = 50;
+        let seq = AtomicU32::new(0);
+        for s in 0..SESSIONS {
+            let id = Uuid::new_v4();
+            let dir = store
+                .create_session(
+                    id,
+                    CaptureMode::MeetingDualTrack,
+                    Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+                    &meta(format!("Sessão {s}").as_str()),
+                )
+                .await
+                .unwrap();
+            let _ = dir;
+            let segments: Vec<TranscriptSegment> = (0..SEGMENTS)
+                .map(|k| {
+                    let n = seq.fetch_add(1, Ordering::Relaxed);
+                    seg(
+                        id,
+                        (k * 1000) as u64,
+                        AudioChannelSource::LocalMic,
+                        &format!("termo comum número {n} para busca"),
+                        true,
+                    )
+                })
+                .collect();
+            store.append_segments(&segments).await.unwrap();
+        }
+        let query = "termo comum número";
+        // Aquece e garante que a consulta tem resultado.
+        assert!(store.search_fts(query, 10).await.unwrap().is_empty());
+        const RUNS: u32 = 1_000;
+        let mut times = Vec::with_capacity(RUNS as usize);
+        for _ in 0..RUNS {
+            let start = std::time::Instant::now();
+            let _ = store.search_fts(query, 10).await.unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        let median = times[RUNS as usize / 2];
+        println!(
+            "[bench] 1.000 sessões × 50 segmentos: mediana = {:?} (< 1 ms esperado)",
+            median
+        );
+        assert!(
+            median < std::time::Duration::from_millis(1),
+            "mediana da busca {median:?} >= 1 ms"
+        );
+    }
+
+    async fn reads_count(db: &Database, sql: &str, session_id: &Uuid) -> i64 {
+        let id = session_id.to_string();
+        let sql_owned = sql.to_string();
+        db.read(move |c| Ok(c.query_row(&sql_owned, params![id], |r| r.get::<_, i64>(0))?))
+            .await
+            .unwrap()
+    }
+}

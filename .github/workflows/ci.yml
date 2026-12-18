@@ -1,0 +1,178 @@
+# CI mínimo do kage-koe (T20). Escopo: provar, a cada push/PR, que o workspace Rust compila, passa
+# nos lints e nos testes sem a ponte Swift (Linux) e que a ponte Swift + as features `macos-live`
+# continuam compilando (macOS). Fora do escopo: release, notarização, Windows, artefatos.
+#
+# Segurança (AGENTS.md §3, DoD §2): sem segredos, sem `pull_request_target`, nenhum passo envia o
+# código a serviço externo; o token do repositório é somente leitura.
+#
+# Checkout sem `actions/checkout` (T30): o repositório usa `objectformat = sha256`. O
+# `actions/checkout@v4` sempre faz `git init` em SHA-1 e depois `git fetch origin +<sha-256>`, que
+# falha com "couldn't find remote ref" (1º run, 49834538613). Por isso os dois jobs fazem o checkout
+# com passos `git` explícitos (`git init --object-format=sha256`, `git remote add`,
+# `git fetch --depth=1` do commit e `git checkout --detach FETCH_HEAD`):
+#   - autenticação pelo `github.token` (somente leitura) num `http.<servidor>/.extraheader` passado
+#     por variáveis `GIT_CONFIG_*` só ao processo do `git fetch`: o token nunca vai para o
+#     `.git/config`, para a linha de comando nem para o log (o cabeçalho é mascarado);
+#   - em `push`, o commit é o `github.sha`; em `pull_request`, é a ponta do PR
+#     (`github.event.pull_request.head.sha`), e não o merge de teste `refs/pull/N/merge` que o
+#     `actions/checkout` usaria: o CI valida o commit do PR como ele está, sem a base atual.
+#   - os dois jobs repetem o mesmo passo; se mudar um, mude o outro.
+# Quando o `actions/checkout` aceitar repositórios SHA-256, este passo pode voltar a ser a ação.
+#
+# Ações usadas (todas oficiais da organização `actions/`, fixadas na tag major):
+#   - actions/cache@v4
+# A toolchain Rust vem do `rustup` já instalado nos runners (sem ação de terceiros).
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Uma execução nova na mesma referência cancela a anterior (economiza minutos de runner).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Sem build incremental em CI: o cache de `target/` fica menor e o resultado é reprodutível.
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, test, boundaries)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # Checkout manual num repositório SHA-256 (ver o topo do arquivo). Igual nos dois jobs.
+      - name: Checkout (git, SHA-256)
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+          CHECKOUT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          repo_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${CHECKOUT_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet --object-format=sha256 .
+          if git remote get-url origin >/dev/null 2>&1; then
+            git remote set-url origin "${repo_url}"
+          else
+            git remote add origin "${repo_url}"
+          fi
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git fetch --depth=1 --no-tags origin "${CHECKOUT_SHA}"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${CHECKOUT_SHA}"
+          git log -1 --format='Checkout: %H %s'
+
+      # `libdbus-sys` (keyring `sync-secret-service`, usado por `kage-core-storage`) exige
+      # `pkg-config` e os headers do libdbus para compilar em Linux.
+      - name: Dependências de sistema (libdbus, pkg-config)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev
+
+      # `typst 0.15.1` (kage-mod-converter) declara rust-version 1.92: precisa de um stable recente.
+      - name: Toolchain Rust (stable, rustfmt, clippy)
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache do Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-linux-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-linux-
+
+      - name: Formatação (cargo fmt)
+        run: cargo fmt --all --check
+
+      - name: Lint (cargo clippy)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Testes (cargo test)
+        run: cargo test --workspace --locked
+
+      # Fronteira hexagonal: Core sem Anel Externo, `rusqlite` só no storage e alvos Swift do Core
+      # sem AppKit/EventKit. A checagem `otool` só roda em macOS (o script a ignora aqui).
+      - name: Fronteiras do Core (verify-boundaries)
+        run: ./scripts/verify-boundaries.sh
+
+  macos:
+    name: macOS (ponte Swift, clippy macos-live)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      # Checkout manual num repositório SHA-256 (ver o topo do arquivo). Igual nos dois jobs.
+      - name: Checkout (git, SHA-256)
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+          CHECKOUT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          repo_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${CHECKOUT_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet --object-format=sha256 .
+          if git remote get-url origin >/dev/null 2>&1; then
+            git remote set-url origin "${repo_url}"
+          else
+            git remote add origin "${repo_url}"
+          fi
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git fetch --depth=1 --no-tags origin "${CHECKOUT_SHA}"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${CHECKOUT_SHA}"
+          git log -1 --format='Checkout: %H %s'
+
+      - name: Toolchain Rust (stable, clippy)
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          swift --version
+
+      - name: Cache do Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-macos-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-macos-
+
+      # Compila os cinco alvos SwiftPM (KageMacFFI, Audio, Speech, Stealth, Calendar).
+      - name: Ponte Swift (swift build)
+        run: swift build --package-path native/macos-bridge
+
+      # O `build.rs` de `kage-core-audio` e de `kage-core-stt` roda `swift build` por produto e
+      # linka as bibliotecas estáticas; o clippy valida o código atrás de `cfg(target_os = "macos")`.
+      - name: Lint com macos-live (cargo clippy)
+        run: cargo clippy -p kage-core-cli --features macos-live --all-targets --locked -- -D warnings

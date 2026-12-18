@@ -3,10 +3,35 @@ name = "kage-core-stt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+# Compila e linka a ponte Swift `KageMacSpeech` (Apple Speech on-device). Exige macOS + Xcode CLT.
+macos-apple-speech = []
+# Gerenciador de modelos com download HTTP (reqwest + rustls-tls, sha2). RFC 02 §4.6.
+model-download = ["dep:reqwest", "dep:sha2", "dep:serde_json"]
 
 [dependencies]
 async-trait.workspace = true
 kage-core-bus = { path = "../kage-core-bus" }
 kage-core-router = { path = "../kage-core-router" }
+kage-core-vad = { path = "../kage-core-vad" }
+# Protocolo IPC do worker (crate folha). O cliente NÃO depende de `kage-worker-stt`: o binário do
+# worker (e o `whisper-rs`, atrás da feature `whisper`) fica fora da árvore desta crate (T26).
+kage-worker-protocol = { path = "../kage-worker-protocol" }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
+# `process` + `time` + `io-util`: supervisor do worker (`whisper_worker.rs`), RFC 07 §1 (`tokio` process/io).
+tokio = { workspace = true, features = ["io-util", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# SIGTERM ao worker (depois SIGKILL); licença MIT/Apache-2.0. Já está no grafo (tokio/reqwest).
+libc = "=0.2.191"
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "kage-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI composta do Anel Externo (`kage`): converte documentos e, nos próximos lotes, resume, agenda e exporta."
+
+# Binário `kage` (Anel Externo; ADR-0004). O `kage-core` (Anel Interno) fica em `kage-core-cli`.
+[[bin]]
+name = "kage"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+# Neste lote só o conversor: a `kage` não depende de `kage-core-storage` (os comandos que leem
+# sessões vêm depois).
+kage-mod-converter = { path = "../../crates/modules/kage-mod-converter" }
+# Logs estruturados com redação de segredos (T19): o `kage` usa o mesmo módulo do `kage-core` e
+# grava `kage.<data>.jsonl` no mesmo `logs_dir`.
+kage-core-cli = { path = "../../crates/core/kage-core-cli" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

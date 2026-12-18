@@ -5,6 +5,25 @@
 //! - Modelos locais open-source em workers isolados (`whisper.cpp`, NVIDIA Parakeet ONNX)
 //! - Provedores cloud BYOK (Deepgram, Soniox, Groq, OpenAI, Gemini, ElevenLabs)
 
+#[cfg(all(target_os = "macos", feature = "macos-apple-speech"))]
+pub mod apple;
+pub mod models;
+pub mod sequential;
+pub mod streaming;
+pub mod whisper_worker;
+
+pub use whisper_worker::{
+    WhisperConfigError, WhisperWorkerConfig, WhisperWorkerProvider, WorkerError,
+};
+
+#[cfg(feature = "model-download")]
+pub use models::HttpModelManager;
+pub use models::{ModelCatalogEntry, ModelManager, ModelManagerError};
+
+pub use sequential::{SequentialRecognizer, SequentialStats};
+
+pub use streaming::{LiveStats, LiveTranscriber, StreamingSttSession, SttStreamEvent};
+
 use async_trait::async_trait;
 use kage_core_bus::{AudioChannelSource, SessionId, TranscriptSegment};
 use kage_core_router::ProviderFailure;
@@ -33,5 +52,8 @@ pub trait SttProvider: Send + Sync {
     fn id(&self) -> &'static str;
     fn locality(&self) -> SttLocality;
     fn supports_language(&self, locale: &str) -> bool;
-    async fn transcribe(&self, request: &SttRequest) -> Result<Vec<TranscriptSegment>, ProviderFailure>;
+    async fn transcribe(
+        &self,
+        request: &SttRequest,
+    ) -> Result<Vec<TranscriptSegment>, ProviderFailure>;
 }

@@ -7,18 +7,24 @@ members = [
     "crates/core/kage-core-vad",
     "crates/core/kage-core-router",
     "crates/core/kage-core-stt",
+    "crates/core/kage-worker-protocol",
+    "crates/core/kage-worker-stt",
     "crates/core/kage-core-diarization",
     "crates/core/kage-core-storage",
     "crates/core/kage-core-cli",
 
     # === ANEL EXTERNO: MÓDULOS DESACOPLADOS ===
     "crates/modules/kage-mod-summarizer",
+    "crates/modules/kage-mod-llm",
     "crates/modules/kage-mod-converter",
     "crates/modules/kage-mod-scheduler",
     "crates/modules/kage-mod-calendar",
     "crates/modules/kage-mod-voice-studio",
     "crates/modules/kage-mod-dictation",
     "crates/modules/kage-mod-mcp",
+
+    # === BINÁRIOS DO ANEL EXTERNO ===
+    "apps/cli",
 ]
 exclude = [
     # Descomente ou compile separadamente quando inicializar o frontend/Tauri v2
@@ -39,5 +45,53 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs"] }
-tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+sha2 = "0.10"
+# SQLite único do workspace: somente `kage-core-storage` pode depender diretamente (RFC 07 §1.2.1).
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+# Codecs e DSP otimizados mesmo em debug: sem isso, converter 31 s de áudio para FLAC levava
+# 8,3 s em `cargo run` (vs 0,14 s em release), e o reamostrador também sofre.
+[profile.dev.package.flacenc]
+opt-level = 3
+
+[profile.dev.package.claxon]
+opt-level = 3
+
+[profile.dev.package.rubato]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3
+
+# Motor PDF (Typst) otimizado em debug: sem isso, os testes de `emit_pdf` levavam ~8 s.
+# Cargo não aceita curinga aqui; a lista cobre as crates quentes do layout e da escrita do PDF.
+[profile.dev.package.typst-eval]
+opt-level = 3
+
+[profile.dev.package.typst-layout]
+opt-level = 3
+
+[profile.dev.package.typst-library]
+opt-level = 3
+
+[profile.dev.package.typst-realize]
+opt-level = 3
+
+[profile.dev.package.typst-pdf]
+opt-level = 3
+
+[profile.dev.package.typst-syntax]
+opt-level = 3
+
+[profile.dev.package.krilla]
+opt-level = 3
+
+[profile.dev.package.rustybuzz]
+opt-level = 3
+
+[profile.dev.package.ttf-parser]
+opt-level = 3

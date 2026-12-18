@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Embutido em `kage-core` e nos exemplos como seção Mach-O `__TEXT,__info_plist` (build.rs).
+  Sem as descrições de uso, o macOS encerra um binário de linha de comando que pede acesso a
+  microfone, áudio do sistema ou reconhecimento de fala.
+  CFBundleIdentifier PROVISÓRIO: a identidade TCC das CLIs é a decisão 4 em aberto da auditoria
+  (docs/rfcs/validation-and-improvements.md §5).
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.miyake.kagekoe.core</string>
+    <key>CFBundleName</key>
+    <string>kage-core</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>O KageKoe grava a sua voz nas reuniões, localmente no seu Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>O KageKoe grava o áudio da reunião (participantes remotos), localmente no seu Mac.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>O KageKoe transcreve as reuniões no próprio Mac (reconhecimento on-device, sem enviar áudio à Apple).</string>
+</dict>
+</plist>

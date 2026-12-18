@@ -3,13 +3,67 @@ name = "kage-core-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lib]
+name = "kage_core_cli"
+path = "src/lib.rs"
 
 [[bin]]
 name = "kage-core"
 path = "src/main.rs"
 
+[features]
+default = []
+# Captura + transcrição ao vivo no macOS (ponte Swift de áudio e de fala, Silero opcional).
+macos-live = [
+    "dep:kage-core-router",
+    "kage-core-audio/macos-process-tap",
+    "kage-core-stt/macos-apple-speech",
+    "kage-core-vad/silero",
+]
+# Download/verificação de modelos (`kage-core models download/verify`).
+model-download = ["kage-core-stt/model-download"]
+
 [dependencies]
+chrono.workspace = true
+clap.workspace = true
+# Sem features, áudio/STT/VAD são Rust puro: o orquestrador (`recording`) compila e é testado em
+# qualquer SO com o backend mock; a ponte Swift só entra com `macos-live`.
 kage-core-audio = { path = "../kage-core-audio" }
 kage-core-bus = { path = "../kage-core-bus" }
+kage-core-router = { path = "../kage-core-router", optional = true }
 kage-core-storage = { path = "../kage-core-storage" }
-tokio.workspace = true
+kage-core-stt = { path = "../kage-core-stt" }
+kage-core-vad = { path = "../kage-core-vad" }
+# Decodificador FLAC 100% Rust (entrada `--flac` do `transcribe`).
+claxon = "0.4.3"
+# Logs estruturados (T19): `tracing` + `tracing-subscriber` (só `Registry` + `EnvFilter`; o formato
+# JSON e o legível são próprios, para redigir segredos campo a campo antes de serializar).
+regex = "=1.13.2"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "registry", "env-filter"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+uuid.workspace = true
+
+[dev-dependencies]
+# Só para os testes: um `SttProvider` falso (a trait usa `#[async_trait]`) no motor do Whisper.
+async-trait.workspace = true
+kage-core-router = { path = "../kage-core-router" }
+tempfile.workspace = true
+
+[[example]]
+name = "live_probe"
+required-features = ["macos-live"]
+
+[[example]]
+name = "batch_transcribe"
+required-features = ["macos-live"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"

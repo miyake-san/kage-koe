@@ -1,0 +1,50 @@
+[package]
+name = "kage-worker-stt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Worker STT isolado (processo filho, IPC binário por stdin/stdout) para modelos locais pesados."
+
+# A biblioteca (motor genérico, `FakeEngine` e o laço `serve`) existe para o binário e para os testes
+# deste pacote; o cliente (`kage-core-stt`) não depende dela, só de `kage-worker-protocol`. O motor
+# Whisper (`src/whisper.rs`) é módulo do binário, não da biblioteca (T26).
+[lib]
+name = "kage_worker_stt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kage-worker-stt"
+path = "src/main.rs"
+
+[features]
+default = []
+# Motor Whisper real (`whisper-rs` = whisper.cpp). DESLIGADO por padrão: o `whisper-rs-sys` compila o
+# whisper.cpp com `cmake` (`brew install cmake`) e puxa o `bindgen`. Sem a feature, o worker compila
+# e passa nos testes só com o `FakeEngine` determinístico.
+whisper = ["dep:whisper-rs"]
+# Aceleração (Apple Silicon): Metal no decoder; CoreML no encoder (exige o `<modelo>-encoder.mlmodelc`
+# ao lado do `.bin`). Windows/Linux: `whisper-rs/cuda`, `whisper-rs/vulkan` etc. (RFC 02 §4.4).
+whisper-metal = ["whisper", "whisper-rs/metal"]
+whisper-coreml = ["whisper", "whisper-rs/coreml"]
+
+[dependencies]
+# Quadros, tipos e tetos do IPC (folha do grafo, compartilhada com o cliente em `kage-core-stt`).
+kage-worker-protocol = { path = "../kage-worker-protocol" }
+thiserror.workspace = true
+# Bindings do whisper.cpp (licença Unlicense). Versão exata: o ABI muda entre minors.
+whisper-rs = { version = "=0.16.0", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# `dup`/`dup2` para blindar o `stdout` do protocolo contra `printf` do código C++ (licença MIT/Apache-2.0).
+libc = "=0.2.191"
+
+[dev-dependencies]
+# Só para os testes de integração: o cliente (`WhisperWorkerProvider`) contra o binário
+# `kage-worker-stt` deste pacote (`CARGO_BIN_EXE_…`). Não há ciclo: `kage-core-stt` depende só de
+# `kage-worker-protocol`, nunca deste pacote (T26).
+kage-core-stt = { path = "../kage-core-stt" }
+kage-core-bus = { path = "../kage-core-bus" }
+kage-core-router = { path = "../kage-core-router" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+uuid.workspace = true

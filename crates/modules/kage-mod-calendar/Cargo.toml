@@ -9,3 +9,16 @@ async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+# Versões explícitas (T09): o `[workspace.dependencies]` da raiz é movido depois pelo orquestrador.
+# RFC 07 §1 / RFC 05 §8: expansão de RRULE, base IANA e parser RFC 5545.
+rrule = "0.14.0"
+chrono-tz = "0.10.4"
+icalendar = { version = "0.17.17", default-features = false, features = ["parser"] }
+# RFC 05 §8: padrões de links de reunião, normalização de URL e SHA-256 das chaves de deduplicação.
+regex = "1.11"
+url = "2.5"
+sha2 = "0.10.9"
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

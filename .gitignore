@@ -30,6 +30,9 @@ apps/desktop/src-tauri/target/
 data/
 recordings/
 models/
+# Exceção: o código-fonte do módulo `models` do kage-core-stt NÃO é um workspace de modelos.
+!crates/core/kage-core-stt/src/models/
+!crates/core/kage-core-stt/src/models/**
 runtimes/
 *.sqlite
 *.sqlite-wal

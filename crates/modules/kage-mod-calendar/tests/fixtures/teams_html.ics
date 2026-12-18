@@ -1,0 +1,16 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:Microsoft Exchange Server 2010
+BEGIN:VEVENT
+UID:teams-1@kage.test
+DTSTAMP:20260101T000000Z
+DTSTART:20260310T170000Z
+DTEND:20260310T180000Z
+SUMMARY:Planejamento trimestral
+LOCATION:Microsoft Teams Meeting
+DESCRIPTION:Reuniao do Microsoft Teams. Detalhes no convite.
+X-ALT-DESC;FMTTYPE=text/html:<html><body><p>Reuniao do Microsoft Teams</p>
+ <a href="https://nam12.safelinks.protection.outlook.com/?url=https%3A%2F%2Fteams.microsoft.com%2Fl%2Fmeetup-join%2F19%253ameeting_abc%2540thread.v2%2F0%3Fcontext%3D%257b%2522Tid%2522%253a%2522t1%2522%257d&amp;data=05%7C02%7Ctoken&amp;sdata=xyz&amp;reserved=0">Participar da reuniao</a>
+ <p>ID: 123 456 789</p></body></html>
+END:VEVENT
+END:VCALENDAR
