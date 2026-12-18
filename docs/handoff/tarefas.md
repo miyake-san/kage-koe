@@ -447,7 +447,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **Watchdog do tap ocioso (T33).** Sem nada tocando, o tap do sistema não entrega frames e o watchdog reconstrói o Aggregate Device a cada ~3 s; as linhas `[captura] StreamRestarted` poluem a saída de toda sessão.
 - **`speech status` antes da 1ª permissão (T34).** Mostra "permissão ainda não pedida" e nenhum idioma, mesmo depois do `install`.
 
-### Lote 7 (proposto em 2026-12-18; aguarda o "pode seguir" do mantenedor): correções do hardware
+### Lote 7 (aprovado pelo mantenedor em 2026-12-18): correções do hardware
 
 | Tarefa | Área | Por quê junto |
 |---|---|---|
@@ -458,7 +458,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T31: Linha do tempo da análise igual à do arquivo · Marco 1 (qualidade da transcrição)
 
-- **Status:** ⬜ proposta · **Lote 7** · **Depende de:** T28 integrada.
+- **Status:** 🔵 em andamento · **Lote 7** · **Depende de:** T28 integrada.
 - **Área:** `crates/core/kage-core-audio/src/ingest.rs` e `crates/core/kage-core-audio/src/dsp.rs` (`DualTrackAligner`).
 - **Exceções:** nenhuma. `recorder.rs`, a ponte Swift, a CLI e o bus não mudam.
 - **Ler:** o achado "Linha do tempo da análise deslocada" acima; `ingest.rs` inteiro (`fill_gap_before`, `DiskPath`, `run`); `dsp.rs` (`DualTrackAligner`); fichas da T24 e da T28.
@@ -472,7 +472,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T32: Descartar finais sem texto falado · Marco 1
 
-- **Status:** ⬜ proposta · **Lote 7** · **Depende de:** nada.
+- **Status:** 🔵 em andamento · **Lote 7** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-cli/src/` (`recording.rs`, `transcription.rs`, `transcribe.rs`, `live.rs`: só os filtros de texto vazio) e `examples/live_probe.rs`.
 - **Exceções:** nenhuma.
 - **Ler:** os filtros `!e.text.trim().is_empty()` desses arquivos; a pendência "marcadores do Whisper" do lote 6.
@@ -484,7 +484,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T33: Watchdog do áudio do sistema ocioso · Marco 0 (robustez)
 
-- **Status:** ⬜ proposta · **Lote 7** · **Depende de:** nada. Precisa de hardware para fechar.
+- **Status:** 🔵 em andamento · **Lote 7** · **Depende de:** nada. Precisa de hardware para fechar.
 - **Área:** `native/macos-bridge/Sources/KageMacAudio/ProcessTapCapture.swift` (watchdog) e a exibição de `StreamRestarted` em `crates/core/kage-core-cli/src/record.rs` e `examples/live_probe.rs`.
 - **Exceções:** nenhuma. A ABI da ponte não muda.
 - **Ler:** `checkStreams`/`restartSystem` no Swift; o achado "Watchdog do tap ocioso" acima.
@@ -497,7 +497,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T34: `speech status` pede a permissão · Marco 1
 
-- **Status:** ⬜ proposta · **Lote 7** · **Depende de:** T32 integrada (mesmo arquivo).
+- **Status:** 🔵 em andamento · **Lote 7** · **Depende de:** nada; roda em paralelo e integra depois da T32 (mesmo arquivo, funções diferentes).
 - **Área:** `crates/core/kage-core-cli/src/live.rs` (só o `speech status`) e o teste dele.
 - **Exceções:** nenhuma.
 - **Ler:** `speech_status`/`SpeechStatus` e `ensure_speech_ready` em `live.rs`; a linha §2p da tabela de hardware acima.

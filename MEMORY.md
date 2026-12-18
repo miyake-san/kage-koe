@@ -68,7 +68,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Onda 2, lote 6 integrado e consolidado (âncora: tag `onda2-lote6-base` = `1c06611`). Não há lote 7 planejado. |
+| T31, T32, T33, T34 | subagentes em worktrees (`worktree-agent-*`) | 2026-12-18 | Lote 7 (correções do hardware), aprovado pelo mantenedor. Âncora: tag `onda2-lote7-base` = `d84c5bf`. Integração: T31, T32, T34, T33. |
 
 **Branches do lote 6 mantidas** (worktrees já removidos): `worktree-agent-a83baa3d323cb930d` (T29 `156ca0a`, `6be4fd7`), `worktree-agent-a069827be50ca3d27` (T30 `d4e877b`), `worktree-agent-a8d70c1851c5f816c` (T27 `c37e2fc`), `worktree-agent-a066d5dcf6afaf359` (T19 `37e2f85`, `59733bb`), `worktree-agent-a06b44c6ff6730b69` (T26 `9eaff67`), `worktree-agent-a5f0fd72c06f40b14` (T22 `9e26c2f`), `worktree-agent-a52d09de8cf2019d9` (T18 `e3caf64`), `worktree-agent-a6e24fcbfdd1dcf50` (T28 `08ac3d2`), `worktree-agent-aaf82abdecadd10fd` (T23 `1413ec1`). Podem ser apagadas depois do push.
 
