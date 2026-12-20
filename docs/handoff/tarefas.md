@@ -456,9 +456,17 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 | **T33** | `native/macos-bridge/.../ProcessTapCapture.swift`; exibição de `StreamRestarted` em `record.rs` e `examples/live_probe.rs` | |
 | **T34** | `kage-core-cli/src/live.rs` (só o `speech status`) | |
 
+**Lote 7 integrado (2026-12-20):** T32 `167d82b`, T34 `b6a9069`, T33 `263609b`, T31 `8f08168` + `a9b5d24` (correções da revisão). Todas ⏳ hardware (roteiro [`como-testar.md` §2t](como-testar.md)). Revisor independente na T31 (core de áudio): 1 bloqueante (conteúdo real chegando à análise antes do disco quando o alinhador acolchoava uma trilha fora da taxa do disco) e 1 importante (zeros do sistema parado disputando a fila da análise do mic), os dois corrigidos pelo subagente antes da integração. T32, T33 e T34 sem revisor (CLI e exibição, cobertas por testes). **Pendências que o lote deixou:**
+- **Worktrees do Agent tool** nascem agora da `main` do `origin` (`6f5082a`, merge do PR #1, árvore igual à `2db8258`): o passo 0 com `--ff-only` falha. Os 4 subagentes moveram a própria branch para a base do lote (`git switch -C <branch> miyake-san/chore-rust-workspace-setup`), sem perda. O briefing passa a usar esse comando.
+- **T31:** o silêncio de lacunas longas ainda fica inteiro em `disk_out`/`analysis_out` até o próximo `push` (até 30 min quando as duas trilhas param juntas); escrever no disco entre os pedaços resolveria. O atraso do reamostrador da análise (~10 ms) pode ser compensado com `output_delay()`. Uma trilha que atrasa a entrega mais de `max_track_lead_ms` sem parar de capturar continua deslocada (desfazer exigiria descartar áudio).
+- **T32:** o "reconhecidas X de Y" do `record` (`SequentialStats.finals`, em `kage-core-stt`) ainda conta os finais sem fala; um marcador no meio de texto real fica no texto.
+- **T33:** os 7 testes do `stream_notice` só rodam com `macos-live` (fora do CI Linux); promover o módulo para a lib os levaria ao CI. Com o recuo, o `stalled_ms` das reconstruções ociosas chega a 30.000.
+- **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
+- **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
+
 ### T31: Linha do tempo da análise igual à do arquivo · Marco 1 (qualidade da transcrição)
 
-- **Status:** 🔵 em andamento · **Lote 7** · **Depende de:** T28 integrada.
+- **Status:** ⏳ hardware · **Lote 7** · **Depende de:** T28 integrada. · **Commits:** `e86a280` + `b7e32d0` (integrados em `8f08168` e `a9b5d24`). `T0` = 1º pacote de qualquer trilha; a trilha atrasada insere ela mesma o silêncio de alinhamento pelos seus dois reamostradores (o alinhador vira rede de segurança, com folga de 250 ms); orçamento da fila da análise por trilha. Teste (c) antigo: WAV de 20,5 s para 16 s (silêncio em dobro confirmado); o arquivo antigo também deslocava a trilha atrasada em −400 a −500 ms. Erro medido: 0 ms no WAV a 48 kHz, 10–15 ms no sink. Revisor: 1 bloqueante + 1 importante, corrigidos.
 - **Área:** `crates/core/kage-core-audio/src/ingest.rs` e `crates/core/kage-core-audio/src/dsp.rs` (`DualTrackAligner`).
 - **Exceções:** nenhuma. `recorder.rs`, a ponte Swift, a CLI e o bus não mudam.
 - **Ler:** o achado "Linha do tempo da análise deslocada" acima; `ingest.rs` inteiro (`fill_gap_before`, `DiskPath`, `run`); `dsp.rs` (`DualTrackAligner`); fichas da T24 e da T28.
@@ -472,7 +480,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T32: Descartar finais sem texto falado · Marco 1
 
-- **Status:** 🔵 em andamento · **Lote 7** · **Depende de:** nada.
+- **Status:** ⏳ hardware · **Lote 7** · **Depende de:** nada. · **Commit:** `9f93d4d` (integrado em `167d82b`). `speech_text::has_speech` (tira marcadores em `[]`, `()`, `（）`, `【】` e exige um `is_alphanumeric`) usado no `record`, `transcribe`, `live` e `live_probe`; parciais sem fala também saem da legenda.
 - **Área:** `crates/core/kage-core-cli/src/` (`recording.rs`, `transcription.rs`, `transcribe.rs`, `live.rs`: só os filtros de texto vazio) e `examples/live_probe.rs`.
 - **Exceções:** nenhuma.
 - **Ler:** os filtros `!e.text.trim().is_empty()` desses arquivos; a pendência "marcadores do Whisper" do lote 6.
@@ -484,7 +492,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T33: Watchdog do áudio do sistema ocioso · Marco 0 (robustez)
 
-- **Status:** 🔵 em andamento · **Lote 7** · **Depende de:** nada. Precisa de hardware para fechar.
+- **Status:** ⏳ hardware · **Lote 7** · **Depende de:** nada. · **Commit:** `8a61052` (integrado em `263609b`). Recuo 3, 6, 12, 24, até 30 s sem frames; `KAGE_TAP_WATCHDOG=off`; `record`/`live_probe` mostram o 1º `StreamRestarted` e depois "áudio do sistema ocioso: nada tocando" (`record/stream_notice.rs`, incluído pelo `live_probe` via `#[path]`). ABI sem mudança.
 - **Área:** `native/macos-bridge/Sources/KageMacAudio/ProcessTapCapture.swift` (watchdog) e a exibição de `StreamRestarted` em `crates/core/kage-core-cli/src/record.rs` e `examples/live_probe.rs`.
 - **Exceções:** nenhuma. A ABI da ponte não muda.
 - **Ler:** `checkStreams`/`restartSystem` no Swift; o achado "Watchdog do tap ocioso" acima.
@@ -497,7 +505,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T34: `speech status` pede a permissão · Marco 1
 
-- **Status:** 🔵 em andamento · **Lote 7** · **Depende de:** nada; roda em paralelo e integra depois da T32 (mesmo arquivo, funções diferentes).
+- **Status:** ⏳ hardware · **Lote 7** · **Depende de:** nada. · **Commit:** `85d64d0` (integrado em `b6a9069`). Trait `SpeechPlatform` com backend falso; `authorize_if_undetermined` compartilhado com o `ensure_speech_ready`; `--no-prompt` só consulta; no `--json` o aviso vai para o stderr.
 - **Área:** `crates/core/kage-core-cli/src/live.rs` (só o `speech status`) e o teste dele.
 - **Exceções:** nenhuma.
 - **Ler:** `speech_status`/`SpeechStatus` e `ensure_speech_ready` em `live.rs`; a linha §2p da tabela de hardware acima.

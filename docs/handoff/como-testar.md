@@ -396,6 +396,50 @@ cat /tmp/kk-t19/_system/logs/kage-core.*.jsonl
 ```
 Esperado: `-v` mostra "comando iniciado"/"comando concluído", o arquivo tem permissão `-rw-------` e não contém o termo `reuniao`.
 
+### 2t. Lote 7: linha do tempo, finais vazios, tap ocioso e `speech status` (T31–T34; pede permissão de fala)
+
+Tudo na raiz do repositório. Compile uma vez (o worker e o `kage-core` em release da §2r continuam valendo para o Whisper):
+```bash
+cargo build -p kage-core-cli --features macos-live
+```
+
+**T34, `speech status`.** O primeiro nunca abre o prompt do macOS; o segundo pede a permissão se ela ainda não foi pedida e depois mostra o estado real (com os assets do `pt-BR` instalados: SpeechAnalyzer "pronto" e "em uso … SpeechAnalyzer"); no `--json`, o aviso sai no stderr e o stdout tem só o JSON. Como o `record` de 2026-12-18 já pediu a permissão, é normal o segundo vir direto, sem aviso:
+```bash
+./target/debug/kage-core speech status --no-prompt pt-BR
+```
+```bash
+./target/debug/kage-core speech status pt-BR
+```
+```bash
+./target/debug/kage-core --json speech status pt-BR
+```
+
+**T31 + T32, linha do tempo e finais vazios.** Grave 90 s: fale no mic desde o começo, sem nada tocando nos primeiros ~10 s; aos ~10 s comece um vídeo com fala; aos ~50 s pause o vídeo por ~10 s e retome até o fim:
+```bash
+./target/debug/kage-core --json record --duration 90
+```
+Retranscreva a mesma sessão com o Whisper (troque `COLE_O_ID` pelo `session_id` do JSON):
+```bash
+./target/release/kage-core transcribe --session COLE_O_ID --engine whisper --model whisper-tiny
+```
+Na pasta da sessão, compare os `start_ms` dos segmentos `SystemAudio` entre `transcript.prev.json` (ao vivo) e `transcript.json` (Whisper sobre o arquivo). Esperado: a mesma fala começa com diferença de no máximo ~1 s (antes eram ~9 s); os `LocalMic` continuam batendo; `audio_seconds` perto de 90 (e não 90 mais a pausa); nenhum segmento só com pontuação (`"."`) nos dois arquivos. Cole os pares de `start_ms` do `SystemAudio`, o `audio_seconds` e o `transcript.txt`.
+
+**T33, tap ocioso.** Duas rodadas de 60 s no mesmo terminal. Em cada uma, espere 20 s sem nada tocando e depois dê play num vídeo com fala logo no começo. Rodada A (watchdog ligado): deve sair uma linha `[captura] StreamRestarted … stalled_ms: 1500 …` e logo depois uma única `[captura] áudio do sistema ocioso: nada tocando`, sem mais nenhuma até o vídeo tocar:
+```bash
+./target/debug/kage-core record --duration 60 --lang pt-BR
+```
+Rodada B (reconstrução por falta de frames desligada; não deve aparecer nenhum `StreamRestarted` do sistema). O `export` só vale neste terminal, e o `unset` volta ao normal:
+```bash
+export KAGE_TAP_WATCHDOG=off
+```
+```bash
+./target/debug/kage-core record --duration 60 --lang pt-BR
+```
+```bash
+unset KAGE_TAP_WATCHDOG
+```
+Compare A e B: a primeira frase do vídeo entrou no `transcript.txt` das duas? Se em B o áudio do sistema voltar sozinho quando o vídeo começa (tanto ou mais do início do vídeo quanto em A), a reconstrução ociosa é dispensável. Cole as duas saídas.
+
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 
 Depois de uma sessão real de `record` (que gera `audio.flac` + `transcript.txt`), transcreva o `audio.flac` de novo com o `transcribe` e compare o resultado com o `transcript.txt` original. Use um workspace descartável e rode no **mesmo terminal**:

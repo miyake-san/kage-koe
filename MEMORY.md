@@ -8,7 +8,16 @@
 
 ---
 
-## Estado atual (2026-12-18)
+## Estado atual (2026-12-20)
+
+- **Lote 7 (correções do hardware de 2026-12-18) integrado** (2026-12-20); todas ⏳ hardware, roteiro em [`como-testar.md` §2t](docs/handoff/como-testar.md):
+  - **T31:** arquivo e análise na mesma linha do tempo a partir de `T0`; o silêncio em dobro de uma trilha que para e volta foi confirmado e corrigido. Revisor independente: 1 bloqueante e 1 importante, corrigidos antes da integração.
+  - **T32:** finais sem fala (`"."`, `[BLANK_AUDIO]`) descartados.
+  - **T33:** watchdog do tap ocioso com recuo e saída limpa; `KAGE_TAP_WATCHDOG=off` para diagnóstico.
+  - **T34:** `speech status` pede a permissão; `--no-prompt` só consulta.
+  - Pendências na seção "Lote 7" de [`tarefas.md`](docs/handoff/tarefas.md).
+
+## Estado em 2026-12-18
 
 - **Lote 6 no `origin`** (push aprovado, `2db8258`) e **CI verde pela 1ª vez** (run 50289365775, Linux e macOS).
 - **Hardware 2026-12-18** (detalhe na seção "Hardware em 2026-12-18" de [`tarefas.md`](docs/handoff/tarefas.md)):
@@ -37,7 +46,7 @@
   - **T13** — emissor Typst + DOCX com texto sempre escapado (revisor: sem fuga; 4 ajustes) e o binário **`kage convert`** (`apps/cli`). Benchmark do PDF: mediana 20,6 ms.
   - **T20 ⏳** — CI (`.github/workflows/ci.yml`, jobs linux e macOS) e 3 diagramas Mermaid; o CI só roda depois do push.
 
-- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `3dcb5e0` (T23) · **`origin`:** `2db8258` (push do lote 6, 2026-12-18). Push só com nova aprovação explícita.
+- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `a9b5d24` (T31) · **`origin`:** `d84c5bf` (docs, 2026-12-18); o lote 7 está só local. A `main` do `origin` tem o merge do PR #1 (`6f5082a`, árvore igual à `2db8258`). Push só com nova aprovação explícita.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
   - **T04 motor PDF Typst** — `kage-mod-converter/src/pdf/`: `KageTypstWorld` com FS virtual em memória (sem disco real, sem rede), fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1) embutidas, `render_pdf` determinístico, `typst =0.15.1`. Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms. Sandbox auditada por revisor: 37 documentos hostis, nenhum escapa. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de 65.535 `FileId`, cache do `comemo`): rodar em worker com timeout (T21).
   - **T08 scheduler** — `kage-mod-scheduler`: cron (croner + chrono-tz, DST testado), catch-up coalescido, lock `fs2`, plano incremental por SHA-256 (`ArtifactHashStore` em memória), destino `LocalFolder` atômico com nomes sanitizados. Sem loop nem SQLite.
@@ -68,7 +77,9 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T31, T32, T33, T34 | subagentes em worktrees (`worktree-agent-*`) | 2026-12-18 | Lote 7 (correções do hardware), aprovado pelo mantenedor. Âncora: tag `onda2-lote7-base` = `d84c5bf`. Integração: T31, T32, T34, T33. |
+| (nenhuma) | | | Lote 7 integrado e consolidado (âncora: tag `onda2-lote7-base` = `d84c5bf`). Nenhum lote 8 planejado. |
+
+**Branches do lote 7 mantidas** (worktrees já removidos): `worktree-agent-a8b9b3c9d8a1e5b46` (T31 `e86a280`, `b7e32d0`), `worktree-agent-ad421f4c791590c7f` (T32 `9f93d4d`), `worktree-agent-a268dc92499e83de1` (T33 `8a61052`), `worktree-agent-a1baa94fca0e7bcff` (T34 `85d64d0`). Podem ser apagadas depois do push.
 
 **Branches do lote 6 mantidas** (worktrees já removidos): `worktree-agent-a83baa3d323cb930d` (T29 `156ca0a`, `6be4fd7`), `worktree-agent-a069827be50ca3d27` (T30 `d4e877b`), `worktree-agent-a8d70c1851c5f816c` (T27 `c37e2fc`), `worktree-agent-a066d5dcf6afaf359` (T19 `37e2f85`, `59733bb`), `worktree-agent-a06b44c6ff6730b69` (T26 `9eaff67`), `worktree-agent-a5f0fd72c06f40b14` (T22 `9e26c2f`), `worktree-agent-a52d09de8cf2019d9` (T18 `e3caf64`), `worktree-agent-a6e24fcbfdd1dcf50` (T28 `08ac3d2`), `worktree-agent-aaf82abdecadd10fd` (T23 `1413ec1`). Podem ser apagadas depois do push.
 
@@ -87,7 +98,7 @@
 - **T08:** `CatchUpPolicy.grace` (padrão 5 min) é um desvio da RFC 04 §3.4.2. `ArtifactHashStore` em SQLite e o loop do scheduler ficam para a T14; **atenção à fronteira do core** (ver "Próximo" em `tarefas.md`).
 - **Lote 4 (onda 2):** as pendências estão em [`tarefas.md`](docs/handoff/tarefas.md), "Onda 2". Decididas em 2026-12-15 (delegação do mantenedor): AGENTS.md §2 lista `kage-worker-stt` e o §3 ficou explícito (aplicados); o código do §3 (bloco no disco antes da análise, pânico do sink isolado) fica com a **T24**; contrato de `DurableJobQueue` e `ProviderFailure::Unavailable` com a **T25**; ciclo stt ↔ worker com a **T26**; `RichDoc` → `ir.rs` com a **T27**. A T24 e a T21 foram integradas em 2026-12-16; do §3 só falta o caso do sink lento (T28).
 - **Lote 5 (onda 2):** pendências na seção "Lote 5" de [`tarefas.md`](docs/handoff/tarefas.md): sink lento (T28), CLI sem `analysis_disabled`, `Unavailable` ainda não usado pelo Ollama/404/Apple Speech, `waiter` bloqueante no router, `summaries.provider_used` vazio, idioma por segmento (decisão do mantenedor), código só-Linux da T21 sem compilar, flake de tempo real em `kage-core-audio`.
-- **Agent tool:** cria worktrees a partir da `main` do checkout principal (`e11ad09`), **não** da branch do lote. No briefing da onda 2, o passo 0 de cada subagente é `git merge --ff-only miyake-san/chore-rust-workspace-setup` (autorizado pelo orquestrador); ou atualizar a `main`. O download de arquivos externos (fontes, crates.io API) é negado aos subagentes: quem precisa é o mantenedor.
+- **Agent tool:** cria worktrees a partir da `main`, **não** da branch do lote. Desde o merge do PR #1 (`6f5082a`, 2026-12-18) o `git merge --ff-only miyake-san/chore-rust-workspace-setup` falha (branches divergentes, árvores iguais); o passo 0 do briefing passa a ser `git switch -C <branch-do-worktree> miyake-san/chore-rust-workspace-setup` (autorizado pelo orquestrador; o worktree nasce limpo). O download de arquivos externos (fontes, crates.io API) é negado aos subagentes: quem precisa é o mantenedor.
 - **`opt-level = 3` do Typst no perfil dev:** aplicado em 2026-12-15 para 9 crates (Cargo não aceita curinga em `[profile.dev.package.*]`). `emit_pdf` em debug: de 8,00 s para 0,61 s. Se o Typst trocar de crates numa atualização, revise a lista.
 
 ## Aguardando o mantenedor (agentes não fazem)
@@ -103,7 +114,8 @@
   - 4: identidade TCC das CLIs;
   - 1–3 da auditoria: `hud`, diarização em processo × worker, G2P do Kokoro (em [`validation-and-improvements.md`](docs/rfcs/validation-and-improvements.md) §5);
   - **onda 2:** decisões de lotes, `ArtifactHashStore`, `kage-mod-llm`, SHA do Whisper, RFC 08 §6 e pendências do lote 4 já tomadas em 2026-12-15 (ver [`tarefas.md`](docs/handoff/tarefas.md)). Para a T17 compilar o Whisper de verdade, o mantenedor precisa de `brew install cmake` (sem ele, a feature `whisper` fica desligada);
-  - **lote 7 proposto** (T31–T34, correções do hardware de 2026-12-18): aguarda o "pode seguir";
+  - **push do lote 7** (só com aprovação);
+  - **hardware do lote 7** (§2t): linha do tempo (T31), finais vazios (T32), tap ocioso com e sem `KAGE_TAP_WATCHDOG=off` (T33), `speech status` (T34);
   - **depois:** consumidor das filas, `kage summarize`, motor de workflows (RFC 08), rpath do Swift nos testes `macos-live`, `actions/cache` com Node 24.
 - **Push / PR para `main`:** só com aprovação explícita.
 - **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa.
@@ -121,6 +133,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-20 | T32 `167d82b`, T34 `b6a9069`, T33 `263609b`, T31 `8f08168`,`a9b5d24` (lote 7 integrado e consolidado) | **Lote 7, correções do hardware de 2026-12-18**, aprovado pelo mantenedor: linha do tempo da análise e do arquivo (T31; silêncio em dobro confirmado pelo teste antigo: WAV 20,5 s para 16 s), finais sem fala (T32), watchdog do tap ocioso (T33), `speech status` pede permissão (T34). Revisor independente na T31: 1 bloqueante + 1 importante, corrigidos pelo subagente. Os worktrees passaram a nascer do merge do PR #1; passo 0 trocado para `git switch -C`. Push do `como-testar.md` aprovado e feito (`d84c5bf`). | Claude (orquestrador) |
 | 2026-12-18 | push `1c06611..2db8258`; (docs) | **Push do lote 6 aprovado; CI verde pela 1ª vez.** Hardware do mantenedor (§2o a §2r): T10, T17, T18, T22, T23 e T29 validadas; T20, T21 e T30 confirmadas pelo CI. Achados viram o lote 7 proposto: T31 (timestamps ao vivo da trilha atrasada, 8,96 s), T32 (final `"."`), T33 (watchdog do tap ocioso), T34 (`speech status` sem permissão). Gemini 503 no §2o (provedor). | Claude (orquestrador) |
 | 2026-12-15 | T14 `0e156b9`,`a264fa1`; T17 `4a57e1e`,`9bff4df`; T13 `3130b37`; T20 `3b31d09` (lote 4 integrado e consolidado) | **Lote 4 da onda 2**: filas SQLite e `ArtifactHashStore` no bus (T14); `kage-worker-stt` e Whisper isolado (T17, ⏳ hardware, feature `whisper` nunca compilada); emissor Typst/DOCX e `kage convert` (T13); CI e diagramas (T20, ⏳). Revisores independentes em T13, T14 e T17: nenhum bloqueante; os achados importantes que cabiam na área de cada tarefa foram corrigidos por devolução ao subagente, e o restante (contrato do router, IR, ciclo de crates) ficou registrado como pendência. Decisões do mantenedor registradas: RFC 08 A2, trait no bus, `kage-mod-llm`, SHA-256 do Whisper. | Claude (orquestrador) |
 | 2026-12-15 | `60b93c6` | **Pendências do lote 4 decididas por delegação:** AGENTS.md §2 (`kage-worker-stt`) e §3 (garantia explícita) editados; `opt-level = 3` do Typst aplicado (`emit_pdf` debug 8,00 s → 0,61 s); tarefas novas T24 (anti-perda no `ingest.rs`), T25 (contrato da fila + `ProviderFailure::Unavailable`), T26 (`kage-worker-protocol`) e T27 (`RichDoc` → `ir.rs`). Registro na RFC 07 §6.1.1. | Claude (orquestrador) |
