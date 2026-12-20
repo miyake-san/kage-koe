@@ -24,14 +24,18 @@
 //! chega ao sink com o `stream_ms` correspondente. Para isso, todo silêncio que entra no disco
 //! entra também na análise da mesma trilha, uma vez só:
 //! - **Trilha que começa depois** (por exemplo, o tap do sistema entregando o 1º pacote 9 s
-//!   depois do mic): enquanto ela não chega, o alinhador a completa com silêncio até
-//!   `max_track_lead_ms` atrás da outra; no 1º pacote, ela completa o que falta até `T − T0`.
-//! - **Trilha que para e volta:** o alinhador a completa durante a parada; na volta, a trilha
-//!   insere só a lacuna de host **menos** o silêncio que o alinhador já pôs (antes, a lacuna
-//!   inteira entrava de novo e o alinhador então acolchoava a outra trilha).
+//!   depois do mic): enquanto ela não chega, recebe silêncio de alinhamento até
+//!   `max_track_lead_ms` atrás da outra; no 1º pacote, completa o que falta até `T − T0`.
+//! - **Trilha que para e volta:** recebe silêncio de alinhamento durante a parada; na volta,
+//!   insere só a lacuna de host **menos** esse silêncio (antes, a lacuna inteira entrava de novo
+//!   e o alinhador então acolchoava a outra trilha).
 //! - **Trilha que para até o fim:** o alinhador a completa até o fim do arquivo.
 //!
-//! O silêncio do alinhador chega à análise pelo mesmo reamostrador da trilha, na ordem certa.
+//! O silêncio de alinhamento é inserido pela própria trilha, nos **dois** reamostradores dela
+//! (disco e análise): sai depois dos frames reais que o reamostrador do disco ainda guardava, na
+//! mesma ordem no arquivo e na análise. Por isso a análise nunca recebe áudio real que o arquivo
+//! só teria depois da parada. O [`DualTrackAligner`] fica como rede de segurança (com uma folga
+//! além de `max_track_lead_ms`) e completa a trilha menor no fim.
 //!
 //! **Análise num thread próprio (RFC 01 §3.3.1, "MPSC VAD bounded"):** o [`AnalysisSink`] roda
 //! no thread `kage-audio-analysis`, alimentado por um canal **limitado**. O laço de ingestão só
@@ -164,8 +168,9 @@ pub struct IngestReport {
     pub system_frames_received: u64,
     /// Frames perdidos por backpressure no anel (thread RT nunca bloqueia).
     pub dropped_frames: u64,
-    /// Frames de silêncio que o alinhador estéreo inseriu (trilha que começou depois, parou no
-    /// meio ou parou até o fim). Entram no disco e, durante a gravação, também na análise.
+    /// Frames de silêncio de alinhamento (taxa do disco, somados entre trilhas): trilha que
+    /// começou depois, parou no meio ou parou até o fim. Entram no disco e, durante a gravação,
+    /// também na análise.
     pub padded_frames: u64,
     /// Silêncio que a própria trilha inseriu (ms, somado entre trilhas): o começo atrasado em
     /// relação a `T0` (só a partir de 100 ms; abaixo disso é a diferença normal entre os
@@ -218,7 +223,7 @@ impl AudioIngestWorker {
             if stereo { 2 } else { 1 },
             config.recorder_timing,
         )?;
-        let analysis = Analysis::spawn(sink, &config, tracks.len(), bus.clone())?;
+        let analysis = Analysis::spawn(sink, &config, bus.clone())?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
@@ -264,6 +269,8 @@ struct Track {
     /// Resto da conversão do silêncio do alinhador (taxa do disco → taxa de entrada da trilha),
     /// para que blocos pequenos não acumulem erro de arredondamento.
     aligned_carry: u64,
+    /// Silêncio de alinhamento que a própria trilha inseriu (taxa do disco), para o relatório.
+    aligned_frames: u64,
     gap_filled_ms: u64,
     /// 1º pacote lido antes de começar, para escolher `T0` entre as trilhas.
     primed: Option<PcmPacket>,
@@ -273,6 +280,11 @@ struct Track {
 const GAP_FILL_THRESHOLD_NS: u64 = 100_000_000;
 /// Saltos absurdos (relógio inválido, suspensão longa) não são preenchidos.
 const GAP_FILL_MAX_NS: u64 = 30 * 60 * 1_000_000_000;
+/// Folga do [`DualTrackAligner`] além de `max_track_lead_ms`. A trilha atrasada já recebe o
+/// silêncio dela antes (com [`Track::insert_alignment_silence`]); a fila do disco só passa de
+/// `max_track_lead_ms` pelo que o reamostrador da trilha ainda guarda (um bloco: 23 ms a
+/// 44,1 kHz, 64 ms a 16 kHz, 128 ms a 8 kHz). O alinhador fica só como rede de segurança.
+const ALIGNER_SAFETY_MARGIN_MS: u64 = 250;
 
 impl Track {
     fn new(channel: AudioChannelSource, consumer: PcmConsumer, cfg: &IngestConfig) -> Self {
@@ -293,6 +305,7 @@ impl Track {
             next_host_ns: None,
             aligned_since_ns: 0,
             aligned_carry: 0,
+            aligned_frames: 0,
             gap_filled_ms: 0,
             primed: None,
         }
@@ -309,9 +322,16 @@ impl Track {
     ///   depois da outra).
     /// - **Stream parado que voltou** (callbacks pararam): insere a lacuna de host.
     ///
-    /// Nos dois casos desconta o silêncio que o alinhador já pôs nesta trilha nesse intervalo.
-    /// Quando o alinhador pôs mais do que a lacuna (a trilha só atrasou a entrega, sem parar), o
+    /// Nos dois casos desconta o silêncio de alinhamento que esta trilha já recebeu nesse
+    /// intervalo. Quando ele passou da lacuna (a trilha só atrasou a entrega, sem parar), o
     /// excesso fica: tirar áudio real para compensar seria perda.
+    ///
+    /// **1º pacote mais antigo que `t0`:** o `T0` já foi fixado por outra trilha numa volta
+    /// anterior e este pacote chegou atrasado, com `host_time_ns` < `t0`. A lacuna é zero, e a
+    /// trilha começa em `T0` (ou depois do silêncio de alinhamento que já recebeu), deslocada
+    /// para depois em `t0 − host_time_ns`, sem descartar áudio. O laço lê o 1º pacote de cada
+    /// trilha antes de fixar `T0`, então isso só acontece quando a entrega atrasa mais que uma
+    /// volta (alguns ms).
     fn fill_gap_before(&mut self, pkt: &PcmPacket, t0: u64) {
         let rate = u64::from(pkt.sample_rate_hz.max(1));
         let first = self.next_host_ns.is_none();
@@ -323,10 +343,7 @@ impl Track {
             if fill_ns <= GAP_FILL_MAX_NS {
                 let gap_frames = (fill_ns * rate / 1_000_000_000) as usize;
                 if gap_frames > 0 {
-                    self.mono.clear();
-                    self.mono.resize(gap_frames, 0.0);
-                    self.to_disk.process(&self.mono, &mut self.disk_out);
-                    self.to_analysis.process(&self.mono, &mut self.analysis_out);
+                    self.push_silence(gap_frames);
                     // Uma diferença pequena entre os começos das trilhas é normal (não é lacuna):
                     // entra no arquivo, mas não no relatório.
                     if !first || fill_ns >= GAP_FILL_THRESHOLD_NS {
@@ -340,21 +357,67 @@ impl Track {
         self.next_host_ns = Some(pkt.host_time_ns.saturating_add(duration_ns));
     }
 
-    /// O alinhador estéreo pôs `disk_frames` de silêncio (na taxa do disco) no fim da fila desta
-    /// trilha. O mesmo silêncio entra na análise, pelo reamostrador da trilha (depois do que ela
-    /// já recebeu, como no disco), e fica anotado para não ser inserido de novo na volta.
+    /// Passa `frames` de silêncio (na taxa de entrada atual) pelos dois reamostradores, em
+    /// pedaços de até 1 s: uma lacuna longa não vira uma alocação única do tamanho dela no
+    /// buffer de entrada.
+    fn push_silence(&mut self, frames: usize) {
+        let chunk = (self.to_disk.from_hz() as usize).max(1);
+        let mut left = frames;
+        while left > 0 {
+            let n = left.min(chunk);
+            self.mono.clear();
+            self.mono.resize(n, 0.0);
+            self.to_disk.process(&self.mono, &mut self.disk_out);
+            self.to_analysis.process(&self.mono, &mut self.analysis_out);
+            left -= n;
+        }
+    }
+
+    /// Frames de `disk_frames` (taxa do disco) na taxa de entrada atual, com o resto guardado
+    /// para que blocos pequenos não acumulem erro de arredondamento.
+    fn disk_to_input_frames(&mut self, disk_frames: u64) -> u64 {
+        let disk_hz = u64::from(self.disk_hz.max(1));
+        let input_hz = u64::from(self.to_disk.from_hz().max(1));
+        let scaled = disk_frames * input_hz + self.aligned_carry;
+        self.aligned_carry = scaled % disk_hz;
+        scaled / disk_hz
+    }
+
+    /// Frames de entrada que o reamostrador do disco ainda guarda, na taxa do disco: já fazem
+    /// parte da linha do tempo da trilha, mas ainda não saíram para o caminho do disco.
+    fn disk_backlog_frames(&self) -> u64 {
+        self.to_disk.pending_frames() as u64 * u64::from(self.disk_hz)
+            / u64::from(self.to_disk.from_hz().max(1))
+    }
+
+    /// A trilha está `disk_frames` (taxa do disco) atrás da outra além de `max_track_lead_ms`
+    /// (parada ou ainda não começou): ela mesma insere o silêncio, pelos **dois** reamostradores.
+    /// Assim o silêncio sai depois dos frames reais que o reamostrador do disco ainda guardava,
+    /// no disco e na análise na mesma ordem, e a análise nunca recebe áudio real que o arquivo
+    /// só teria depois da parada. Fica anotado para não ser inserido de novo na volta.
+    fn insert_alignment_silence(&mut self, disk_frames: u64) {
+        let input_hz = u64::from(self.to_disk.from_hz().max(1));
+        let frames = self.disk_to_input_frames(disk_frames);
+        self.push_silence(frames as usize);
+        self.aligned_since_ns += frames * 1_000_000_000 / input_hz;
+        self.aligned_frames += disk_frames;
+    }
+
+    /// **Rede de segurança:** o próprio alinhador estéreo pôs `disk_frames` de silêncio no fim da
+    /// fila desta trilha. Não acontece em operação normal: [`Self::insert_alignment_silence`]
+    /// mantém a trilha dentro de `max_track_lead_ms`, e o alinhador só age com uma folga a mais
+    /// ([`ALIGNER_SAFETY_MARGIN_MS`]) e no fim. Se acontecer, o mesmo silêncio entra na análise
+    /// (para o `stream_ms` seguir o arquivo) e fica anotado para não ser inserido de novo.
     fn absorb_alignment_padding(&mut self, disk_frames: u64) {
         if disk_frames == 0 {
             return;
         }
-        let disk_hz = u64::from(self.disk_hz.max(1));
-        let input_hz = u64::from(self.to_analysis.from_hz().max(1));
-        let scaled = disk_frames * input_hz + self.aligned_carry;
-        self.aligned_carry = scaled % disk_hz;
+        let input_hz = u64::from(self.to_disk.from_hz().max(1));
+        let frames = self.disk_to_input_frames(disk_frames);
         self.mono.clear();
-        self.mono.resize((scaled / disk_hz) as usize, 0.0);
+        self.mono.resize(frames as usize, 0.0);
         self.to_analysis.process(&self.mono, &mut self.analysis_out);
-        self.aligned_since_ns += disk_frames * 1_000_000_000 / disk_hz;
+        self.aligned_since_ns += frames * 1_000_000_000 / input_hz;
     }
 
     /// Processa um pacote; deixa a saída em `disk_out` / `analysis_out`. `t0` = `host_time_ns`
@@ -541,6 +604,11 @@ impl DiskPath {
     }
 
     /// Frames da linha do tempo da trilha `idx` (reais e silêncio) já entregues ao gravador.
+    /// Frames da linha do tempo da trilha `idx` que já entraram no caminho do disco.
+    fn pushed(&self, idx: usize) -> u64 {
+        self.pushed[idx]
+    }
+
     fn written(&self, idx: usize) -> u64 {
         self.written[idx]
     }
@@ -609,8 +677,10 @@ struct AnalysisBlock {
 /// Estado da análise visto pelos dois threads. O laço de ingestão só toca os atômicos durante a
 /// gravação; o `Mutex` é do thread de análise (uma trava curta por bloco) e do fechamento.
 struct AnalysisShared {
-    /// Frames enviados e ainda não tirados da fila pelo thread de análise.
-    queued_frames: AtomicU64,
+    /// Por trilha ([`queue_slot`]): frames enviados e ainda não tirados da fila pelo thread de
+    /// análise. Cada trilha tem o seu orçamento: o silêncio de alinhamento de uma trilha parada
+    /// nunca ocupa a vaga da outra.
+    queued_frames: [AtomicU64; 2],
     /// O sink entrou em pânico: o laço para de enviar.
     dead: AtomicBool,
     state: Mutex<AnalysisState>,
@@ -626,6 +696,11 @@ struct AnalysisState {
     dropped_frames: u64,
     /// Fim do prazo para esvaziar a fila (definido no fim da gravação).
     drain_deadline: Option<Instant>,
+}
+
+/// Índice da fila da análise de uma trilha: 0 = mic, 1 = sistema.
+fn queue_slot(channel: AudioChannelSource) -> usize {
+    usize::from(channel == AudioChannelSource::SystemAudio)
 }
 
 impl AnalysisShared {
@@ -672,7 +747,7 @@ struct Analysis {
     handle: Option<JoinHandle<()>>,
     /// Nunca recebe nada: fica desconectado quando o thread de análise termina.
     done: Receiver<()>,
-    /// Teto da fila em frames de análise (somados entre trilhas).
+    /// Teto da fila em frames de análise, **por trilha**.
     budget_frames: u64,
     /// Frames que a ingestão descartou (fila cheia).
     dropped_frames: u64,
@@ -691,11 +766,10 @@ impl Analysis {
     fn spawn(
         sink: Box<dyn AnalysisSink>,
         config: &IngestConfig,
-        tracks: usize,
         bus: Option<EventBus>,
     ) -> Result<Self, AudioError> {
         let shared = Arc::new(AnalysisShared {
-            queued_frames: AtomicU64::new(0),
+            queued_frames: [AtomicU64::new(0), AtomicU64::new(0)],
             dead: AtomicBool::new(false),
             state: Mutex::new(AnalysisState::default()),
             session_id: config.session_id,
@@ -713,7 +787,7 @@ impl Analysis {
             shared,
             handle: Some(handle),
             done,
-            budget_frames: per_track * tracks as u64,
+            budget_frames: per_track,
             dropped_frames: 0,
             analysis_hz: config.analysis_sample_rate_hz,
             drain_timeout: config.analysis_drain_timeout,
@@ -766,24 +840,26 @@ impl Analysis {
 
     fn send(&mut self, mut block: AnalysisBlock, wait_until: Option<Instant>) {
         let n = block.samples.len() as u64;
+        let queued_frames = &self.shared.queued_frames[queue_slot(block.channel)];
         loop {
             let Some(tx) = self.tx.as_ref() else {
                 return;
             };
-            let queued = self.shared.queued_frames.load(Ordering::Acquire);
-            // Um bloco maior que o teto inteiro ainda passa com a fila vazia.
+            let queued = queued_frames.load(Ordering::Acquire);
+            // Teto da própria trilha. Um bloco maior que o teto inteiro ainda passa com a fila
+            // da trilha vazia.
             if queued == 0 || queued + n <= self.budget_frames {
                 // Conta antes de enviar: o thread de análise desconta ao receber.
-                self.shared.queued_frames.fetch_add(n, Ordering::AcqRel);
+                queued_frames.fetch_add(n, Ordering::AcqRel);
                 match tx.try_send(block) {
                     Ok(()) => return,
                     Err(TrySendError::Full(b)) => {
-                        self.shared.queued_frames.fetch_sub(n, Ordering::AcqRel);
+                        queued_frames.fetch_sub(n, Ordering::AcqRel);
                         block = b;
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         // O thread de análise saiu (pânico): análise desligada.
-                        self.shared.queued_frames.fetch_sub(n, Ordering::AcqRel);
+                        queued_frames.fetch_sub(n, Ordering::AcqRel);
                         self.tx = None;
                         return;
                     }
@@ -823,7 +899,12 @@ impl Analysis {
                 }
             }
         } else {
-            stranded = self.shared.queued_frames.load(Ordering::Acquire);
+            stranded = self
+                .shared
+                .queued_frames
+                .iter()
+                .map(|q| q.load(Ordering::Acquire))
+                .sum();
             self.shared.disable(format!(
                 "a análise não terminou em {} ms depois do fim da gravação (sink lento ou \
                  travado); o thread de análise foi abandonado",
@@ -857,7 +938,7 @@ fn analysis_thread(
         let now = Instant::now();
         {
             let mut state = shared.state();
-            shared.queued_frames.fetch_sub(n, Ordering::AcqRel);
+            shared.queued_frames[queue_slot(block.channel)].fetch_sub(n, Ordering::AcqRel);
             if state.drain_deadline.is_some_and(|d| now >= d) {
                 state.dropped_frames += n;
                 continue;
@@ -914,9 +995,12 @@ fn run(
     stop: Arc<AtomicBool>,
 ) -> Result<IngestReport, AudioError> {
     let stereo = tracks.len() == 2;
-    let lead_frames =
-        (config.max_track_lead_ms * u64::from(config.disk_sample_rate_hz) / 1000) as usize;
-    let mut disk = DiskPath::new(stereo, lead_frames);
+    let ms_to_disk_frames = |ms: u64| (ms * u64::from(config.disk_sample_rate_hz) / 1000) as usize;
+    let lead_frames = ms_to_disk_frames(config.max_track_lead_ms);
+    let mut disk = DiskPath::new(
+        stereo,
+        lead_frames + ms_to_disk_frames(ALIGNER_SAFETY_MARGIN_MS),
+    );
     let mut alerts = Vec::new();
     // Início da sessão no relógio do host: o 1º pacote de qualquer trilha.
     let mut t0: Option<u64> = None;
@@ -938,9 +1022,12 @@ fn run(
                 .filter_map(|t| t.primed.as_ref().map(|p| p.host_time_ns))
                 .min();
         }
-        // Um pacote de cada trilha por vez, até esvaziar os anéis: as trilhas avançam juntas, e
-        // o alinhador só completa com silêncio uma trilha que de fato não entregou áudio (e não
-        // uma que apenas esperava a vez de ser lida).
+        // Um pacote de cada trilha por vez, até esvaziar os anéis. O silêncio de alinhamento só
+        // é decidido depois deste laço, então a ordem de leitura não importa quando os anéis
+        // param de crescer durante a leitura (tempo real). Ela importa quando um anel continua
+        // recebendo pacotes enquanto é lido (produtor mais rápido que o tempo real, como nos
+        // testes): lendo um anel inteiro de cada vez, uma trilha poderia avançar muito além da
+        // outra só nesta volta, e a outra levaria silêncio sem ter parado.
         loop {
             let mut progressed = false;
             for (idx, track) in tracks.iter_mut().enumerate() {
@@ -970,10 +1057,26 @@ fn run(
             }
             got_any = true;
         }
+        // Trilha parada (ou que ainda não começou) mais de `max_track_lead_ms` atrás da outra:
+        // ela mesma recebe o silêncio, nos dois reamostradores, antes do alinhador.
+        if stereo {
+            let lead = lead_frames as u64;
+            // No estéreo há sempre as duas trilhas: `[mic, sistema]`.
+            let timeline = [0, 1].map(|idx| disk.pushed(idx) + tracks[idx].disk_backlog_frames());
+            let head = timeline[0].max(timeline[1]);
+            for (idx, track) in tracks.iter_mut().enumerate() {
+                let behind = head.saturating_sub(lead).saturating_sub(timeline[idx]);
+                if behind > 0 {
+                    track.insert_alignment_silence(behind);
+                    disk.push(idx, &mut track.disk_out);
+                    track.stage_analysis(analysis.enabled(), Instant::now());
+                }
+            }
+        }
         // 1. Disco primeiro.
         disk.drain(false);
-        // O silêncio que o alinhador pôs numa trilha atrasada entra também na análise dela,
-        // para que o `stream_ms` siga a linha do tempo do arquivo.
+        // Rede de segurança: silêncio que o próprio alinhador pôs (não acontece em operação
+        // normal) entra também na análise, para que o `stream_ms` siga a linha do tempo do arquivo.
         for (idx, track) in tracks.iter_mut().enumerate() {
             let padding = disk.take_alignment_padding(idx);
             if padding > 0 {
@@ -1029,7 +1132,7 @@ fn run(
             .iter()
             .map(|t| t.consumer.stats().dropped_frames.load(Ordering::Relaxed))
             .sum(),
-        padded_frames: disk.padded_frames(),
+        padded_frames: disk.padded_frames() + tracks.iter().map(|t| t.aligned_frames).sum::<u64>(),
         gap_filled_ms: tracks.iter().map(|t| t.gap_filled_ms).sum(),
         silence_alerts: alerts,
         analysis_disabled: summary.disabled,
@@ -1851,6 +1954,9 @@ mod tests {
         markers: Vec<u64>,
         rate_hz: u32,
         channels: u16,
+        /// Os pacotes antes deste instante só são entregues nele, todos juntos e com os
+        /// `host_time_ns` originais (entrega atrasada, sem perda).
+        held_until_ms: Option<u64>,
     }
 
     impl Lane {
@@ -1862,6 +1968,24 @@ mod tests {
                 markers: markers.to_vec(),
                 rate_hz: 48_000,
                 channels: 1,
+                held_until_ms: None,
+            }
+        }
+
+        fn held_until(mut self, t_ms: u64) -> Self {
+            self.held_until_ms = Some(t_ms);
+            self
+        }
+
+        /// Pacotes que saem no instante `t` do cenário (o atraso de entrega incluído).
+        fn due(&self, t: u64) -> Vec<u64> {
+            match self.held_until_ms {
+                Some(h) if t < h => Vec::new(),
+                Some(h) if t == h => (self.start_ms..=h)
+                    .step_by(10)
+                    .filter(|&tt| self.active(tt))
+                    .collect(),
+                _ => Vec::from_iter(self.active(t).then_some(t)),
             }
         }
 
@@ -1936,22 +2060,40 @@ mod tests {
     /// O 1º lote já está nos anéis quando a ingestão começa: quando as duas trilhas começam
     /// nele, a ingestão as vê juntas na 1ª volta (e o mic, lido primeiro, pode ser o mais novo).
     fn run_timeline(mic: &Lane, system: &Lane) -> TimelineOutcome {
+        let log: TimelineLog = Arc::default();
+        let sink = TimelineSink {
+            blocks: Arc::clone(&log),
+        };
+        let (report, wav) = run_timeline_with(mic, system, Box::new(sink), |_| {});
+        let blocks = std::mem::take(&mut *log.lock().unwrap());
+        TimelineOutcome {
+            report,
+            wav,
+            blocks,
+        }
+    }
+
+    /// [`run_timeline`] com um sink qualquer; `tune` ajusta a configuração.
+    fn run_timeline_with(
+        mic: &Lane,
+        system: &Lane,
+        sink: Box<dyn AnalysisSink>,
+        tune: impl FnOnce(&mut IngestConfig),
+    ) -> (IngestReport, [Vec<f32>; 2]) {
         let dir = tempfile::tempdir().unwrap();
         let (mut mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
         let (mut sys_p, sys_c) = pcm_ring(DEFAULT_RING_PACKETS);
         let mut cfg = config(dir.path(), CaptureMode::MeetingDualTrack);
         cfg.poll_interval = Duration::from_millis(1);
-        let log: TimelineLog = Arc::default();
-        let sink = TimelineSink {
-            blocks: Arc::clone(&log),
-        };
+        tune(&mut cfg);
+        let session_dir = cfg.session_dir.clone();
         let end = mic.end_ms.max(system.end_ms);
         let push_batch = |batch: u64, mic_p: &mut PcmProducer, sys_p: &mut PcmProducer| {
             for t in (batch..(batch + 100).min(end)).step_by(10) {
                 for (lane, p) in [(mic, &mut *mic_p), (system, &mut *sys_p)] {
-                    if lane.active(t) {
-                        let block = lane.block(t);
-                        let host_ns = HOST_BASE_NS + t * MS_NS;
+                    for tt in lane.due(t) {
+                        let block = lane.block(tt);
+                        let host_ns = HOST_BASE_NS + tt * MS_NS;
                         p.push_interleaved(lane.rate_hz, lane.channels, &block, host_ns);
                     }
                 }
@@ -1964,7 +2106,7 @@ mod tests {
                 mic: Some(mic_c),
                 system: Some(sys_c),
             },
-            Box::new(sink),
+            sink,
             None,
         )
         .unwrap();
@@ -1978,19 +2120,20 @@ mod tests {
         drop(mic_p);
         drop(sys_p);
         let report = worker.stop().unwrap();
+        let wav = read_stereo_wav(&session_dir.join(FINAL_FILE)).unwrap();
+        drop(dir);
+        (report, wav)
+    }
 
-        let bytes = std::fs::read(dir.path().join(FINAL_FILE)).unwrap();
+    /// Canais `[mic, sistema]` de um WAV estéreo de 16 bits (`.wav.part` incluso), em `f32`.
+    fn read_stereo_wav(path: &Path) -> Option<[Vec<f32>; 2]> {
+        let bytes = std::fs::read(path).ok()?;
         let mut wav: [Vec<f32>; 2] = Default::default();
-        for (i, pair) in bytes[44..].as_chunks::<2>().0.iter().enumerate() {
+        for (i, pair) in bytes.get(44..)?.as_chunks::<2>().0.iter().enumerate() {
             let v = f32::from(i16::from_le_bytes(*pair)) / f32::from(i16::MAX);
             wav[i % 2].push(v);
         }
-        let blocks = std::mem::take(&mut *log.lock().unwrap());
-        TimelineOutcome {
-            report,
-            wav,
-            blocks,
-        }
+        Some(wav)
     }
 
     /// Instantes (ms) em que o sinal sobe acima de 0,6: os marcadores.
@@ -2134,5 +2277,235 @@ mod tests {
         let system = Lane::new(0, 12_000, &[3_000]).stalled(5_000, 12_000);
         let out = run_timeline(&mic, &system);
         assert_timeline("(d) sistema parado de 5 s até o fim", &mic, &system, &out);
+    }
+
+    /// Confere o **conteúdo**, e não só a contagem: a cada bloco, todo trecho com áudio real
+    /// (|s| > 0,05) que o sink recebe já está no arquivo, na mesma posição e com áudio real ali,
+    /// e não com o silêncio do alinhamento. A janela vai de `early_ms` antes a `late_ms` depois:
+    /// o reamostrador do disco pode atrasar o conteúdo mais que o da análise (16 → 48 kHz no
+    /// disco contra passthrough 16 → 16 kHz na análise).
+    struct ContentProbeSink {
+        dir: PathBuf,
+        early_ms: f64,
+        late_ms: f64,
+        checked: Arc<AtomicU64>,
+        violations: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AnalysisSink for ContentProbeSink {
+        fn on_audio(&mut self, channel: AudioChannelSource, samples: &[f32], stream_ms: u64) {
+            let wav = read_stereo_wav(&self.dir.join(PART_FILE))
+                .or_else(|| read_stereo_wav(&self.dir.join(FINAL_FILE)))
+                .unwrap_or_default();
+            let disk = &wav[slot(channel)];
+            // Prefixo de amostras reais no disco: cada janela custa O(1).
+            let mut real = Vec::with_capacity(disk.len() + 1);
+            real.push(0u32);
+            for v in disk {
+                real.push(real.last().unwrap() + u32::from(v.abs() > 0.05));
+            }
+            let to_frames = |ms: f64| (ms * DISK_HZ as f64 / 1000.0) as usize;
+            let (early, late) = (to_frames(self.early_ms), to_frames(self.late_ms));
+            // Uma amostra por ms de análise.
+            for (j, s) in samples.iter().enumerate().step_by(16) {
+                if s.abs() <= 0.05 {
+                    continue;
+                }
+                self.checked.fetch_add(1, Ordering::Relaxed);
+                let t_ms = stream_ms as f64 + j as f64 * 1000.0 / ANALYSIS_HZ as f64;
+                let center = (t_ms * DISK_HZ as f64 / 1000.0) as usize;
+                // A amostra precisa estar no arquivo; a janela só cobre o que já está nele.
+                let (lo, hi) = (
+                    center.saturating_sub(early),
+                    (center + late).min(disk.len()),
+                );
+                if center >= disk.len() || real[hi] == real[lo] {
+                    self.violations.lock().unwrap().push(format!(
+                        "{channel:?} em {t_ms:.1} ms: disco tem {} frames, real na janela: {}",
+                        disk.len(),
+                        real[hi] - real[lo.min(hi)]
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn assert_analysis_content_is_on_disk(
+        label: &str,
+        mic: &Lane,
+        system: &Lane,
+        (early_ms, late_ms): (f64, f64),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let checked = Arc::new(AtomicU64::new(0));
+        let violations = Arc::new(Mutex::new(Vec::new()));
+        let sink = ContentProbeSink {
+            dir: dir.path().to_path_buf(),
+            early_ms,
+            late_ms,
+            checked: Arc::clone(&checked),
+            violations: Arc::clone(&violations),
+        };
+        let probe_dir = dir.path().to_path_buf();
+        let (report, _) = run_timeline_with(mic, system, Box::new(sink), |cfg| {
+            cfg.session_dir = probe_dir;
+        });
+        let violations = violations.lock().unwrap();
+        println!(
+            "{label}: {} amostras conferidas, {} violações; padded_frames {}",
+            checked.load(Ordering::Relaxed),
+            violations.len(),
+            report.padded_frames
+        );
+        assert!(
+            checked.load(Ordering::Relaxed) > 1_000,
+            "{label}: nada conferido"
+        );
+        assert!(violations.is_empty(), "{label}: {violations:#?}");
+    }
+
+    /// Bloqueante da revisão da T31 (AGENTS.md §3, pelo conteúdo): uma trilha com taxa ≠ 48 kHz
+    /// que para no meio ainda tem frames reais no reamostrador do disco. O silêncio da parada
+    /// não pode entrar no disco antes deles enquanto a análise já os recebeu.
+    #[test]
+    fn analysis_content_of_a_stalled_44k1_system_track_is_already_on_disk() {
+        // Sistema a 44,1 kHz estéreo parando aos 4.990 ms: 882 frames reais (20 ms) presos no
+        // reamostrador 44,1 → 48 kHz na hora da parada.
+        let mic = Lane::new(0, 8_000, &[]);
+        let system = Lane::new(0, 8_000, &[])
+            .stalled(4_990, 6_990)
+            .format(44_100, 2);
+        assert_analysis_content_is_on_disk("sistema 44,1 kHz parado", &mic, &system, (8.0, 8.0));
+    }
+
+    /// O mesmo com um mic HFP a 16 kHz parando aos 4.990 ms: 992 frames reais (62 ms) presos no
+    /// reamostrador 16 → 48 kHz.
+    #[test]
+    fn analysis_content_of_a_stalled_16k_mic_track_is_already_on_disk() {
+        let mic = Lane::new(0, 8_000, &[])
+            .stalled(4_990, 6_990)
+            .format(16_000, 1);
+        let system = Lane::new(0, 8_000, &[]);
+        // O reamostrador 16 → 48 kHz do disco atrasa o conteúdo em relação à análise
+        // (passthrough): o áudio real pode estar até 85 ms depois no arquivo. A parada antiga
+        // deixava ~2 s de silêncio ali, bem além da janela.
+        assert_analysis_content_is_on_disk("mic 16 kHz parado", &mic, &system, (25.0, 85.0));
+    }
+
+    /// Sink preso no 1º bloco até o teste soltar (o extremo de um sink lento); conta os frames
+    /// recebidos por trilha.
+    struct GateSink {
+        entered: mpsc::Sender<()>,
+        release: Option<Receiver<()>>,
+        frames: Arc<Mutex<[u64; 2]>>,
+    }
+
+    impl AnalysisSink for GateSink {
+        fn on_audio(&mut self, channel: AudioChannelSource, samples: &[f32], _: u64) {
+            if let Some(release) = self.release.take() {
+                let _ = self.entered.send(());
+                let _ = release.recv();
+            }
+            self.frames.lock().unwrap()[slot(channel)] += samples.len() as u64;
+        }
+    }
+
+    /// Item 2 da revisão da T31: com o sistema parado, o silêncio de alinhamento dele vai para
+    /// a fila da análise. Com o sink lento (aqui, preso), esses zeros não podem ocupar a vaga do
+    /// mic: cada trilha tem o seu teto (`analysis_queue_ms`, 5 s). Com o teto único de antes
+    /// (5 s × 2 trilhas), 8 s de zeros do sistema deixavam só 2 s para o mic.
+    #[test]
+    fn stalled_system_silence_never_takes_the_mic_analysis_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), CaptureMode::MeetingDualTrack);
+        cfg.analysis_drain_timeout = Duration::from_secs(10);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let frames = Arc::new(Mutex::new([0u64; 2]));
+        let sink = GateSink {
+            entered: entered_tx,
+            release: Some(release_rx),
+            frames: Arc::clone(&frames),
+        };
+        let mut analysis = Analysis::spawn(Box::new(sink), &cfg, None).unwrap();
+        let block = |channel, ms: u64| AnalysisBlock {
+            channel,
+            samples: vec![0.0; (ms * ANALYSIS_HZ / 1000) as usize],
+            stream_ms: 0,
+            held: DelayStats::default(),
+            sent_at: Instant::now(),
+        };
+
+        // O sink pega o 1º bloco e trava: a partir daqui, tudo fica na fila.
+        analysis.send(block(AudioChannelSource::SystemAudio, 10), None);
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 8 s de silêncio do sistema parado chegam primeiro; depois, 5 s do mic.
+        for _ in 0..80 {
+            analysis.send(block(AudioChannelSource::SystemAudio, 100), None);
+        }
+        for _ in 0..50 {
+            analysis.send(block(AudioChannelSource::LocalMic, 100), None);
+        }
+        release_tx.send(()).unwrap();
+        let summary = analysis.close(Instant::now() + Duration::from_secs(10));
+
+        let frames = *frames.lock().unwrap();
+        assert_eq!(
+            frames[0],
+            5 * ANALYSIS_HZ,
+            "o mic recebe os 5 s inteiros: os zeros do sistema não tomam a vaga dele"
+        );
+        assert_eq!(
+            frames[1],
+            160 + 5 * ANALYSIS_HZ,
+            "o sistema fica no teto dele"
+        );
+        assert_eq!(summary.dropped_ms, 3_000, "só o excesso do próprio sistema");
+        assert_eq!(summary.disabled, None);
+    }
+
+    /// Item 3 da revisão da T31: o `T0` já foi fixado pelo mic quando chega o 1º pacote do
+    /// sistema, com `host_time_ns` 20 ms **anterior** a `T0` (entrega atrasada). O sistema começa
+    /// em `T0`, deslocado 20 ms para depois, sem perder áudio; o mic fica exato.
+    #[test]
+    fn first_packet_older_than_an_already_fixed_t0_starts_at_t0_without_loss() {
+        let mic = Lane::new(100, 4_000, &[1_000, 3_000]);
+        let system = Lane::new(80, 4_000, &[2_000, 3_500]).held_until(300);
+        let out = run_timeline(&mic, &system);
+        let t0 = 100.0;
+        let expect = |markers: &[u64], shift: f64| -> Vec<f64> {
+            markers.iter().map(|&m| m as f64 - t0 + shift).collect()
+        };
+        let cases = [
+            (0, AudioChannelSource::LocalMic, expect(&mic.markers, 0.0)),
+            (
+                1,
+                AudioChannelSource::SystemAudio,
+                expect(&system.markers, 20.0),
+            ),
+        ];
+        for (idx, channel, expected) in cases {
+            for (what, got) in [
+                ("WAV", wav_edges(&out, idx)),
+                ("sink", analysis_edges(&out, channel)),
+            ] {
+                assert_eq!(got.len(), expected.len(), "{channel:?} {what}: {got:?}");
+                for (g, e) in got.iter().zip(&expected) {
+                    assert!(
+                        (g - e).abs() <= POSITION_TOLERANCE_MS,
+                        "{channel:?} {what}: {got:?} ≠ {expected:?}"
+                    );
+                }
+            }
+        }
+        // Nada do sistema se perdeu: 3,92 s de áudio, todo no arquivo depois de `T0`.
+        assert_eq!(out.report.system_frames_received, 3_920 * 48);
+        assert_eq!(out.report.gap_filled_ms, 0);
+        let wav_ms = out.wav[0].len() as f64 * 1000.0 / DISK_HZ as f64;
+        assert!(
+            (wav_ms - 3_920.0).abs() <= DURATION_TOLERANCE_MS,
+            "{wav_ms}"
+        );
     }
 }

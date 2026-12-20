@@ -50,6 +50,11 @@ impl StreamResampler {
         self.to_hz
     }
 
+    /// Frames de entrada recebidos e ainda sem saída (esperando completar um bloco).
+    pub fn pending_frames(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Processa `input` e anexa a saída disponível em `out`.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         let Some(resampler) = self.inner.as_mut() else {
@@ -210,6 +215,21 @@ mod tests {
         let mut out = Vec::new();
         r.process(&[0.1, 0.2, 0.3], &mut out);
         assert_eq!(out, vec![0.1, 0.2, 0.3]);
+        assert_eq!(r.pending_frames(), 0);
+    }
+
+    #[test]
+    fn resampler_reports_input_still_waiting_for_a_block() {
+        let mut r = StreamResampler::new(44_100, 48_000);
+        let mut out = Vec::new();
+        r.process(&[0.1; 441], &mut out);
+        assert!(out.is_empty(), "bloco incompleto ainda não sai");
+        assert_eq!(r.pending_frames(), 441);
+        r.process(&[0.1; 2_000], &mut out);
+        assert!(!out.is_empty());
+        assert!(r.pending_frames() < 2_441);
+        r.flush(&mut out);
+        assert_eq!(r.pending_frames(), 0);
     }
 
     #[test]
