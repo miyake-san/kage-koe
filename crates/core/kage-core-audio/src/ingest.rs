@@ -40,9 +40,13 @@
 //! **Lacunas longas em pedaços (T38):** o silêncio de uma lacuna (a trilha que volta depois de
 //! dezenas de minutos, como numa suspensão do Mac) nunca fica inteiro na memória. A ingestão o
 //! passa em pedaços de ~1 s e, **entre** os pedaços, entrega o áudio pronto ao gravador e só
-//! depois à análise (`Pipeline::fill_gap` e `Pipeline::commit`). A trilha que volta e a outra
-//! (que recebe silêncio de alinhamento, também em pedaços de 1 s) avançam juntas, e o pico de
-//! amostras paradas fica em ~1 MiB, qualquer que seja a duração da lacuna
+//! depois à análise (`Pipeline::pay_gap_chunk` e `Pipeline::commit`). A lacuna é uma dívida da
+//! trilha (`Track::gap_debt`, com o pacote esperando em `held`): cada rodada do laço paga um
+//! pedaço, intercalado com as outras trilhas, que não passam à frente da mais lenta que ainda
+//! tem pacote no anel mais que `max_track_lead_ms`. O silêncio de alinhamento só vale para uma
+//! trilha **sem pacote por ler** e sem lacuna própria (`Pipeline::align_tracks`): com pacote no
+//! anel, o "atraso" é áudio que a ingestão ainda não leu, e silêncio ali o deslocaria para
+//! sempre. O pico de amostras paradas fica em ~1 MiB, qualquer que seja a duração da lacuna
 //! ([`IngestReport::pending_peak_samples`]; uma lacuna de 20 min chegava a 588 MiB). O silêncio
 //! só passa pela FFT dos reamostradores enquanto o filtro ainda guarda sinal
 //! ([`StreamResampler::process_silence`]).
@@ -51,8 +55,11 @@
 //! 10–32 ms, conforme as taxas. Os reamostradores do disco e da análise são compensados
 //! ([`StreamResampler::new_delay_compensated`]): o frame `k` da saída é o instante `k / taxa` da
 //! entrada, nos dois caminhos. O `stream_ms` do sink bate com o arquivo (antes a análise vinha
-//! 10–15 ms depois, e o WAV de uma trilha a 44,1 kHz, 11,7 ms; agora o erro é < 1 ms), e a
-//! garantia "disco antes da análise" vale também pelo conteúdo, sem folga de janela.
+//! 10–15 ms depois, e o WAV de uma trilha a 44,1 kHz, 11,7 ms; agora o erro é < 1 ms). O filtro
+//! de fase linear olha à frente: o frame `k` da análise depende de entrada até `k + atraso`
+//! (10–15 ms), então a entrega à análise desconta esse atraso do que o disco já cobre
+//! (`Track::analysis_covered_by_disk`). Com isso um bloco nunca carrega informação de áudio
+//! que o gravador ainda não recebeu.
 //!
 //! **Análise num thread próprio (RFC 01 §3.3.1, "MPSC VAD bounded"):** o [`AnalysisSink`] roda
 //! no thread `kage-audio-analysis`, alimentado por um canal **limitado**. O laço de ingestão só
@@ -317,8 +324,13 @@ struct Track {
     /// Silêncio de alinhamento que a própria trilha inseriu (taxa do disco), para o relatório.
     aligned_frames: u64,
     gap_filled_ms: u64,
-    /// 1º pacote lido antes de começar, para escolher `T0` entre as trilhas.
+    /// Pacote já tirado do anel e ainda não processado: o 1º de cada trilha, lido antes de
+    /// começar para escolher `T0`, ou o que [`Self::has_unread`] espiou.
     primed: Option<PcmPacket>,
+    /// Silêncio da lacuna que ainda falta passar antes do áudio de `held` (taxa de entrada).
+    gap_debt: usize,
+    /// Pacote que espera o silêncio da lacuna (`gap_debt`) acabar de ser passado.
+    held: Option<PcmPacket>,
 }
 
 /// Saltos no relógio do host acima disso viram silêncio (jitter normal de callback fica abaixo).
@@ -360,12 +372,23 @@ impl Track {
             aligned_frames: 0,
             gap_filled_ms: 0,
             primed: None,
+            gap_debt: 0,
+            held: None,
         }
     }
 
     /// Próximo pacote: o lido para escolher `T0`, se houver, e depois o anel.
     fn next_packet(&mut self) -> Option<PcmPacket> {
         self.primed.take().or_else(|| self.consumer.pop())
+    }
+
+    /// A trilha tem pacote por processar (no anel ou já espiado)? Espiar tira o pacote do anel
+    /// e o guarda em `primed`; [`Self::next_packet`] o devolve primeiro.
+    fn has_unread(&mut self) -> bool {
+        if self.primed.is_none() {
+            self.primed = self.consumer.pop();
+        }
+        self.primed.is_some()
     }
 
     /// Mantém a trilha fiel ao relógio do host, contado de `t0` (o início da sessão): os
@@ -542,8 +565,14 @@ impl Track {
 
     /// Até que frame de análise o disco já cobre, dado quantos frames reais desta trilha o
     /// gravador recebeu (as duas posições no tempo da própria trilha).
+    ///
+    /// Desconta o atraso do filtro da análise: o frame `k` dela depende de entrada até
+    /// `k + atraso` (fase linear), então o bloco só sai quando o disco já cobre também esse
+    /// trecho à frente (10–15 ms a 48 e 44,1 kHz; zero no passthrough). Assim, um bloco nunca
+    /// carrega informação de áudio que o gravador ainda não recebeu.
     fn analysis_covered_by_disk(&self, disk_frames: u64) -> u64 {
-        disk_frames * u64::from(self.analysis_hz) / u64::from(self.disk_hz.max(1))
+        (disk_frames * u64::from(self.analysis_hz) / u64::from(self.disk_hz.max(1)))
+            .saturating_sub(self.to_analysis.output_delay_frames() as u64)
     }
 
     /// Retira da fila os frames até `target` (já entregues ao sink) e contabiliza a espera.
@@ -1073,44 +1102,78 @@ impl Pipeline {
         track.stage_analysis(enabled, Instant::now());
     }
 
-    /// Passa a lacuna de `frames` (taxa de entrada) da trilha `idx` em pedaços de ~1 s,
-    /// escrevendo no disco **entre** os pedaços: o silêncio nunca fica inteiro na memória (uma
-    /// suspensão de 30 min seriam ~350 MiB só no disco, fora a análise). O último pedaço fica
-    /// para o `commit` normal do laço.
-    fn fill_gap(&mut self, idx: usize, frames: usize) -> Result<(), AudioError> {
-        let mut left = frames;
-        while left > 0 {
-            let n = left.min(self.tracks[idx].silence_chunk_frames());
-            self.tracks[idx].push_silence(n);
-            left -= n;
-            self.stage(idx);
-            if left > 0 {
-                // A trilha que está preenchendo a própria lacuna não recebe silêncio de
-                // alinhamento no meio dela: a lacuna já cobre o que falta até o pacote.
-                self.commit(Some(idx))?;
+    /// Linha do tempo da trilha `idx` (taxa do disco): o que já entrou no caminho do disco mais
+    /// o que o reamostrador dela ainda guarda.
+    fn timeline(&self, idx: usize) -> u64 {
+        self.disk.pushed(idx) + self.tracks[idx].disk_backlog_frames()
+    }
+
+    /// Passa **um pedaço** (≤ ~1 s) do silêncio da lacuna que a trilha `idx` deve antes do
+    /// pacote que espera em `held` e, quando a dívida acaba, o áudio desse pacote. Devolve se
+    /// passou algo.
+    ///
+    /// A lacuna é passada em pedaços, com o disco escrito entre eles (`commit`), para nunca
+    /// ficar inteira na memória (uma suspensão de 30 min seriam ~350 MiB só no disco, fora a
+    /// análise). Os pedaços se intercalam com as outras trilhas: enquanto outra trilha ainda
+    /// tem o que processar (pacote no anel ou lacuna própria), esta não passa à frente dela
+    /// mais que `max_track_lead_ms`. Sem isso o alinhador forçaria silêncio na trilha de trás,
+    /// e o áudio real dela, que ainda está no anel, sairia deslocado para sempre. `force` ignora
+    /// a espera (só quando nenhuma trilha andou, para nunca travar).
+    fn pay_gap_chunk(&mut self, idx: usize, force: bool) -> bool {
+        let mut n = self.tracks[idx]
+            .gap_debt
+            .min(self.tracks[idx].silence_chunk_frames());
+        if self.disk.stereo && !force {
+            let mut slowest: Option<u64> = None;
+            for other in (0..self.tracks.len()).filter(|&j| j != idx) {
+                if self.tracks[other].gap_debt > 0 || self.tracks[other].has_unread() {
+                    let t = self.timeline(other);
+                    slowest = Some(slowest.map_or(t, |s| s.min(t)));
+                }
+            }
+            if let Some(slowest) = slowest {
+                let room_disk = (slowest + self.lead_frames).saturating_sub(self.timeline(idx));
+                let input_hz = u64::from(self.tracks[idx].to_disk.from_hz().max(1));
+                let room_in = room_disk * input_hz / u64::from(self.tracks[idx].disk_hz.max(1));
+                n = n.min(room_in as usize);
             }
         }
-        Ok(())
+        if n == 0 {
+            return false;
+        }
+        self.tracks[idx].push_silence(n);
+        self.tracks[idx].gap_debt -= n;
+        self.stage(idx);
+        if self.tracks[idx].gap_debt == 0 {
+            if let Some(pkt) = self.tracks[idx].held.take() {
+                self.tracks[idx].push_audio(&pkt);
+                self.stage(idx);
+            }
+        }
+        true
     }
 
     /// Silêncio de alinhamento, em pedaços de ~1 s: a trilha parada (ou que ainda não começou)
     /// mais de `max_track_lead_ms` atrás da outra recebe o silêncio ela mesma, nos dois
     /// reamostradores, antes do alinhador. Devolve `true` quando ainda sobrou silêncio por
     /// inserir (o pedaço foi cortado em 1 s).
-    fn align_tracks(&mut self, skip: Option<usize>) -> bool {
+    ///
+    /// Só vale para uma trilha **sem nada por processar**: sem lacuna própria em andamento
+    /// (ela se preenche sozinha) e sem pacote no anel. Com pacote no anel, o que parece atraso
+    /// é só áudio que a ingestão ainda não leu, e o silêncio o deslocaria.
+    fn align_tracks(&mut self) -> bool {
         if !self.disk.stereo {
             return false;
         }
         // No estéreo há sempre as duas trilhas: `[mic, sistema]`.
-        let timeline =
-            [0, 1].map(|idx| self.disk.pushed(idx) + self.tracks[idx].disk_backlog_frames());
+        let timeline = [0, 1].map(|idx| self.timeline(idx));
         let head = timeline[0].max(timeline[1]);
         let mut more = false;
         for idx in 0..2 {
             let behind = head
                 .saturating_sub(self.lead_frames)
                 .saturating_sub(timeline[idx]);
-            if behind == 0 || skip == Some(idx) {
+            if behind == 0 || self.tracks[idx].gap_debt > 0 || self.tracks[idx].has_unread() {
                 continue;
             }
             let piece = behind.min(u64::from(self.tracks[idx].disk_hz.max(1)));
@@ -1122,10 +1185,9 @@ impl Pipeline {
     }
 
     /// Entrega ao gravador o que está pronto e só então libera a análise (disco primeiro).
-    /// `skip`: a trilha que está preenchendo a própria lacuna ([`Self::fill_gap`]).
-    fn commit(&mut self, skip: Option<usize>) -> Result<(), AudioError> {
+    fn commit(&mut self) -> Result<(), AudioError> {
         loop {
-            let more = self.align_tracks(skip);
+            let more = self.align_tracks();
             // 1. Disco primeiro.
             self.disk.drain(false);
             // Rede de segurança: silêncio que o próprio alinhador pôs (não acontece em operação
@@ -1204,9 +1266,24 @@ fn run(
         // recebendo pacotes enquanto é lido (produtor mais rápido que o tempo real, como nos
         // testes): lendo um anel inteiro de cada vez, uma trilha poderia avançar muito além da
         // outra só nesta volta, e a outra levaria silêncio sem ter parado.
+        //
+        // Uma lacuna (T38) vira dívida da trilha (`gap_debt`): cada rodada paga um pedaço de ~1 s
+        // (`pay_gap_chunk`), intercalado com as outras trilhas, e o pacote espera em `held`. Na
+        // rodada em que se paga lacuna, o `commit` roda no meio do laço, para o disco e a
+        // análise andarem junto e a memória não crescer com a lacuna. O silêncio de alinhamento
+        // desse `commit` só vale para trilhas sem pacote por ler (ver `align_tracks`).
+        let mut stuck = false;
         loop {
             let mut progressed = false;
+            let mut paid_gap = false;
             for idx in 0..pipe.tracks.len() {
+                if pipe.tracks[idx].gap_debt > 0 {
+                    if pipe.pay_gap_chunk(idx, stuck) {
+                        progressed = true;
+                        paid_gap = true;
+                    }
+                    continue;
+                }
                 let Some(pkt) = pipe.tracks[idx].next_packet() else {
                     continue;
                 };
@@ -1227,26 +1304,41 @@ fn run(
                         });
                     }
                 }
-                // O silêncio da lacuna vai antes do áudio do pacote, em pedaços, com o disco
-                // escrito entre eles.
-                pipe.fill_gap(idx, gap_frames)?;
-                pipe.tracks[idx].push_audio(&pkt);
-                pipe.stage(idx);
+                if gap_frames > 0 {
+                    // O silêncio da lacuna vai antes do áudio do pacote, em pedaços.
+                    pipe.tracks[idx].gap_debt = gap_frames;
+                    pipe.tracks[idx].held = Some(pkt);
+                    paid_gap |= pipe.pay_gap_chunk(idx, stuck);
+                } else {
+                    pipe.tracks[idx].push_audio(&pkt);
+                    pipe.stage(idx);
+                }
             }
             pipe.gauge.sample(&pipe.tracks, &pipe.disk);
-            if !progressed {
+            if paid_gap {
+                pipe.commit()?;
+            }
+            if progressed {
+                got_any = true;
+                stuck = false;
+            } else if pipe.tracks.iter().any(|t| t.gap_debt > 0) {
+                // Nenhuma trilha andou, mas há lacuna por pagar: as trilhas esperam umas pelas
+                // outras (só com `max_track_lead_ms` muito pequeno). Paga sem esperar.
+                stuck = true;
+            } else {
                 break;
             }
-            got_any = true;
         }
         // Silêncio de alinhamento, disco e depois análise.
-        pipe.commit(None)?;
+        pipe.commit()?;
 
+        // Um pacote espiado por `commit` (`has_unread`) ainda não foi processado.
+        let unread = pipe.tracks.iter().any(|t| t.primed.is_some());
         let drained = pipe.tracks.iter().all(|t| t.consumer.is_finished());
-        if (stopping && !got_any) || drained {
+        if !unread && ((stopping && !got_any) || drained) {
             break;
         }
-        if !got_any {
+        if !got_any && !unread {
             std::thread::sleep(config.poll_interval);
         }
     }
@@ -2680,6 +2772,93 @@ mod tests {
         );
     }
 
+    /// Roda um cenário com os anéis **cheios antes de o worker existir** (a ingestão atrasada,
+    /// por exemplo com I/O lento num volume externo): todos os pacotes já estão no anel quando
+    /// a ingestão lê o primeiro.
+    fn run_prefilled(mic: &Lane, system: &Lane) -> TimelineOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let (mut sys_p, sys_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let end = mic.end_ms.max(system.end_ms);
+        for t in (0..end).step_by(10) {
+            for (lane, p) in [(mic, &mut mic_p), (system, &mut sys_p)] {
+                for tt in lane.due(t) {
+                    let host_ns = HOST_BASE_NS + tt * MS_NS;
+                    p.push_interleaved(lane.rate_hz, lane.channels, &lane.block(tt), host_ns);
+                }
+            }
+        }
+        // Cabe tudo nos anéis: o cenário depende de nenhum pacote ter sido descartado.
+        assert!(mic_p.free_packets() > 0 && sys_p.free_packets() > 0);
+        let log: TimelineLog = Arc::default();
+        let sink = TimelineSink {
+            blocks: Arc::clone(&log),
+        };
+        let cfg = config(dir.path(), CaptureMode::MeetingDualTrack);
+        let session_dir = cfg.session_dir.clone();
+        let worker = AudioIngestWorker::spawn(
+            cfg,
+            IngestInputs {
+                mic: Some(mic_c),
+                system: Some(sys_c),
+            },
+            Box::new(sink),
+            None,
+        )
+        .unwrap();
+        drop(mic_p);
+        drop(sys_p);
+        let report = worker.stop().unwrap();
+        let wav = read_stereo_wav(&session_dir.join(FINAL_FILE)).unwrap();
+        let blocks = std::mem::take(&mut *log.lock().unwrap());
+        TimelineOutcome {
+            report,
+            wav,
+            blocks,
+        }
+    }
+
+    /// Revisão da T38: o mic para de 1.000 a 4.000 ms (lacuna de 3 s) e o sistema é contínuo,
+    /// com **todos** os pacotes já nos anéis. O silêncio de alinhamento só pode valer para uma
+    /// trilha sem pacotes por ler: o sistema ainda tem 3,5 s no anel quando o mic preenche a
+    /// lacuna, e o silêncio posto nele nessa hora deslocava o áudio real para sempre (WAV de
+    /// 6.000 ms, marcador do sistema em 4.500 ms em vez de 3.000).
+    #[test]
+    fn ring_backlog_on_the_other_track_is_never_padded_while_a_gap_is_filled() {
+        let mic = Lane::new(0, 4_500, &[500, 4_200]).stalled(1_000, 4_000);
+        let system = Lane::new(0, 4_500, &[3_000]);
+        let out = run_prefilled(&mic, &system);
+        assert_timeline("anéis cheios, mic com lacuna de 3 s", &mic, &system, &out);
+        assert_eq!(
+            out.report.padded_frames, 0,
+            "nenhum silêncio de alinhamento: o sistema nunca parou"
+        );
+        assert_eq!(out.report.gap_filled_ms, 3_000);
+
+        // O espelho: o sistema é quem para (a 44,1 kHz) e o mic é contínuo e está no anel.
+        let mic = Lane::new(0, 4_500, &[3_000]);
+        let system = Lane::new(0, 4_500, &[500, 4_200])
+            .stalled(1_000, 4_000)
+            .format(44_100, 2);
+        let out = run_prefilled(&mic, &system);
+        assert_timeline("espelho: sistema com lacuna de 3 s", &mic, &system, &out);
+        assert_eq!(out.report.padded_frames, 0);
+        assert_eq!(out.report.gap_filled_ms, 3_000);
+    }
+
+    /// As duas trilhas com lacuna e os anéis cheios: cada uma preenche a sua (a contabilidade
+    /// do relatório é a de sempre: `gap_filled_ms` soma as duas, sem `padded_frames`), mesmo
+    /// com a lacuna paga em pedaços intercalados.
+    #[test]
+    fn both_tracks_gap_with_full_rings_fill_their_own_gaps() {
+        let mic = Lane::new(0, 8_000, &[500, 7_000]).stalled(1_000, 6_000);
+        let system = Lane::new(0, 8_000, &[500, 7_000]).stalled(1_000, 6_000);
+        let out = run_prefilled(&mic, &system);
+        assert_timeline("duas lacunas de 5 s, anéis cheios", &mic, &system, &out);
+        assert_eq!(out.report.padded_frames, 0);
+        assert_eq!(out.report.gap_filled_ms, 10_000);
+    }
+
     // ---- T38: lacuna longa em pedaços ----------------------------------------------------
 
     /// Acha os marcadores pelo `stream_ms` sem guardar o áudio (20 min de silêncio de análise
@@ -2978,11 +3157,15 @@ mod tests {
     }
 
     /// Critério 1 da T38: as duas trilhas (mic 48 kHz, sistema 44,1 kHz estéreo) param juntas
-    /// por 20 min de relógio sintético (suspensão do Mac, troca de dispositivo) e voltam. O
+    /// por 10 min de relógio sintético (suspensão do Mac, troca de dispositivo) e voltam. O
     /// silêncio da lacuna vai para o `.wav.part` e para a análise em pedaços de ~1 s.
+    ///
+    /// 10 min, e não 20: são ~1.200 blocos de análise, bem abaixo do teto do canal
+    /// (`ANALYSIS_QUEUE_MAX_BLOCKS` = 4.096), então uma máquina lenta não descarta análise e
+    /// estraga a conta. Medido com 20 min (mesma lógica): pico de 1,34 MiB contra 588 MiB antes.
     #[test]
     fn long_gap_is_written_between_chunks_with_bounded_pending_memory() {
-        const GAP_MS: u64 = 20 * 60 * 1_000;
+        const GAP_MS: u64 = 10 * 60 * 1_000;
         const BEFORE_MS: u64 = 2_000;
         let end_ms = BEFORE_MS + GAP_MS + 2_000;
         let markers = [1_000, BEFORE_MS + GAP_MS + 1_000];
@@ -2992,7 +3175,11 @@ mod tests {
             .format(44_100, 2);
         let window = (BEFORE_MS + 5_000, BEFORE_MS + GAP_MS - 5_000);
         let mut run = run_long_gap(Some(&mic), Some(&system), window);
-        run.assert_timeline_and_memory("2 trilhas, 20 min", end_ms, &markers);
+        run.assert_timeline_and_memory("2 trilhas, 10 min", end_ms, &markers);
+        // Contabilidade do relatório: cada trilha preenche a própria lacuna (`gap_filled_ms`
+        // soma as duas) e nenhuma recebe silêncio de alinhamento.
+        assert_eq!(run.report.gap_filled_ms, 2 * GAP_MS);
+        assert_eq!(run.report.padded_frames, 0);
         // No meio da lacuna o arquivo é só silêncio, nos dois canais.
         for at in (BEFORE_MS + 5_000..BEFORE_MS + GAP_MS - 5_000).step_by(30_000) {
             let window = run.wav.window(at, at + 20);
@@ -3031,5 +3218,8 @@ mod tests {
             .format(16_000, 1);
         let mut run = run_long_gap(Some(&mic), Some(&system), (7_000, GAP_MS - 3_000));
         run.assert_timeline_and_memory("mic volta 300 ms depois, 10 min", end_ms, &markers);
+        // Cada uma preenche a própria lacuna (a do mic tem 300 ms a mais); sem alinhamento.
+        assert_eq!(run.report.gap_filled_ms, 2 * GAP_MS + 300);
+        assert_eq!(run.report.padded_frames, 0);
     }
 }

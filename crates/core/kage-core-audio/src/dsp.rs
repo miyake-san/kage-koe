@@ -87,6 +87,13 @@ impl StreamResampler {
         self.pending.len()
     }
 
+    /// Atraso do filtro, em frames de saída: o frame `k` da saída depende de entrada até cerca
+    /// de `k + output_delay_frames()` (fase linear). Zero no passthrough. Vale com ou sem
+    /// compensação: a compensação só descarta o pré-rolamento, a dependência continua.
+    pub fn output_delay_frames(&self) -> usize {
+        self.inner.as_ref().map_or(0, |r| r.output_delay())
+    }
+
     /// Frames de saída (na taxa de saída) que a entrada já recebida deveria ter produzido e
     /// que ainda não foram entregues: a entrada esperando um bloco **mais** o atraso do filtro,
     /// quando compensado. Entrada recebida = entregue + isto (arredondado para baixo). É o que
