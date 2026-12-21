@@ -8,7 +8,10 @@ license.workspace = true
 comrak = "0.35"
 serde.workspace = true
 serde_json.workspace = true
-serde_yml = "0.0.12"
+# Parser YAML do frontmatter (T35). Substitui o `serde_yml`/`libyml` (sem manutenção, alertas
+# Dependabot #1 e #2). Versão exata: a API de `Options`/`Budget` ainda muda entre minors. Só a
+# desserialização (sem `serialize` nem `comments`): menos crates no grafo.
+serde-saphyr = { version = "=3.1.0", default-features = false, features = ["deserialize"] }
 thiserror.workspace = true
 # Motor PDF (T04). Versões fixadas com `=`: o Typst muda a API de `World` entre minors.
 # 0.15.1 publicada em 2026-07-17 (Apache-2.0, rust-version 1.92).
