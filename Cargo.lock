@@ -2543,9 +2543,7 @@ dependencies = [
 name = "kage-mod-dictation"
 version = "0.1.0"
 dependencies = [
- "kage-core-audio",
  "kage-core-bus",
- "kage-core-stt",
  "serde",
 ]
 
@@ -2569,7 +2567,6 @@ dependencies = [
 name = "kage-mod-mcp"
 version = "0.1.0"
 dependencies = [
- "kage-core-storage",
  "serde",
 ]
 
@@ -2583,8 +2580,6 @@ dependencies = [
  "croner",
  "fs2",
  "kage-core-bus",
- "kage-core-storage",
- "kage-mod-converter",
  "serde",
  "sha2 0.10.9",
  "tempfile",
@@ -2617,7 +2612,6 @@ name = "kage-mod-voice-studio"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "kage-core-stt",
  "serde",
  "thiserror 2.0.21",
  "uuid",
