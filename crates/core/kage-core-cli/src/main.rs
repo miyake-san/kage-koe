@@ -259,8 +259,10 @@ pub struct RecordArgs {
 
 impl Command {
     /// Comandos que pedem (ou consultam) permissões do TCC (microfone, áudio do sistema, fala). O
-    /// `speech` só consulta, mas o status da permissão é o do processo responsável: sem o
-    /// relançamento, ele leria o do terminal.
+    /// `speech status` pede a permissão de fala quando ela ainda está `NotDetermined` (T34) e só
+    /// consulta com `--no-prompt`; o `speech install` só consulta. Nos dois casos o status da
+    /// permissão é o do processo responsável: sem o relançamento, ele leria (ou pediria) o do
+    /// terminal.
     fn needs_tcc(&self) -> bool {
         cfg!(all(target_os = "macos", feature = "macos-live"))
             && match self {

@@ -27,12 +27,9 @@ use kage_core_audio::{
 use kage_core_bus::{AudioChannelSource, CaptureMode, SessionId};
 use kage_core_cli::live::{self, AnyVad};
 use kage_core_cli::recording::ChannelLanguages;
+use kage_core_cli::stream_notice;
 use kage_core_stt::{SequentialRecognizer, SttStreamEvent};
 use kage_core_vad::{SegmentEvent, SpeechSegmenter, VadConfig};
-
-/// A mesma exibição de `StreamRestarted` do `kage-core record` (T33).
-#[path = "../src/record/stream_notice.rs"]
-mod stream_notice;
 
 /// Pico de energia por canal (diagnóstico: o áudio do sistema chegou ao reconhecedor?).
 #[derive(Default)]

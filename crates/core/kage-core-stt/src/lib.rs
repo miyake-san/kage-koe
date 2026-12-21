@@ -9,6 +9,7 @@
 pub mod apple;
 pub mod models;
 pub mod sequential;
+pub mod speech_text;
 pub mod streaming;
 pub mod whisper_worker;
 

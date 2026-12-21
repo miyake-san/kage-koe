@@ -4,8 +4,6 @@
 //! workspace. Ctrl+C (ou `--duration`) encerra com limpeza; um segundo Ctrl+C sai na hora, e o
 //! `kage-core doctor` recupera o que ficou para trás.
 
-mod stream_notice;
-
 use std::error::Error;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,6 +17,7 @@ use kage_core_cli::live;
 use kage_core_cli::recording::{
     self, ActiveRecording, ChannelLanguages, Pumped, RecordingRequest, Transcription,
 };
+use kage_core_cli::stream_notice;
 use kage_core_storage::{SessionStore, SqliteSessionStore};
 use kage_core_vad::{VadConfig, VoiceActivityDetector};
 use tokio::signal::unix::{signal, SignalKind};

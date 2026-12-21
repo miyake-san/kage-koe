@@ -1274,8 +1274,9 @@ mod tests {
             .await
             .unwrap();
 
-        // O reconhecedor entregou os dois finais; a CLI só aceitou o do sistema.
-        assert_eq!(outcome.stt.unwrap().finals, 2);
+        // O reconhecedor entregou os dois finais, mas só o do sistema tem fala: o `"."` não conta
+        // em `SequentialStats::finals` (T37) e a CLI também só aceitou o do sistema.
+        assert_eq!(outcome.stt.unwrap().finals, 1);
         assert_eq!(outcome.segments_saved, 1, "{outcome:?}");
         assert_eq!(outcome.finalized.segment_count, 1);
         let (partials, phrases) = shown.into_inner().unwrap();

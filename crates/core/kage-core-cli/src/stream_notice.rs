@@ -25,8 +25,9 @@
 //! dispositivo trocado ou desconectado, processo-alvo encerrado) também encerra a sequência.
 //! Eventos do microfone passam sempre e não mexem nela.
 //!
-//! Este arquivo é submódulo do `record.rs` e é incluído pelo `examples/live_probe.rs` com
-//! `#[path]`, para os dois mostrarem a mesma coisa.
+//! Este módulo faz parte da biblioteca (T37): o `record.rs` e o `examples/live_probe.rs` o usam
+//! como `kage_core_cli::stream_notice`, para os dois mostrarem a mesma coisa, e os testes dele
+//! rodam sem a feature `macos-live` (no CI Linux).
 
 use std::time::{Duration, Instant};
 
