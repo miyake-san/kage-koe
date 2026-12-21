@@ -369,6 +369,10 @@ Antes de despachar qualquer tarefa, o orquestrador escreve a ficha dela (área d
 | T32 | Descartar finais sem texto falado (`"."`, `[BLANK_AUDIO]`) | — |
 | T33 | Watchdog do áudio do sistema ocioso (recuo e saída mais limpa) | — |
 | T34 | `speech status` pede a permissão quando ainda não foi pedida | T32 |
+| T35 | Trocar `serde_yml`/`libyml` (alertas Dependabot #1 e #2, sem correção) por `serde-saphyr` no converter e no summarizer | — |
+| T37 | Pendências da CLI e do STT: `stream_notice` na lib (testes no CI Linux), comentário de `needs_tcc`, `SequentialStats.finals` sem finais sem fala | T32, T33 |
+| T38 | Core de áudio: escrever no disco entre os pedaços de uma lacuna longa e compensar o atraso do reamostrador da análise | T31 |
+| T39 | Remover as 6 dependências declaradas e não usadas; `actions/cache` com Node 24 | — |
 
 ### Divisão em lotes (aprovada pelo mantenedor em 2026-12-15; o lote 4 começa agora)
 
@@ -463,6 +467,78 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **T33:** os 7 testes do `stream_notice` só rodam com `macos-live` (fora do CI Linux); promover o módulo para a lib os levaria ao CI. Com o recuo, o `stalled_ms` das reconstruções ociosas chega a 30.000.
 - **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
 - **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
+
+### Lote 8 (aprovado pelo mantenedor em 2026-12-21): segurança de dependências e pendências dos lotes 6 e 7
+
+**Triagem do Dependabot (12 alertas abertos, 3 crates, mesmas versões na `main` e no branch):**
+
+| Crate (lock) | Alertas | Decisão do mantenedor (2026-12-21) |
+|---|---|---|
+| `zip` 8.6.0 | #3 crítico, #4, #6, #7 altos, #5 moderado (`Cargo.lock`); #8–#12 repetem no `Cargo.toml` do converter | **Rota D: dispensar.** O `docx-rs` 0.4.22 (a última) exige `zip ^8.6.0`, então 9.x não entra por upgrade. Todos os avisos são de **leitura/extração** de ZIP (ZIP64, symlinks, AES, *zip cloaking*); o `docx-rs` só usa `ZipWriter` no `pack`, e o único `ZipArchive` do repositório está nos testes, sobre o DOCX gerado por nós. Reavaliar quando o `docx-rs` publicar uma versão com `zip` 9. Sem T36. |
+| `serde_yml` 0.0.12 / `libyml` 0.0.5 | #2 moderado, #1 alto: *unsound* e sem manutenção, sem versão corrigida | **Trocar por `serde-saphyr` 3.1.0** (T35). Desvio da RFC 07 §1 (linha do "Parser YAML"), a registrar no fechamento. |
+
+| Tarefa | Área | Por quê junto |
+|---|---|---|
+| **T35** | `kage-mod-converter` (`markdown.rs`, `Cargo.toml`), `kage-mod-summarizer` (`templates.rs`, `Cargo.toml`), `Cargo.lock` | Áreas disjuntas: módulos de documento (T35), CLI + STT (T37), core de áudio (T38), manifestos e CI (T39). Conflitos só mecânicos: `Cargo.lock` (T35 e T39) e `lib.rs` (adição) |
+| **T37** | `kage-core-cli` (`record.rs`, `record/stream_notice.rs`, `lib.rs`, `main.rs` só o comentário, `speech_text.rs`, `examples/live_probe.rs`), `kage-core-stt` (`sequential.rs`, `lib.rs`, módulo novo) | |
+| **T38** | `kage-core-audio` (`ingest.rs`, `dsp.rs`) | |
+| **T39** | `Cargo.toml` de `kage-mod-scheduler`, `kage-mod-voice-studio`, `kage-mod-dictation`, `kage-mod-mcp`; `.github/workflows/ci.yml`; `Cargo.lock` | |
+
+**Ordem de integração:** T38 (revisor independente), T37, T39, T35. **Fora do lote:** o `build.rs` do `kage-core-cli` com `-rpath /usr/lib/swift` (continua modificado e não commitado na árvore do mantenedor; decisão pendente sobre cobrir também os binários de teste do `macos-live`). Corrigido no orquestrador antes do lote: `fix(storage)` do fsync do diretório quando o destino do FLAC não tem pai (`f0c3630`, com teste).
+
+### T35: Trocar o parser YAML por `serde-saphyr` · Marco 2 (segurança de dependências)
+
+- **Status:** 🔵 em andamento · **Lote 8** · **Depende de:** nada.
+- **Área:** `crates/modules/kage-mod-converter/src/markdown.rs` e `Cargo.toml`; `crates/modules/kage-mod-summarizer/src/templates.rs` e `Cargo.toml`; `Cargo.lock` (só pelo cargo).
+- **Exceções:** os testes dessas duas crates. Nenhum outro arquivo.
+- **Dependência aprovada pelo mantenedor:** `serde-saphyr = "=3.1.0"` (versão exata, sem outras dependências novas diretas; as transitivas dela entram pelo lock). Pode ser preciso ajustar `default-features` (só desserialização). O `rust-version` dela é 1.89 e o toolchain é 1.100.
+- **Ler:** `markdown.rs` (`split_frontmatter`, `yaml_value_to_json`, os testes de frontmatter), `templates.rs` (a leitura do frontmatter dos templates), a documentação do `serde-saphyr` (em especial as opções/orçamento contra alias e aninhamento excessivos), alertas Dependabot #1 e #2 em `tarefas.md` (Lote 8).
+- **Critérios de aceite:**
+  1. `serde_yml` e `libyml` somem do `Cargo.lock` (`cargo tree --workspace --locked -i serde_yml` e `-i libyml` falham com "did not match any packages").
+  2. **Comportamento preservado:** os testes de frontmatter existentes passam sem enfraquecer; YAML inválido continua virando frontmatter vazio; chaves que não são texto continuam ignoradas; tags (`!!str`, `!custom`) continuam virando o valor sem a tag; número, booleano, nulo, lista e mapa aninhado convertem como antes.
+  3. **Entrada hostil não derruba nem trava:** testes (nome citado no relatório) com aninhamento muito profundo, expansão de alias exponencial (*billion laughs*), escalar de vários MiB, chaves duplicadas e bytes inválidos: nenhum pânico, resposta em tempo limitado (use os limites do `serde-saphyr`; se o padrão for frouxo, configure-os) e o resultado é frontmatter vazio ou o valor truncado, nunca memória sem teto.
+  4. O summarizer lê o frontmatter dos templates com o mesmo resultado de antes (testes existentes de `templates.rs` verdes).
+  5. Sem `unsafe` novo, sem `#[allow]` para calar o clippy.
+- **Fora do escopo:** outros parsers de YAML do repositório (não há), mudar o contrato público do `DocumentIr` ou dos templates, qualquer outra dependência.
+
+### T37: Pendências da CLI e do STT (lotes 6 e 7) · Marco 1
+
+- **Status:** 🔵 em andamento · **Lote 8** · **Depende de:** T32 e T33 integradas.
+- **Área:** `crates/core/kage-core-cli/src/` (`record.rs`, `record/stream_notice.rs` e o destino novo dele, `lib.rs`, `speech_text.rs`, `main.rs` **só o comentário** de `Command::needs_tcc`) e `examples/live_probe.rs`; `crates/core/kage-core-stt/src/` (`sequential.rs`, `lib.rs`, um módulo novo para o `has_speech`).
+- **Exceções:** os testes dessas crates. **Não** mexa no `build.rs` da `kage-core-cli` (modificação do mantenedor, fora do lote).
+- **Ler:** as pendências T32, T33 e T34 do "Lote 7" acima; `speech_text.rs`; `stream_notice.rs` e como `record.rs` e o `live_probe.rs` o incluem (`mod` e `#[path]`); `SequentialStats` e o ponto onde `finals` é incrementado em `sequential.rs`; o comentário de `needs_tcc` e o `speech status`.
+- **Critérios de aceite:**
+  1. **`stream_notice` na lib:** o módulo passa a fazer parte da biblioteca `kage_core_cli` (público o bastante para o exemplo), o `live_probe.rs` o usa pela lib e perde o `#[path]`. Os 7 testes dele rodam **sem a feature `macos-live`** (`cargo test -p kage-core-cli --lib stream_notice`), logo no CI Linux. O comportamento do `record` não muda.
+  2. **Comentário de `needs_tcc`** descreve o que o código faz hoje: `speech status` pede a permissão quando ela está `NotDetermined`, e só consulta com `--no-prompt` (ver T34 e o teste de `needs_tcc` em `main.rs`). Nenhuma mudança de lógica.
+  3. **`SequentialStats.finals` só conta finais com fala.** O `has_speech` sobe para a `kage-core-stt` (módulo próprio, por exemplo `speech_text`), e a CLI o reexporta (`pub use`) para que `kage_core_cli::speech_text::has_speech` continue valendo. Teste com o motor falso emitindo `"."`, `"[BLANK_AUDIO]"` e um texto real: `finals == 1`; `submitted` e `timeouts` não mudam; os finais continuam sendo repassados como antes (o filtro de saída é da CLI).
+  4. Os testes do `has_speech` vão junto para a crate nova do módulo, sem perder nenhum caso.
+- **Fora do escopo:** um marcador entre texto real (continua no texto); mexer na lógica do `SequentialRecognizer`; o `build.rs`.
+
+### T38: Lacunas longas e atraso do reamostrador no `ingest.rs` · Marco 0 (robustez)
+
+- **Status:** 🔵 em andamento · **Lote 8** · **Depende de:** T31 integrada. **Revisor independente obrigatório** (core de áudio).
+- **Área:** `crates/core/kage-core-audio/src/ingest.rs` e `src/dsp.rs`.
+- **Exceções:** nenhuma. `recorder.rs`, a ponte Swift, a CLI e o bus não mudam.
+- **Ler:** a pendência "T31" do "Lote 7" acima; `fill_gap_before`, `push_silence`, `DiskPath`, `insert_alignment_silence`, `run`; `dsp.rs`; fichas da T24, T28 e T31; a API do reamostrador usado (`rubato`: o atraso de saída, `output_delay`).
+- **Critérios de aceite:**
+  1. **Lacuna longa em pedaços:** o silêncio de uma trilha que para e volta (ou que as duas param juntas) é escrito no `.wav.part` **entre os pedaços** (no máximo ~1 s de áudio por vez), em vez de ficar inteiro em `disk_out`/`analysis_out` até o próximo `push`. Teste com uma lacuna de dezenas de minutos de relógio sintético: o pico do buffer pendente (medido por um contador ou gancho de teste) fica limitado ao tamanho do pedaço, e o WAV final continua com a duração do relógio (±50 ms).
+  2. **Atraso do reamostrador da análise (~10 ms) compensado** com o `output_delay` do reamostrador: o `stream_ms` entregue ao sink não adianta nem atrasa por causa dele. Os testes de linha do tempo (`assert_timeline`) passam a exigir erro ≤ 5 ms na análise (hoje 10–15 ms), sem afrouxar o do WAV (0 ms a 48 kHz).
+  3. **Garantias anteriores intactas:** bloco no disco antes da análise (T24), sink lento não atrasa a gravação (T28), análise do mic espera no máximo `max_track_lead_ms` por uma trilha parada e invariante da linha do tempo (T31). Todos os testes existentes passam sem enfraquecer.
+  4. O relatório diz o que foi medido: pico de memória na lacuna longa antes e depois, e o erro de `stream_ms` antes e depois.
+- **Fora do escopo:** o caso de uma trilha que atrasa a entrega sem parar de capturar (desfazer exigiria descartar áudio); mudar o laço de disco síncrono; o watchdog da ponte.
+
+### T39: Dependências não usadas e `actions/cache` com Node 24 · Marco 1 (higiene)
+
+- **Status:** 🔵 em andamento · **Lote 8** · **Depende de:** nada.
+- **Área:** `Cargo.toml` de `kage-mod-scheduler`, `kage-mod-voice-studio`, `kage-mod-dictation` e `kage-mod-mcp`; `.github/workflows/ci.yml`; `Cargo.lock` (só pelo cargo).
+- **Exceções:** nenhuma.
+- **Ler:** a pendência "Manifestos" do "Onda 2: lote 4" acima; os `use` de cada uma dessas crates.
+- **Dependências a remover** (declaradas e não usadas; **confirme cada uma** com `grep` no `src/`, nos `tests/` e nos `examples/` antes de remover, e pare se alguma for usada): scheduler → `kage-core-storage` e `kage-mod-converter`; voice-studio → `kage-core-stt`; dictation → `kage-core-audio` e `kage-core-stt`; mcp → `kage-core-storage`.
+- **Critérios de aceite:**
+  1. As 6 linhas saem dos manifestos; `cargo build --workspace --locked` e a suíte completa passam; `./scripts/verify-boundaries.sh` verde.
+  2. O `Cargo.lock` muda só pelo que o cargo remove (nenhuma versão sobe).
+  3. As duas ocorrências de `actions/cache@v4` em `ci.yml` viram `actions/cache@v6` (o `action.yml` do tag `v6` declara `using: 'node24'`; conferido pelo orquestrador em 2026-12-21). Nada mais no workflow muda.
+- **Fora do escopo:** fixar ações por SHA; `.github/dependabot.yml`; atualizar qualquer outra dependência.
 
 ### T31: Linha do tempo da análise igual à do arquivo · Marco 1 (qualidade da transcrição)
 

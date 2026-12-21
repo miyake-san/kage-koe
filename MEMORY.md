@@ -77,7 +77,12 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 7 integrado e consolidado (âncora: tag `onda2-lote7-base` = `d84c5bf`). Nenhum lote 8 planejado. |
+| 🔵 T35 YAML → `serde-saphyr` | (a preencher ao disparar) | 2026-12-21 | Lote 8, aprovado pelo mantenedor. Âncora: tag `onda2-lote8-base` = `f0c3630`. |
+| 🔵 T37 CLI/STT (`stream_notice`, `finals`) | (a preencher) | 2026-12-21 | |
+| 🔵 T38 core de áudio (lacuna longa, atraso do reamostrador) | (a preencher) | 2026-12-21 | Revisor independente obrigatório. |
+| 🔵 T39 deps não usadas + `actions/cache@v6` | (a preencher) | 2026-12-21 | |
+
+**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado (rota D, só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saem na T35. **Fora do lote:** o `build.rs` (rpath Swift) segue modificado e não commitado.
 
 **Branches do lote 7 mantidas** (worktrees já removidos): `worktree-agent-a8b9b3c9d8a1e5b46` (T31 `e86a280`, `b7e32d0`), `worktree-agent-ad421f4c791590c7f` (T32 `9f93d4d`), `worktree-agent-a268dc92499e83de1` (T33 `8a61052`), `worktree-agent-a1baa94fca0e7bcff` (T34 `85d64d0`). Podem ser apagadas depois do push.
 
