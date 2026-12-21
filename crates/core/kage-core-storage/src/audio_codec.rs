@@ -200,8 +200,8 @@ pub fn convert_wav_to_flac(wav: &Path, flac: &Path) -> Result<FlacConversion, St
     };
     std::fs::rename(&tmp, flac)?;
     #[cfg(unix)]
-    if let Some(parent) = flac.parent() {
-        File::open(parent)?.sync_all()?;
+    if let Some(dir) = dir_to_sync(flac) {
+        File::open(dir)?.sync_all()?;
     }
     Ok(FlacConversion {
         frames: format.frames(),
@@ -209,6 +209,19 @@ pub fn convert_wav_to_flac(wav: &Path, flac: &Path) -> Result<FlacConversion, St
         channels: format.channels,
         wav_bytes: std::fs::metadata(wav)?.len(),
         flac_bytes,
+    })
+}
+
+/// Diretório a sincronizar depois do `rename` do `arquivo`. Um caminho relativo sem pasta
+/// (`audio.flac`) tem pai vazio, e `File::open("")` falha: nesse caso o diretório é o atual.
+#[cfg(unix)]
+fn dir_to_sync(arquivo: &Path) -> Option<&Path> {
+    arquivo.parent().map(|pai| {
+        if pai.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            pai
+        }
     })
 }
 
@@ -383,6 +396,22 @@ pub(crate) mod tests {
         // Verificação independente (o conversor já verificou internamente).
         verify_flac_matches_wav(&flac, &wav, read_wav_format(&wav).unwrap()).unwrap();
         assert!(wav.exists(), "apagar o WAV é decisão do chamador");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn syncs_the_current_directory_when_the_destination_has_no_parent() {
+        assert_eq!(dir_to_sync(Path::new("audio.flac")), Some(Path::new(".")));
+        assert_eq!(
+            dir_to_sync(Path::new("sessao/audio.flac")),
+            Some(Path::new("sessao"))
+        );
+        assert_eq!(dir_to_sync(Path::new("/")), None);
+        // O diretório devolvido para um caminho relativo simples precisa abrir de verdade.
+        File::open(dir_to_sync(Path::new("audio.flac")).unwrap())
+            .unwrap()
+            .sync_all()
+            .unwrap();
     }
 
     #[test]
