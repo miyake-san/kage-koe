@@ -466,7 +466,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T31: Linha do tempo da análise igual à do arquivo · Marco 1 (qualidade da transcrição)
 
-- **Status:** ⏳ hardware · **Lote 7** · **Depende de:** T28 integrada. · **Commits:** `e86a280` + `b7e32d0` (integrados em `8f08168` e `a9b5d24`). `T0` = 1º pacote de qualquer trilha; a trilha atrasada insere ela mesma o silêncio de alinhamento pelos seus dois reamostradores (o alinhador vira rede de segurança, com folga de 250 ms); orçamento da fila da análise por trilha. Teste (c) antigo: WAV de 20,5 s para 16 s (silêncio em dobro confirmado); o arquivo antigo também deslocava a trilha atrasada em −400 a −500 ms. Erro medido: 0 ms no WAV a 48 kHz, 10–15 ms no sink. Revisor: 1 bloqueante + 1 importante, corrigidos.
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-21** (sessão `ed28b5f0`, 90 s com pausa no vídeo): os `start_ms` do `SystemAudio` ao vivo e do Whisper sobre o arquivo batem (31.744, 41.760 e 51.776 ms exatos; o 1º difere 0,4 s, segmentação), e `audio_seconds` 90,013. Antes eram 8,96 s de diferença. · **Lote 7** · **Depende de:** T28 integrada. · **Commits:** `e86a280` + `b7e32d0` (integrados em `8f08168` e `a9b5d24`). `T0` = 1º pacote de qualquer trilha; a trilha atrasada insere ela mesma o silêncio de alinhamento pelos seus dois reamostradores (o alinhador vira rede de segurança, com folga de 250 ms); orçamento da fila da análise por trilha. Teste (c) antigo: WAV de 20,5 s para 16 s (silêncio em dobro confirmado); o arquivo antigo também deslocava a trilha atrasada em −400 a −500 ms. Erro medido: 0 ms no WAV a 48 kHz, 10–15 ms no sink. Revisor: 1 bloqueante + 1 importante, corrigidos.
 - **Área:** `crates/core/kage-core-audio/src/ingest.rs` e `crates/core/kage-core-audio/src/dsp.rs` (`DualTrackAligner`).
 - **Exceções:** nenhuma. `recorder.rs`, a ponte Swift, a CLI e o bus não mudam.
 - **Ler:** o achado "Linha do tempo da análise deslocada" acima; `ingest.rs` inteiro (`fill_gap_before`, `DiskPath`, `run`); `dsp.rs` (`DualTrackAligner`); fichas da T24 e da T28.
@@ -480,7 +480,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T32: Descartar finais sem texto falado · Marco 1
 
-- **Status:** ⏳ hardware · **Lote 7** · **Depende de:** nada. · **Commit:** `9f93d4d` (integrado em `167d82b`). `speech_text::has_speech` (tira marcadores em `[]`, `()`, `（）`, `【】` e exige um `is_alphanumeric`) usado no `record`, `transcribe`, `live` e `live_probe`; parciais sem fala também saem da legenda.
+- **Status:** ⏳ hardware (metade) · **Hardware 2026-12-21:** caminho ao vivo ok (6 finais, 4 segmentos, nenhum `"."`); o Whisper ainda gravou `"."` porque o `target/release/kage-core` era de 2026-12-18, anterior à T32: repetir com o release recompilado. · **Lote 7** · **Depende de:** nada. · **Commit:** `9f93d4d` (integrado em `167d82b`). `speech_text::has_speech` (tira marcadores em `[]`, `()`, `（）`, `【】` e exige um `is_alphanumeric`) usado no `record`, `transcribe`, `live` e `live_probe`; parciais sem fala também saem da legenda.
 - **Área:** `crates/core/kage-core-cli/src/` (`recording.rs`, `transcription.rs`, `transcribe.rs`, `live.rs`: só os filtros de texto vazio) e `examples/live_probe.rs`.
 - **Exceções:** nenhuma.
 - **Ler:** os filtros `!e.text.trim().is_empty()` desses arquivos; a pendência "marcadores do Whisper" do lote 6.
@@ -492,7 +492,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T33: Watchdog do áudio do sistema ocioso · Marco 0 (robustez)
 
-- **Status:** ⏳ hardware · **Lote 7** · **Depende de:** nada. · **Commit:** `8a61052` (integrado em `263609b`). Recuo 3, 6, 12, 24, até 30 s sem frames; `KAGE_TAP_WATCHDOG=off`; `record`/`live_probe` mostram o 1º `StreamRestarted` e depois "áudio do sistema ocioso: nada tocando" (`record/stream_notice.rs`, incluído pelo `live_probe` via `#[path]`). ABI sem mudança.
+- **Status:** ⏳ hardware (metade) · **Hardware 2026-12-21:** rodada A ok (uma linha `StreamRestarted` e uma "áudio do sistema ocioso", nada mais até o vídeo). Rodada B (`KAGE_TAP_WATCHDOG=off`) inconclusiva: o vídeo já tocava desde 0,57 s e a sessão terminou aos 42,5 s; repetir com 20 s de silêncio antes do play. · **Lote 7** · **Depende de:** nada. · **Commit:** `8a61052` (integrado em `263609b`). Recuo 3, 6, 12, 24, até 30 s sem frames; `KAGE_TAP_WATCHDOG=off`; `record`/`live_probe` mostram o 1º `StreamRestarted` e depois "áudio do sistema ocioso: nada tocando" (`record/stream_notice.rs`, incluído pelo `live_probe` via `#[path]`). ABI sem mudança.
 - **Área:** `native/macos-bridge/Sources/KageMacAudio/ProcessTapCapture.swift` (watchdog) e a exibição de `StreamRestarted` em `crates/core/kage-core-cli/src/record.rs` e `examples/live_probe.rs`.
 - **Exceções:** nenhuma. A ABI da ponte não muda.
 - **Ler:** `checkStreams`/`restartSystem` no Swift; o achado "Watchdog do tap ocioso" acima.
@@ -505,7 +505,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T34: `speech status` pede a permissão · Marco 1
 
-- **Status:** ⏳ hardware · **Lote 7** · **Depende de:** nada. · **Commit:** `85d64d0` (integrado em `b6a9069`). Trait `SpeechPlatform` com backend falso; `authorize_if_undetermined` compartilhado com o `ensure_speech_ready`; `--no-prompt` só consulta; no `--json` o aviso vai para o stderr.
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-21:** `--no-prompt` mostrou `NotDetermined` sem prompt (o binário recompilado tem identidade TCC nova); sem a flag, pediu e mostrou `Authorized` com os dois backends prontos; `--json` limpo. · **Lote 7** · **Depende de:** nada. · **Commit:** `85d64d0` (integrado em `b6a9069`). Trait `SpeechPlatform` com backend falso; `authorize_if_undetermined` compartilhado com o `ensure_speech_ready`; `--no-prompt` só consulta; no `--json` o aviso vai para o stderr.
 - **Área:** `crates/core/kage-core-cli/src/live.rs` (só o `speech status`) e o teste dele.
 - **Exceções:** nenhuma.
 - **Ler:** `speech_status`/`SpeechStatus` e `ensure_speech_ready` em `live.rs`; a linha §2p da tabela de hardware acima.
