@@ -480,7 +480,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T32: Descartar finais sem texto falado · Marco 1
 
-- **Status:** ⏳ hardware (metade) · **Hardware 2026-12-21:** caminho ao vivo ok (6 finais, 4 segmentos, nenhum `"."`); o Whisper ainda gravou `"."` porque o `target/release/kage-core` era de 2026-12-18, anterior à T32: repetir com o release recompilado. · **Lote 7** · **Depende de:** nada. · **Commit:** `9f93d4d` (integrado em `167d82b`). `speech_text::has_speech` (tira marcadores em `[]`, `()`, `（）`, `【】` e exige um `is_alphanumeric`) usado no `record`, `transcribe`, `live` e `live_probe`; parciais sem fala também saem da legenda.
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-21:** ao vivo (6 finais, 4 segmentos, nenhum `"."`) e pelo Whisper com o release recompilado (9 → 8 segmentos, o `"."` de 0–5 s sumiu; sessão `ed28b5f0`). · **Lote 7** · **Depende de:** nada. · **Commit:** `9f93d4d` (integrado em `167d82b`). `speech_text::has_speech` (tira marcadores em `[]`, `()`, `（）`, `【】` e exige um `is_alphanumeric`) usado no `record`, `transcribe`, `live` e `live_probe`; parciais sem fala também saem da legenda.
 - **Área:** `crates/core/kage-core-cli/src/` (`recording.rs`, `transcription.rs`, `transcribe.rs`, `live.rs`: só os filtros de texto vazio) e `examples/live_probe.rs`.
 - **Exceções:** nenhuma.
 - **Ler:** os filtros `!e.text.trim().is_empty()` desses arquivos; a pendência "marcadores do Whisper" do lote 6.
