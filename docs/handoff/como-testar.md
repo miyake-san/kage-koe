@@ -440,6 +440,24 @@ unset KAGE_TAP_WATCHDOG
 ```
 Compare A e B: a primeira frase do vídeo entrou no `transcript.txt` das duas? Se em B o áudio do sistema voltar sozinho quando o vídeo começa (tanto ou mais do início do vídeo quanto em A), a reconstrução ociosa é dispensável. Cole as duas saídas.
 
+### 2u. Lote 8: lacunas no `ingest.rs` e atraso do reamostrador (T38; pede microfone e áudio do sistema)
+
+A T38 é coberta por testes sintéticos (lacuna de 10 e 20 min em segundos, anéis cheios, trocas de taxa). O hardware só confirma que a gravação real não regrediu. Tudo na raiz do repositório, no mesmo terminal. Compile uma vez:
+```bash
+cargo build -p kage-core-cli --features macos-live
+```
+Grave 90 s como na §2t: fale no mic desde o começo, sem nada tocando nos primeiros ~10 s; aos ~10 s comece um vídeo com fala; aos ~50 s pause o vídeo por ~10 s e retome até o fim:
+```bash
+./target/debug/kage-core --json record --duration 90
+```
+Esperado: nenhuma linha "análise descartada", `audio_seconds` perto de 90, sessão `completed`, e os `start_ms` do `SystemAudio` ao vivo (`transcript.json`) iguais aos do Whisper sobre o arquivo como na T31 (31.744, 41.760 e 51.776 ms na sessão `ed28b5f0`), sem piora. O ganho de ~10–15 ms da análise não aparece na segmentação do Whisper: o que se confere é que nada piorou.
+
+Troca de taxa no meio da sessão (caminho do `flush` compensado). Com fone Bluetooth, aos ~20 s troque a saída de áudio (alto-falante para o fone, ou o inverso). Esta é a mesma situação do §4.0 do Marco 0 (troca de saída durante a captura); se o roteiro do §4.0 pedir mais do que isso, siga o dele:
+```bash
+./target/debug/kage-core record --duration 60 --lang pt-BR
+```
+Esperado: sessão `completed`, `transcript.txt` com a fala de antes e depois da troca e arquivo com cerca de 60 s (confira com `./target/debug/kage-core sessions`). Se algo falhar, cole a saída e o `metadata.json` da sessão.
+
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 
 Depois de uma sessão real de `record` (que gera `audio.flac` + `transcript.txt`), transcreva o `audio.flac` de novo com o `transcribe` e compare o resultado com o `transcript.txt` original. Use um workspace descartável e rode no **mesmo terminal**:

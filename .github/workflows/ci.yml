@@ -20,7 +20,7 @@
 # Quando o `actions/checkout` aceitar repositórios SHA-256, este passo pode voltar a ser a ação.
 #
 # Ações usadas (todas oficiais da organização `actions/`, fixadas na tag major):
-#   - actions/cache@v4
+#   - actions/cache@v6 (Node 24)
 # A toolchain Rust vem do `rustup` já instalado nos runners (sem ação de terceiros).
 name: CI
 

@@ -8,7 +8,13 @@
 
 ---
 
-## Estado atual (2026-12-20)
+## Estado atual (2026-12-21)
+
+- **Lote 8 integrado** (2026-12-21), checagens verdes na árvore final; detalhes na seção "Lote 8" de [`tarefas.md`](docs/handoff/tarefas.md):
+  - **T35:** `serde_yml`/`libyml` (Dependabot #1 e #2) trocados por `serde-saphyr =3.1.0`, com teto e orçamento contra YAML hostil. Alertas do `zip` (#3–#12) dispensados (rota D).
+  - **T37:** `stream_notice` na lib (testes no CI Linux), `has_speech` no STT, `SequentialStats.finals` só com fala. **T39:** 6 dependências não usadas fora; `actions/cache@v6`.
+  - **T38 ⏳ hardware** ([`como-testar.md` §2u](docs/handoff/como-testar.md)): lacuna longa em pedaços (588 MiB → 1,34 MiB em 20 min), atraso do reamostrador compensado (análise 10–15 ms → < 1 ms). Revisor independente em 2 rodadas: 1 importante (trilha deslocada com backlog no anel), corrigido e re-revisado.
+  - `fix(storage)` do fsync do diretório sem pai (`f0c3630`), revisado.
 
 - **Lote 7 (correções do hardware de 2026-12-18) integrado** (2026-12-20); todas ⏳ hardware, roteiro em [`como-testar.md` §2t](docs/handoff/como-testar.md):
   - **T31:** arquivo e análise na mesma linha do tempo a partir de `T0`; o silêncio em dobro de uma trilha que para e volta foi confirmado e corrigido. Revisor independente: 1 bloqueante e 1 importante, corrigidos antes da integração.
@@ -77,12 +83,11 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| 🔵 T35 YAML → `serde-saphyr` | (a preencher ao disparar) | 2026-12-21 | Lote 8, aprovado pelo mantenedor. Âncora: tag `onda2-lote8-base` = `f0c3630`. |
-| 🔵 T37 CLI/STT (`stream_notice`, `finals`) | (a preencher) | 2026-12-21 | |
-| 🔵 T38 core de áudio (lacuna longa, atraso do reamostrador) | (a preencher) | 2026-12-21 | Revisor independente obrigatório. |
-| 🔵 T39 deps não usadas + `actions/cache@v6` | (a preencher) | 2026-12-21 | |
+| (nenhuma) | | | Lote 8 integrado e consolidado (âncora: tag `onda2-lote8-base` = `f0c3630`). Nenhum lote 9 planejado. |
 
-**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado (rota D, só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saem na T35. **Fora do lote:** o `build.rs` (rpath Swift) segue modificado e não commitado.
+**Branches do lote 8 mantidas** (worktrees já removidos): `worktree-agent-abb7db90e25439113` (T38 `daab45f`, `682af73`), `worktree-agent-a4302eda6c473e2b0` (T37 `ae3a5d4`), `worktree-agent-a2466260073ed1bac` (T39 `7346cf9`), `worktree-agent-a0e2a811a278ed237` (T35 `eb402d4`). Podem ser apagadas depois do push.
+
+**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado no GitHub como `not_used` (rota D: só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saem do lock na T35, mas o alerta só fecha quando o branch chegar à `main`. **Fora do lote:** o `build.rs` (rpath Swift) segue modificado e não commitado na árvore do mantenedor.
 
 **Branches do lote 7 mantidas** (worktrees já removidos): `worktree-agent-a8b9b3c9d8a1e5b46` (T31 `e86a280`, `b7e32d0`), `worktree-agent-ad421f4c791590c7f` (T32 `9f93d4d`), `worktree-agent-a268dc92499e83de1` (T33 `8a61052`), `worktree-agent-a1baa94fca0e7bcff` (T34 `85d64d0`). Podem ser apagadas depois do push.
 
@@ -120,7 +125,8 @@
   - 1–3 da auditoria: `hud`, diarização em processo × worker, G2P do Kokoro (em [`validation-and-improvements.md`](docs/rfcs/validation-and-improvements.md) §5);
   - **onda 2:** decisões de lotes, `ArtifactHashStore`, `kage-mod-llm`, SHA do Whisper, RFC 08 §6 e pendências do lote 4 já tomadas em 2026-12-15 (ver [`tarefas.md`](docs/handoff/tarefas.md)). Para a T17 compilar o Whisper de verdade, o mantenedor precisa de `brew install cmake` (sem ele, a feature `whisper` fica desligada);
   - **lote 7 todo validado em hardware (2026-12-21)**; decisão futura: desligar por padrão a reconstrução do tap ocioso (ele volta sozinho);
-  - **depois:** consumidor das filas, `kage summarize`, motor de workflows (RFC 08), rpath do Swift nos testes `macos-live`, `actions/cache` com Node 24.
+  - **lote 8:** T38 ⏳ hardware (§2u: `record` de 90 s e a troca de saída com fone); decisão pendente sobre o `build.rs` (rpath do Swift: o diff cobre bins e examples, mas o problema registrado é o binário de teste do `macos-live`);
+  - **depois:** `kage summarize`, consumidor das filas, motor de workflows (RFC 08). Feitos no lote 8: `actions/cache` com Node 24 (confirma no CI após o push), `stream_notice` no CI Linux.
 - **Push / PR para `main`:** só com aprovação explícita.
 - **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa.
 
@@ -137,6 +143,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-21 | fix `f0c3630`; T38 `6c2bf6a`,`d08af45`; T37 `da62338`; T39 `cec2ebd`; T35 `f50596c` (lote 8 integrado e consolidado) | **Lote 8 da onda 2**, aprovado pelo mantenedor (D para o `zip`, `serde-saphyr` para o YAML). Triagem do Dependabot: 12 alertas em 3 crates; 10 do `zip` dispensados (só leitura/extração, `docx-rs` exige `zip ^8.6.0`), `serde_yml`/`libyml` trocados (T35). Pendências dos lotes 6 e 7 fechadas (T37, T38, T39). Revisor independente na T38 em 2 rodadas (1 importante corrigido). `fix(storage)` do fsync do diretório commitado por pedido do mantenedor. `build.rs` (rpath Swift) segue de fora. | Claude (orquestrador) |
 | 2026-12-21 | push `d84c5bf..1abb4c1`; (docs) | **Push do lote 7 aprovado.** Hardware (§2t): **T31 validada** (horários ao vivo do sistema iguais aos do arquivo; antes 8,96 s de diferença) e **T34 validada**. **T32 validada** (ao vivo e pelo Whisper com o release recompilado). T33 validada nas duas rodadas (o tap ocioso volta sozinho, sem reconstrução); T29 viu `en-US` por segmento no canal remoto. | Claude (orquestrador) |
 | 2026-12-20 | T32 `167d82b`, T34 `b6a9069`, T33 `263609b`, T31 `8f08168`,`a9b5d24` (lote 7 integrado e consolidado) | **Lote 7, correções do hardware de 2026-12-18**, aprovado pelo mantenedor: linha do tempo da análise e do arquivo (T31; silêncio em dobro confirmado pelo teste antigo: WAV 20,5 s para 16 s), finais sem fala (T32), watchdog do tap ocioso (T33), `speech status` pede permissão (T34). Revisor independente na T31: 1 bloqueante + 1 importante, corrigidos pelo subagente. Os worktrees passaram a nascer do merge do PR #1; passo 0 trocado para `git switch -C`. Push do `como-testar.md` aprovado e feito (`d84c5bf`). | Claude (orquestrador) |
 | 2026-12-18 | push `1c06611..2db8258`; (docs) | **Push do lote 6 aprovado; CI verde pela 1ª vez.** Hardware do mantenedor (§2o a §2r): T10, T17, T18, T22, T23 e T29 validadas; T20, T21 e T30 confirmadas pelo CI. Achados viram o lote 7 proposto: T31 (timestamps ao vivo da trilha atrasada, 8,96 s), T32 (final `"."`), T33 (watchdog do tap ocioso), T34 (`speech status` sem permissão). Gemini 503 no §2o (provedor). | Claude (orquestrador) |

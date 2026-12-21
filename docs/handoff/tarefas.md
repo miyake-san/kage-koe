@@ -484,11 +484,13 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 | **T38** | `kage-core-audio` (`ingest.rs`, `dsp.rs`) | |
 | **T39** | `Cargo.toml` de `kage-mod-scheduler`, `kage-mod-voice-studio`, `kage-mod-dictation`, `kage-mod-mcp`; `.github/workflows/ci.yml`; `Cargo.lock` | |
 
+**Lote 8 integrado (2026-12-21), nesta ordem:** T38 `6c2bf6a` + `d08af45`, T37 `da62338`, T39 `cec2ebd`, T35 `f50596c` (sem conflito; o `Cargo.lock` mesclou sozinho). **Dependabot:** alertas do `zip` (#3 a #12) dispensados no GitHub como `not_used`; #1 e #2 (`libyml`, `serde_yml`) saem da `main` quando o branch chegar nela. **Pendências do lote 6 e 7 que fecharam:** `stream_notice` no CI Linux, comentário de `needs_tcc`, `SequentialStats.finals`, silêncio de lacuna longa em memória, atraso do reamostrador da análise, 6 dependências não usadas, `actions/cache` com Node 24. **Continua aberto:** o rpath do Swift nos testes `macos-live` (`build.rs` do mantenedor), um marcador no meio de texto real (T32), uma trilha que atrasa a entrega sem parar de capturar (T31).
+
 **Ordem de integração:** T38 (revisor independente), T37, T39, T35. **Fora do lote:** o `build.rs` do `kage-core-cli` com `-rpath /usr/lib/swift` (continua modificado e não commitado na árvore do mantenedor; decisão pendente sobre cobrir também os binários de teste do `macos-live`). Corrigido no orquestrador antes do lote: `fix(storage)` do fsync do diretório quando o destino do FLAC não tem pai (`f0c3630`, com teste).
 
 ### T35: Trocar o parser YAML por `serde-saphyr` · Marco 2 (segurança de dependências)
 
-- **Status:** 🔵 em andamento · **Lote 8** · **Depende de:** nada.
+- **Status:** ✅ concluída · **Lote 8** · **Depende de:** nada. · **Commit:** `eb402d4` (integrado em `f50596c`). `serde_yml`, `libyml` e `anyhow` saem do lock; `serde-saphyr =3.1.0` (`default-features = false`, `deserialize`). Opções de compatibilidade: `strict_booleans`, `allow_numeric_underscores: false`, `leading_zero_numbers_as_strings`, `MergeKeyPolicy::AsOrdinary`, `NonFiniteFloatPolicy::PassThrough`; teto de 256 KiB e orçamento baixo (profundidade 24, 20 mil eventos/nós, 200 aliases). 13 testes hostis no converter e 4 no summarizer, cada um com limite de 10 s. Diferenças que restam (mais permissivas): tab no início da linha aceito; chave inteira no template do summarizer aceita; inteiro abaixo de `i64::MIN` vira float. `yaml_options()` e `MAX_FRONTMATTER_BYTES` estão duplicados nas duas crates.
 - **Área:** `crates/modules/kage-mod-converter/src/markdown.rs` e `Cargo.toml`; `crates/modules/kage-mod-summarizer/src/templates.rs` e `Cargo.toml`; `Cargo.lock` (só pelo cargo).
 - **Exceções:** os testes dessas duas crates. Nenhum outro arquivo.
 - **Dependência aprovada pelo mantenedor:** `serde-saphyr = "=3.1.0"` (versão exata, sem outras dependências novas diretas; as transitivas dela entram pelo lock). Pode ser preciso ajustar `default-features` (só desserialização). O `rust-version` dela é 1.89 e o toolchain é 1.100.
@@ -503,7 +505,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T37: Pendências da CLI e do STT (lotes 6 e 7) · Marco 1
 
-- **Status:** 🔵 em andamento · **Lote 8** · **Depende de:** T32 e T33 integradas.
+- **Status:** ✅ concluída · **Lote 8** · **Depende de:** T32 e T33 integradas. · **Commit:** `ae3a5d4` (integrado em `da62338`). `stream_notice` virou módulo da lib (os 7 testes rodam sem `macos-live`, logo no CI Linux); `has_speech` em `kage_core_stt::speech_text`, reexportado pela CLI; `SequentialStats.finals` só conta finais com fala (`finals_without_speech_are_forwarded_but_not_counted`); comentário de `needs_tcc` corrigido. O teste `a_punctuation_only_final_is_not_a_phrase` (`recording.rs`) passou de `finals == 2` para `1` (o `2` era a pendência da T32).
 - **Área:** `crates/core/kage-core-cli/src/` (`record.rs`, `record/stream_notice.rs` e o destino novo dele, `lib.rs`, `speech_text.rs`, `main.rs` **só o comentário** de `Command::needs_tcc`) e `examples/live_probe.rs`; `crates/core/kage-core-stt/src/` (`sequential.rs`, `lib.rs`, um módulo novo para o `has_speech`).
 - **Exceções:** os testes dessas crates. **Não** mexa no `build.rs` da `kage-core-cli` (modificação do mantenedor, fora do lote).
 - **Ler:** as pendências T32, T33 e T34 do "Lote 7" acima; `speech_text.rs`; `stream_notice.rs` e como `record.rs` e o `live_probe.rs` o incluem (`mod` e `#[path]`); `SequentialStats` e o ponto onde `finals` é incrementado em `sequential.rs`; o comentário de `needs_tcc` e o `speech status`.
@@ -516,7 +518,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T38: Lacunas longas e atraso do reamostrador no `ingest.rs` · Marco 0 (robustez)
 
-- **Status:** 🔵 em andamento · **Lote 8** · **Depende de:** T31 integrada. **Revisor independente obrigatório** (core de áudio).
+- **Status:** ⏳ hardware (roteiro [`como-testar.md` §2u](como-testar.md)) · **Lote 8** · **Depende de:** T31 integrada. · **Commits:** `daab45f` + `682af73` (integrados em `6c2bf6a` e `d08af45`). Lacuna de 20 min: pico de memória pendente de 588 MiB para 1,34 MiB; erro do `stream_ms` da análise de 10–15 ms para menos de 1 ms; WAV a 44,1 kHz de 11,7 ms para 0. **Revisor independente (2 rodadas):** a 1ª achou 1 importante (o alinhamento no meio da lacuna punha silêncio numa trilha com pacotes ainda no anel, deslocando-a: WAV 6.000 ms contra 4.500) e 3 menores; o subagente refez a lacuna como "dívida" paga em pedaços, intercalada com a outra trilha, e a 2ª rodada (probes A/B/C e fuzz de 300 cenários, sem falha nem travamento) liberou. Compensou também o reamostrador do disco e acrescentou o atalho de silêncio na FFT (`process_silence`, igual bit a bit). **Fica registrado:** com a fila padrão da análise (5 s por trilha), uma lacuna muito longa enche o orçamento e o resto é descartado e contado em `analysis_dropped_ms`; a trilha com dívida não drena o próprio anel enquanto paga (lacuna próxima de 30 min com disco lento pode estourar o anel); com `max_track_lead_ms` menor que 250 ms o caminho `stuck` poderia reintroduzir o deslocamento (não reproduzido); a doc do módulo diz "~1 MiB" de pico, mas com backlog no anel da outra trilha o pico chega a ~5 s por trilha.
 - **Área:** `crates/core/kage-core-audio/src/ingest.rs` e `src/dsp.rs`.
 - **Exceções:** nenhuma. `recorder.rs`, a ponte Swift, a CLI e o bus não mudam.
 - **Ler:** a pendência "T31" do "Lote 7" acima; `fill_gap_before`, `push_silence`, `DiskPath`, `insert_alignment_silence`, `run`; `dsp.rs`; fichas da T24, T28 e T31; a API do reamostrador usado (`rubato`: o atraso de saída, `output_delay`).
@@ -529,7 +531,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T39: Dependências não usadas e `actions/cache` com Node 24 · Marco 1 (higiene)
 
-- **Status:** 🔵 em andamento · **Lote 8** · **Depende de:** nada.
+- **Status:** ✅ concluída (o `actions/cache@v6` só se confirma no CI, depois do push) · **Lote 8** · **Depende de:** nada. · **Commit:** `7346cf9` (integrado em `cec2ebd`). As 6 linhas saíram (confirmadas por `grep`; sobram só comentários `//!`), `Cargo.lock` com −6 linhas e nenhuma versão subindo; as 2 ocorrências de `actions/cache` viraram `@v6` e o comentário do cabeçalho do `ci.yml` foi ajustado no fechamento.
 - **Área:** `Cargo.toml` de `kage-mod-scheduler`, `kage-mod-voice-studio`, `kage-mod-dictation` e `kage-mod-mcp`; `.github/workflows/ci.yml`; `Cargo.lock` (só pelo cargo).
 - **Exceções:** nenhuma.
 - **Ler:** a pendência "Manifestos" do "Onda 2: lote 4" acima; os `use` de cada uma dessas crates.
