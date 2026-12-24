@@ -52,7 +52,7 @@
   - **T13** — emissor Typst + DOCX com texto sempre escapado (revisor: sem fuga; 4 ajustes) e o binário **`kage convert`** (`apps/cli`). Benchmark do PDF: mediana 20,6 ms.
   - **T20 ⏳** — CI (`.github/workflows/ci.yml`, jobs linux e macOS) e 3 diagramas Mermaid; o CI só roda depois do push.
 
-- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `a9b5d24` (T31) · **`origin`:** `d84c5bf` (docs, 2026-12-18); lote 7 no `origin` (`1abb4c1`, 2026-12-21). A `main` do `origin` tem o merge do PR #1 (`6f5082a`, árvore igual à `2db8258`). Push só com nova aprovação explícita.
+- **Branch:** `miyake-san/onda2-lote9` (local, criada da `origin/main` em 2026-12-24). A `main` tem os lotes 6 a 8 pelo merge do PR #3 (`36a0ba0`); a branch `miyake-san/chore-rust-workspace-setup` foi apagada no `origin`. O passo 0 dos subagentes passa a usar `miyake-san/onda2-lote9`. Push só com nova aprovação explícita.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
   - **T04 motor PDF Typst** — `kage-mod-converter/src/pdf/`: `KageTypstWorld` com FS virtual em memória (sem disco real, sem rede), fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1) embutidas, `render_pdf` determinístico, `typst =0.15.1`. Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms. Sandbox auditada por revisor: 37 documentos hostis, nenhum escapa. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de 65.535 `FileId`, cache do `comemo`): rodar em worker com timeout (T21).
   - **T08 scheduler** — `kage-mod-scheduler`: cron (croner + chrono-tz, DST testado), catch-up coalescido, lock `fs2`, plano incremental por SHA-256 (`ArtifactHashStore` em memória), destino `LocalFolder` atômico com nomes sanitizados. Sem loop nem SQLite.
@@ -83,7 +83,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 8 integrado e consolidado (âncora: tag `onda2-lote8-base` = `f0c3630`). Nenhum lote 9 planejado. |
+| (nenhuma) | | | Lote 8 integrado e consolidado (âncora: tag `onda2-lote8-base` = `f0c3630`). Lote 9 (T40, T41, T42) com fichas escritas; o despacho aguarda o "pode seguir". |
 
 **Branches do lote 8 mantidas** (worktrees já removidos): `worktree-agent-abb7db90e25439113` (T38 `daab45f`, `682af73`), `worktree-agent-a4302eda6c473e2b0` (T37 `ae3a5d4`), `worktree-agent-a2466260073ed1bac` (T39 `7346cf9`), `worktree-agent-a0e2a811a278ed237` (T35 `eb402d4`). Podem ser apagadas depois do push.
 
@@ -114,7 +114,7 @@
 ## Aguardando o mantenedor (agentes não fazem)
 
 - **Testes em hardware/TCC** (mic, áudio do sistema, fala): o mantenedor roda e cola a saída. Pendentes:
-  - **troca de saída de áudio durante a captura (§4.0):** é o que falta para fechar o Marco 0;
+  - **troca de saída de áudio durante a captura (§4.0):** é o que falta para fechar o Marco 0; as duas sessões de 2026-12-24 não valeram, porque não havia áudio do sistema tocando na troca;
   - **T16, bleed gate** ([`como-testar.md` §2n](docs/handoff/como-testar.md)): sem fone, com vídeo tocando; calibra o `--bleed-ratio`. Melhor depois da T31 (hoje o gate ao vivo compara janelas deslocadas quando o sistema começa atrasado);
   - **T15, LLM real** (opcional, [`como-testar.md` §2o](docs/handoff/como-testar.md)): o 1º teste deu 503 do Gemini; repetir;
   - **T29:** ver um segmento `en-US` no canal remoto (`record --lang-remote en-US` com fala em inglês tocando);
@@ -143,6 +143,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-24 | merge `36a0ba0` (PR #3); (docs) | **Lotes 6 a 8 na `main`**, alertas #1 e #2 do Dependabot fechados, `build.rs` com rpath em bins e examples (`e8e8cb3`). Hardware: VAD de energia para de detectar com som contínuo (T41), sem aviso quando o sistema zera (T42), troca de entrada ignorada (T40). **Decisão do mantenedor:** gravar a entrada e a saída padrão do sistema, headset incluído. | Claude (orquestrador) |
 | 2026-12-21 | fix `f0c3630`; T38 `6c2bf6a`,`d08af45`; T37 `da62338`; T39 `cec2ebd`; T35 `f50596c` (lote 8 integrado e consolidado) | **Lote 8 da onda 2**, aprovado pelo mantenedor (D para o `zip`, `serde-saphyr` para o YAML). Triagem do Dependabot: 12 alertas em 3 crates; 10 do `zip` dispensados (só leitura/extração, `docx-rs` exige `zip ^8.6.0`), `serde_yml`/`libyml` trocados (T35). Pendências dos lotes 6 e 7 fechadas (T37, T38, T39). Revisor independente na T38 em 2 rodadas (1 importante corrigido). `fix(storage)` do fsync do diretório commitado por pedido do mantenedor. `build.rs` (rpath Swift) segue de fora. | Claude (orquestrador) |
 | 2026-12-21 | push `d84c5bf..1abb4c1`; (docs) | **Push do lote 7 aprovado.** Hardware (§2t): **T31 validada** (horários ao vivo do sistema iguais aos do arquivo; antes 8,96 s de diferença) e **T34 validada**. **T32 validada** (ao vivo e pelo Whisper com o release recompilado). T33 validada nas duas rodadas (o tap ocioso volta sozinho, sem reconstrução); T29 viu `en-US` por segmento no canal remoto. | Claude (orquestrador) |
 | 2026-12-20 | T32 `167d82b`, T34 `b6a9069`, T33 `263609b`, T31 `8f08168`,`a9b5d24` (lote 7 integrado e consolidado) | **Lote 7, correções do hardware de 2026-12-18**, aprovado pelo mantenedor: linha do tempo da análise e do arquivo (T31; silêncio em dobro confirmado pelo teste antigo: WAV 20,5 s para 16 s), finais sem fala (T32), watchdog do tap ocioso (T33), `speech status` pede permissão (T34). Revisor independente na T31: 1 bloqueante + 1 importante, corrigidos pelo subagente. Os worktrees passaram a nascer do merge do PR #1; passo 0 trocado para `git switch -C`. Push do `como-testar.md` aprovado e feito (`d84c5bf`). | Claude (orquestrador) |
