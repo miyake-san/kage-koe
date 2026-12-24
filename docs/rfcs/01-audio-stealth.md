@@ -209,6 +209,8 @@ sequenceDiagram
 
 #### 3.1.2 Fluxo Independente do Microfone (`AudioChannelSource::LocalMic`)
 
+> **Decisão de 2026-12-24 (RFC 07 §6.1.2):** o padrão passa a ser o dispositivo de entrada padrão do sistema, headset incluído. O item 1 abaixo continua explicando por que os streams são separados, mas preservar o A2DP deixa de ser o comportamento padrão.
+
 O microfone **NÃO** é inserido dentro do mesmo Aggregate Device do Process Tap. Ele roda em um stream independente (`AVAudioEngine.inputNode` ou `AudioUnit` HAL / `cpal` CoreAudio) pelos seguintes motivos arquiteturais:
 1. **Preservação de Qualidade Bluetooth (A2DP vs. HFP/SCO):** Se o usuário ouve a reunião em fones Bluetooth (A2DP 48 kHz) e usa o microfone do MacBook ou USB, incluir ambos em um único Aggregate Device ou ativar `VoiceProcessingIO` força ou desalinha taxas de amostragem. Em streams independentes, o Process Tap captura saída A2DP em 48 kHz limpos enquanto o mic captura em 48 kHz limpos.
 2. **Separação Física Exata de Canais:** `LocalMic` e `SystemAudio` chegam com `AudioChannelSource` distinto para diarização física determinística ("Você" vs "Participantes Remotos") e gravação dual-track sem cancelamento destrutivo.

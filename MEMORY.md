@@ -8,7 +8,10 @@
 
 ---
 
-## Estado atual (2026-12-21)
+## Estado atual (2026-12-24)
+
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md): lotes 10 a 13 (T43–T51), propostos e ainda não abertos. Decisão que bloqueia: a janela do HUD (T48/T50).
+- **Lote 9 em andamento** (T40–T42): ver "Em andamento".
 
 - **Lote 8 integrado** (2026-12-21), checagens verdes na árvore final; detalhes na seção "Lote 8" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T35:** `serde_yml`/`libyml` (Dependabot #1 e #2) trocados por `serde-saphyr =3.1.0`, com teto e orçamento contra YAML hostil. Alertas do `zip` (#3–#12) dispensados (rota D).
@@ -69,7 +72,7 @@
   - **T12 RFC 08 — Workflows** — `docs/rfcs/08-workflows.md` (gatilhos + passos encadeados via `pipeline_jobs`), lida pela T08 (lote 3).
 - **Marco 0, fatia 4, quase pronta.** (O que já estava validado em hardware: captura dual-track à prova de crash → FLAC, Silero v5, Apple Speech ao vivo 14/14, `record`/`doctor`, `transcribe`, `models download`, Keychain.)
 - **Marco 0 fechado em 2026-12-24** (critérios em [DoD §5](docs/handoff/definition-of-done.md#5-dod-do-marco-0-status)): o último item, a troca de saída durante a captura (§4.0), passou na sessão `5680cb95`.
-- **Marco 2 e 3:** blocos de base prontos (ver [handoff §1](docs/handoff/marcos-0-4.md)). A **onda 2** (T13–T22) tem os critérios ainda por detalhar e a divisão em lotes aguarda a aprovação do mantenedor (em [`tarefas.md`](docs/handoff/tarefas.md), "Próximo").
+- **Marco 2 e 3:** blocos de base prontos (ver [handoff §1](docs/handoff/marcos-0-4.md)). O que falta neles vem depois do app.
 
 ## Por onde começar
 
@@ -125,7 +128,7 @@
   - 1–3 da auditoria: `hud`, diarização em processo × worker, G2P do Kokoro (em [`validation-and-improvements.md`](docs/rfcs/validation-and-improvements.md) §5);
   - **onda 2:** decisões de lotes, `ArtifactHashStore`, `kage-mod-llm`, SHA do Whisper, RFC 08 §6 e pendências do lote 4 já tomadas em 2026-12-15 (ver [`tarefas.md`](docs/handoff/tarefas.md)). Para a T17 compilar o Whisper de verdade, o mantenedor precisa de `brew install cmake` (sem ele, a feature `whisper` fica desligada);
   - **lote 7 todo validado em hardware (2026-12-21)**; decisão futura: desligar por padrão a reconstrução do tap ocioso (ele volta sozinho);
-  - **lote 8:** T38 ⏳ hardware (§2u: `record` de 90 s e a troca de saída com fone); decisão pendente sobre o `build.rs` (rpath do Swift: o diff cobre bins e examples, mas o problema registrado é o binário de teste do `macos-live`);
+  - **lote 8:** T38 ⏳ hardware (§2u: falta o `record` de 90 s). O `build.rs` (rpath do Swift) cobre bins e examples; o binário de **teste** do `macos-live` continua sem rpath;
   - **depois:** `kage summarize`, consumidor das filas, motor de workflows (RFC 08). Feitos no lote 8: `actions/cache` com Node 24 (confirma no CI após o push), `stream_notice` no CI Linux.
 - **Push / PR para `main`:** só com aprovação explícita.
 - **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa.

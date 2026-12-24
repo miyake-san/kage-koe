@@ -25,8 +25,8 @@
 
 **1º passo (o que falta):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status).
 1. **Troca de saída em hardware (§4.0):** ✅ validada em 2026-12-24 (sessão `5680cb95`). **O Marco 0 está fechado.**
-2. **T10 em hardware:** comparar o `SpeechAnalyzer` com o `SFSpeechRecognizer` no `live_probe` ([`como-testar.md` §2j](como-testar.md)).
-3. **Onda 2 (aberta em 2026-12-15):** os **lotes 4, 5 e 6 estão integrados** (T13–T30). Falta validar em hardware: Whisper real (T17/T23, [`como-testar.md` §2r](como-testar.md)), bleed gate (T16, §2n), Apple Speech e idioma por segmento (T22/T29, §2p) e retranscrição (T18, §2q); e conferir o CI depois do push (§2l, que também é o 1º teste do checkout SHA-256 da T30 e do código só-Linux da T21). Os **lotes 7 (validado em hardware em 2026-12-21) e 8** (segurança de dependências e pendências; T38 ⏳ hardware, [`como-testar.md` §2u](como-testar.md)) também estão integrados. Não há lote 9 planejado: o próximo passo é escolher entre `kage summarize`, consumidor das filas e o motor de workflows (RFC 08).
+2. **Onda 2:** os lotes 4 a 8 estão na `main` (PR #3) e o **lote 9** (T40–T42) está em andamento; ver [`tarefas.md`](tarefas.md). Falta em hardware o bleed gate (T16, [`como-testar.md` §2n](como-testar.md)) e o `record` de 90 s da T38 (§2u).
+3. **Próximo: finalizar o app.** O que existe, o que falta, a ordem dos lotes e as decisões necessárias estão em [`plano-app.md`](plano-app.md). `kage summarize`, o consumidor das filas e o motor de workflows (RFC 08) vêm depois.
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
 - **Como o `record` foi montado** (para reaproveitar no `transcribe` e no app do Marco 1):
@@ -90,7 +90,7 @@ Leitura mínima, nesta ordem:
 | Marco | Status | Observação |
 |---|---|---|
 | **0** — Core headless | ✅ **fechado em 2026-12-24** | Último item: troca de saída durante a captura (§4.0), alto-falante ↔ fone, sessão `5680cb95` |
-| **1** — App stealth macOS | ⚪ Não iniciado | Marco 0 completo: pode começar |
+| **1** — App stealth macOS | 🟡 **planejado** | A fatia 3 (Speech e worker do Whisper) já existe pela CLI; faltam assinatura, casca e interface. Plano: [`plano-app.md`](plano-app.md) |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | 🟡 **blocos de base prontos** | Onda 1 integrou: router resiliente (T05), storage v2 + filas (T06), cofre (T11), summarizer (T07), conversor HTML/TXT/SRT/VTT/PDF (T03/T04), scheduler (T08). Onda 2 (lotes 4 e 5) ligou: emissor IR → Typst, DOCX, `kage convert` com PDF isolado, filas em SQLite com fencing, clientes LLM BYOK e resumo persistido. Faltam o consumidor das filas, `kage summarize` e o motor de workflows |
 | **3** — Calendários + Windows/Linux + Diarização | 🟡 **fatia 1 parcial** | T09 trouxe RRULE/fusos/links/dedup/`.ics` local; faltam OAuth, CalDAV, EventKit, cache SQLite e `MeetingAutomationEngine` |
 | **4** — Voice Studio + Ditado + MCP + Criptografia | ⚪ Não iniciado | Depende dos Marcos 2–3 |
@@ -314,6 +314,8 @@ cargo run -p kage-core-cli --bin kage-core -- --help
 
 ## 5. Marco 1 — App Stealth macOS + Apple Speech + Whisper Worker + TCC
 
+> **Plano de execução:** [`plano-app.md`](plano-app.md) (tarefas T43–T51, decisões e riscos). A tabela abaixo é o recorte da RFC; a fatia 3 já foi quase toda entregue nos lotes 3 a 6.
+
 **Objetivo:** `KageKoe.app` stealth com assinatura persistente (TCC preservado entre builds), Apple Speech completo e `kage-worker-stt` isolado para Whisper.
 **RFCs:** [01 §3.4, §3.5.4.B](../rfcs/01-audio-stealth.md) · [02 §3–§4](../rfcs/02-stt-diarization-router.md) · [06 §3, §4](../rfcs/06-build-packaging-security.md) · **ADRs:** 0002, 0003, 0006
 
@@ -415,11 +417,11 @@ launchctl print "gui/$(id -u)/dev.miyake.kagekoe.exporter"
 - [ ] **RFC 07 → `Accepted`:** só falta `docs/architecture/diagrams/` (diagramas editáveis do DAG, do ER e do fluxo de captura).
 - [x] ~~Errata da RFC 07~~ (mantenedor, `dd95e5a`) e itens automáticos da auditoria (`4afe27c`, `b4ce32f` + docs). O que resta está na **§6 de [`validation-and-improvements.md`](../rfcs/validation-and-improvements.md)**: checagem de `Float32` no tap (precisa de hardware), `ResilientRouter::execute` + streaming, scripts de codesign/instalação (precisam ser executados pelo mantenedor) e diagramas.
 - [ ] **Decisões em aberto da auditoria (§5):** 1) janela `hud` (`tauri-nspanel` × `NSPanel` nativo, Marco 1); 2) diarização em processo × worker (Marco 3); 3) G2P do Kokoro sem GPLv3 (Marco 4); **4) identidade TCC das CLIs (bloqueia o `__info_plist` da fatia 4)**; 5) banner nas RFCs 01–06 × reescrita (banner aplicado como interino).
-- [ ] **PR para `main`:** a branch está publicada e a captura foi validada em hardware; o PR pode ser aberto agora ou ao final do Marco 0.
+- [x] ~~PR para `main`~~: PRs #1 e #3 integrados.
 - [x] ~~Remover `tracing`/`authors`/`repository` do workspace~~ (feito em `d308d34`). Ainda restam dependências não usadas nos stubs `kage-mod-*` (avisos do cargo).
-- [ ] `brew install just` na máquina (os scripts também funcionam direto).
-- [ ] CI mínimo antecipado (Linux: `cargo test --workspace` + `verify-boundaries` sem Swift); não precisa esperar o Marco 3.
-- [ ] Logs estruturados (`tracing`) com redação de segredos em `AppRuntimeDirs.logs_dir`, antes do Marco 1.
+- [x] ~~`brew install just` na máquina~~ (instalado).
+- [x] ~~CI mínimo antecipado~~ (T20 e T30: jobs Linux e macOS).
+- [x] ~~Logs estruturados com redação de segredos~~ (T19).
 
 ## 10. Ao terminar uma fatia
 
