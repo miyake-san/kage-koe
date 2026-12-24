@@ -1,7 +1,7 @@
 //! `AudioIngestWorker`: o consumidor (não-RT) dos anéis SPSC.
 //!
-//! Para cada pacote: watchdog TCC → downmix mono → reamostragem para o disco (taxa nativa,
-//! 48 kHz) e para a análise (16 kHz mono por canal físico). A cada volta do laço, nesta ordem:
+//! Para cada pacote: watchdog de silêncio absoluto → downmix mono → reamostragem para o disco
+//! (taxa nativa, 48 kHz) e para a análise (16 kHz mono por canal físico). A cada volta do laço, nesta ordem:
 //!
 //! 1. **Disco primeiro (anti-perda, AGENTS.md §3):** o áudio de disco de todos os pacotes lidos
 //!    vai para o `WavPartRecorder` (`audio.wav.part`): direto no mono; pelo `DualTrackAligner`
@@ -103,7 +103,7 @@ use kage_core_bus::{AudioChannelSource, CaptureMode, CoreEvent, EventBus, Sessio
 use crate::dsp::{downmix_to_mono, DualTrackAligner, StreamResampler};
 use crate::recorder::{RecorderTiming, RecordingSummary, WavPartRecorder};
 use crate::ring::{PcmConsumer, PcmPacket};
-use crate::watchdog::{silence_message, TccSilenceWatchdog};
+use crate::watchdog::{silence_message, SilenceAlert, TccSilenceWatchdog};
 use crate::AudioError;
 
 /// Recebe áudio mono na taxa de análise, em ordem, por canal físico.
@@ -201,6 +201,8 @@ pub struct IngestReport {
     /// começos das trilhas, que entra no arquivo sem ser contada) e as lacunas de host onde o
     /// stream parou e voltou, descontado o que o alinhador já tinha posto.
     pub gap_filled_ms: u64,
+    /// Canal de cada aviso de silêncio absoluto, em ordem: o da janela inicial e os do meio da
+    /// sessão (T42), um por sequência de zeros. O mesmo canal pode aparecer mais de uma vez.
     pub silence_alerts: Vec<AudioChannelSource>,
     /// `Some(motivo)` quando o sink entrou em pânico: em `on_audio` (a análise foi desligada no
     /// meio da sessão) **ou só no `Drop` final**, depois do fim da gravação (aí a análise rodou
@@ -502,14 +504,13 @@ impl Track {
     }
 
     /// Primeira metade de um pacote: watchdog, troca de taxa e a lacuna de host. `t0` =
-    /// `host_time_ns` do início da sessão. Devolve o alerta do watchdog (ms de silêncio) e os
-    /// frames de silêncio que a lacuna pede **antes** do áudio do pacote (ver
-    /// [`Self::plan_gap_before`]). O áudio do pacote só entra depois, em [`Self::push_audio`].
-    fn begin_packet(&mut self, pkt: &PcmPacket, t0: u64) -> (Option<u64>, usize) {
+    /// `host_time_ns` do início da sessão. Devolve o alerta do watchdog, que só vê o áudio
+    /// recebido (nunca o silêncio inserido por nós), e os frames de silêncio que a lacuna pede
+    /// **antes** do áudio do pacote (ver [`Self::plan_gap_before`]). O áudio do pacote só entra depois, em [`Self::push_audio`].
+    fn begin_packet(&mut self, pkt: &PcmPacket, t0: u64) -> (Option<SilenceAlert>, usize) {
         let alert = self
             .watchdog
-            .feed(pkt.samples(), pkt.sample_rate_hz, pkt.channels)
-            .map(|a| a.elapsed_ms);
+            .feed(pkt.samples(), pkt.sample_rate_hz, pkt.channels);
         if pkt.sample_rate_hz != self.to_disk.from_hz() {
             // Troca de dispositivo/taxa: esvazia os reamostradores antigos e recria com a taxa nova.
             self.to_disk.flush(&mut self.disk_out);
@@ -1291,7 +1292,7 @@ fn run(
                 let session_t0 = *t0.get_or_insert(pkt.host_time_ns);
                 let channel = pipe.tracks[idx].channel;
                 let (alert, gap_frames) = pipe.tracks[idx].begin_packet(&pkt, session_t0);
-                if let Some(elapsed_ms) = alert {
+                if let Some(alert) = alert {
                     alerts.push(channel);
                     if let Some(bus) = &bus {
                         bus.publish(CoreEvent::AudioSilenceWarning {
@@ -1299,7 +1300,7 @@ fn run(
                             channel,
                             message: silence_message(
                                 channel == AudioChannelSource::SystemAudio,
-                                elapsed_ms,
+                                &alert,
                             ),
                         });
                     }
@@ -3221,5 +3222,137 @@ mod tests {
         // Cada uma preenche a própria lacuna (a do mic tem 300 ms a mais); sem alinhamento.
         assert_eq!(run.report.gap_filled_ms, 2 * GAP_MS + 300);
         assert_eq!(run.report.padded_frames, 0);
+    }
+
+    /// Empurra `ms` de áudio constante (mono, 48 kHz, blocos de 10 ms) a partir de `start_ms`.
+    fn push_level(p: &mut PcmProducer, start_ms: u64, ms: u64, level: f32) {
+        let block = [level; 480];
+        for at in (start_ms..start_ms + ms).step_by(10) {
+            while p.free_packets() == 0 {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            p.push_interleaved(48_000, 1, &block, HOST_BASE_NS + at * MS_NS);
+        }
+    }
+
+    fn silence_warnings(
+        next_event: impl FnMut() -> Option<CoreEvent>,
+    ) -> Vec<(AudioChannelSource, String)> {
+        std::iter::from_fn(next_event)
+            .filter_map(|ev| match ev {
+                CoreEvent::AudioSilenceWarning {
+                    channel, message, ..
+                } => Some((channel, message)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn system_zeroed_mid_session_warns_once_per_run_and_keeps_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = EventBus::new(16);
+        let mut rx = bus.subscribe();
+        let (mut mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let (mut sys_p, sys_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let (sink, log) = DiskProbeSink::boxed(dir.path(), 2);
+        let worker = AudioIngestWorker::spawn(
+            config(dir.path(), CaptureMode::MeetingDualTrack),
+            IngestInputs {
+                mic: Some(mic_c),
+                system: Some(sys_c),
+            },
+            sink,
+            Some(bus),
+        )
+        .unwrap();
+
+        // Sistema: 3 s de som, 15 s de zeros, 1 s de som, 11 s de zeros. Mic sempre com som.
+        for ms in (0..30_000).step_by(10) {
+            push_level(&mut mic_p, ms, 10, 0.3);
+            let playing = ms < 3_000 || (18_000..19_000).contains(&ms);
+            push_level(&mut sys_p, ms, 10, if playing { 0.2 } else { 0.0 });
+        }
+        drop(mic_p);
+        drop(sys_p);
+        let report = worker.stop().unwrap();
+
+        assert_eq!(
+            report.silence_alerts,
+            vec![AudioChannelSource::SystemAudio; 2]
+        );
+        let warnings = silence_warnings(|| rx.try_recv().ok());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for (channel, message) in &warnings {
+            assert_eq!(*channel, AudioChannelSource::SystemAudio);
+            assert!(message.contains("vídeo pausado"), "{message}");
+            assert!(!message.contains("permissão"), "{message}");
+        }
+        assert_eq!(report.recording.frames, 30 * DISK_HZ);
+        assert_eq!(report.dropped_frames, 0);
+        assert_disk_before_analysis(&log.lock().unwrap());
+    }
+
+    #[test]
+    fn mic_zeroed_mid_session_warns_about_mute_or_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = EventBus::new(16);
+        let mut rx = bus.subscribe();
+        let (mut mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let worker = AudioIngestWorker::spawn(
+            config(dir.path(), CaptureMode::MicOnly),
+            IngestInputs {
+                mic: Some(mic_c),
+                system: None,
+            },
+            Box::new(NullAnalysisSink),
+            Some(bus),
+        )
+        .unwrap();
+        push_level(&mut mic_p, 0, 1_000, 0.3);
+        push_level(&mut mic_p, 1_000, 12_000, 0.0);
+        drop(mic_p);
+        let report = worker.stop().unwrap();
+
+        assert_eq!(report.silence_alerts, vec![AudioChannelSource::LocalMic]);
+        let warnings = silence_warnings(|| rx.try_recv().ok());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].1.contains("mudo"), "{}", warnings[0].1);
+        assert!(warnings[0].1.contains("dispositivo"), "{}", warnings[0].1);
+    }
+
+    /// Sistema com 1 s de som, 6 s de zeros, 20 s sem pacotes (a ingestão insere o silêncio) e
+    /// `zeros_after_ms` de zeros recebidos.
+    fn alerts_around_a_gap(zeros_after_ms: u64) -> IngestReport {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut sys_p, sys_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let worker = AudioIngestWorker::spawn(
+            config(dir.path(), CaptureMode::MeetingDualTrack),
+            IngestInputs {
+                mic: None,
+                system: Some(sys_c),
+            },
+            Box::new(NullAnalysisSink),
+            None,
+        )
+        .unwrap();
+        push_level(&mut sys_p, 0, 1_000, 0.2);
+        push_level(&mut sys_p, 1_000, 6_000, 0.0);
+        push_level(&mut sys_p, 27_000, zeros_after_ms, 0.0);
+        drop(sys_p);
+        let report = worker.stop().unwrap();
+        assert_eq!(report.gap_filled_ms, 20_000);
+        report
+    }
+
+    #[test]
+    fn gap_silence_inserted_by_ingestion_does_not_count_towards_the_warning() {
+        // 6 + 3 s de zeros recebidos: os 20 s da lacuna não completam a janela.
+        assert!(alerts_around_a_gap(3_000).silence_alerts.is_empty());
+        // 6 + 4 s: a lacuna também não zera a contagem.
+        assert_eq!(
+            alerts_around_a_gap(4_000).silence_alerts,
+            vec![AudioChannelSource::SystemAudio]
+        );
     }
 }
