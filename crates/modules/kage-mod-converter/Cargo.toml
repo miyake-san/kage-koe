@@ -29,7 +29,7 @@ libc = "=0.2.191"
 [dev-dependencies]
 tempfile.workspace = true
 # Só para os testes lerem o `.docx` (ZIP) gerado; é o mesmo `zip` que o `docx-rs` já usa.
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # Só para os testes nomearem `PagedDocument` e lerem o layout (texto, fontes, links) do PDF; o
 # `typst` já depende exatamente desta versão, então não entra crate novo na árvore.
 typst-layout = "=0.15.1"
