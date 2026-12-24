@@ -197,11 +197,13 @@ func defaultInputAction(defaultID: AudioObjectID, followedID: AudioObjectID,
 }
 
 /// Ordem em que o modo `default` tenta abrir o microfone: padrão do sistema, dispositivo atual,
-/// anterior e embutido, só os que existem em `devices` e sem repetir. Os `rejected` (falharam ao
-/// abrir ou não entregaram frames desde a última troca de padrão) vão para o fim, como último
-/// recurso, para que um dispositivo ruim não seja tentado antes de um que funciona.
+/// anterior e embutido, só os que existem em `devices` e sem repetir. Os `rejected` (não abriram ou
+/// não ficaram estáveis desde a última troca de padrão) vão para o fim, começando pelo que está há
+/// mais tempo sem tentativa (`attempts`: ordem da última abertura). Assim um dispositivo ruim não
+/// passa na frente de um que funciona e, se todos foram rejeitados, há alternância entre eles.
 func defaultMicCandidates(_ devices: [InputDevice], defaultID: AudioObjectID, currentID: AudioObjectID,
-                          previousID: AudioObjectID, rejected: Set<AudioObjectID>) -> [InputDevice]
+                          previousID: AudioObjectID, rejected: Set<AudioObjectID>,
+                          attempts: [AudioObjectID: Int]) -> [InputDevice]
 {
     let builtInID = devices.first { $0.transport == KAGE_TRANSPORT_BUILT_IN }?.id
     var ordered: [InputDevice] = []
@@ -211,7 +213,9 @@ func defaultMicCandidates(_ devices: [InputDevice], defaultID: AudioObjectID, cu
         else { continue }
         ordered.append(device)
     }
-    return ordered.filter { !rejected.contains($0.id) } + ordered.filter { rejected.contains($0.id) }
+    let lastResort = ordered.filter { rejected.contains($0.id) }
+        .sorted { attempts[$0.id, default: 0] < attempts[$1.id, default: 0] }
+    return ordered.filter { !rejected.contains($0.id) } + lastResort
 }
 
 /// Tempo que um dispositivo de partida lenta tem para se estabilizar depois de aberto (o fone leva
@@ -230,12 +234,71 @@ func micStallLimitMs(transport: KageTransportKind, sawFrames: Bool, sinceOpenSec
     return !sawFrames || sinceOpenSec < micSettleSec ? UInt32(micSettleSec * 1_000) : normalMs
 }
 
-/// Aberturas seguidas sem nenhum frame até o modo `default` desistir do dispositivo.
-let maxSilentMicOpens = 2
+/// Falhas ao abrir até rejeitar o dispositivo. A 1ª pode ser passageira (fone recém-conectado): o
+/// padrão ganha outra tentativa depois de `micSettleSec`, com o fallback gravando enquanto isso.
+let maxFailedMicOpens = 2
+
+/// Saúde do microfone aberto. Um dispositivo só volta a ser confiável depois de `stableMs` de frames
+/// sem interrupção: um bloco isolado entre dois reinícios não zera nada.
+struct MicHealth: Equatable {
+    static let stableMs: UInt32 = 10_000
+    /// Aberturas sem nenhum frame, e reinícios de qualquer causa, até desistir do dispositivo.
+    static let maxSilentOpens = 2
+    static let maxUnstableRestarts = 3
+
+    /// Reinícios (parada ou taxa) desde o último período estável, para o recuo.
+    private(set) var idleRestarts = 0
+    /// Os causados por troca de taxa, para `micRateRestartAllowed`.
+    private(set) var rateRestarts = 0
+    private(set) var silentOpens = 0
+    private(set) var unstableRestarts = 0
+    private(set) var flowMs: UInt32 = 0
+
+    /// Um tique do watchdog. `true` quando o dispositivo está estável (e as contagens zeram).
+    mutating func tick(gotFrames: Bool, stepMs: UInt32) -> Bool {
+        flowMs = gotFrames ? flowMs + stepMs : 0
+        guard flowMs >= Self.stableMs else { return false }
+        self = MicHealth()
+        flowMs = Self.stableMs
+        return true
+    }
+
+    /// Conta um reinício. `silent`: nenhum frame desde a abertura. `true` = desistir do dispositivo.
+    mutating func restarting(rateChanged: Bool, silent: Bool) -> Bool {
+        idleRestarts += 1
+        unstableRestarts += 1
+        if rateChanged { rateRestarts += 1 }
+        if silent { silentOpens += 1 }
+        return silentOpens >= Self.maxSilentOpens || unstableRestarts >= Self.maxUnstableRestarts
+    }
+
+    /// Um dispositivo abriu. Outro dispositivo começa do zero, mas mantém o recuo se já tinha sido
+    /// rejeitado (alternância entre dispositivos ruins).
+    mutating func opened(newDevice: Bool, rejected: Bool) {
+        flowMs = 0
+        guard newDevice else { return }
+        let restarts = rejected ? idleRestarts : 0
+        self = MicHealth()
+        idleRestarts = restarts
+    }
+}
+
+/// Confirma uma taxa nova só depois de vê-la em 2 tiques seguidos (o fone passa por taxas
+/// intermediárias ao entrar em HFP).
+struct MicRateWatch {
+    private var rateHz: UInt32 = 0
+    private var seen = 0
+
+    mutating func confirm(_ rate: UInt32) -> Bool {
+        seen = rate == rateHz ? seen + 1 : 1
+        rateHz = rate
+        return seen >= 2
+    }
+}
 
 /// `true` se o microfone pode ser reaberto agora por troca de taxa. As 3 primeiras de uma sequência
-/// são imediatas (até a reabertura, os blocos sairiam com a taxa errada); se a taxa continuar
-/// oscilando, no máximo uma a cada `minIntervalSec`, para não entrar em laço.
+/// não esperam; se a taxa continuar oscilando, no máximo uma a cada `minIntervalSec`. Enquanto
+/// espera, o microfone está suspenso: nada é entregue com a taxa errada.
 func micRateRestartAllowed(recentRestarts: Int, sinceLastSec: TimeInterval,
                            minIntervalSec: TimeInterval) -> Bool
 {
