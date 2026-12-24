@@ -11,6 +11,9 @@
 // - O Aggregate Device do tap é ancorado nos alto-falantes embutidos (relógio estável), não na
 //   saída padrão: trocar AirPods ↔ alto-falante ou o fone entrar em HFP não exige reconstrução
 //   (sem "quebra" no áudio) nem muda a taxa do stream.
+// - No modo `default` o mic segue a entrada padrão do macOS, fone incluído (T40). O fone fica sem
+//   entregar frames por ~2–3 s ao entrar em HFP: o watchdog espera (`micStallLimitMs`), e a lacuna
+//   vira silêncio na ingestão. Um dispositivo que falha dá lugar ao anterior ou ao embutido.
 //
 // Regras de tempo real: o IOProc é uma função `@convention(c)` que lê apenas memória crua
 // (`RTContext`), sem ARC, sem locks e sem alocação.
@@ -201,8 +204,25 @@ final class TapSession {
     private var micDeviceID = AudioObjectID(kAudioObjectUnknown)
     private var micProcID: AudioDeviceIOProcID?
     private let micCtx: UnsafeMutablePointer<RTContext>
+    private var micTransport = KAGE_TRANSPORT_UNKNOWN
+    private var micOpenedAt = Date.distantPast
+    /// Chegou algum frame desde a última abertura do microfone.
+    private var micSawFrames = false
+
+    // Modo `default`: seguir a entrada padrão do sistema (T40, ver `InputDevices.swift`).
+    private var followsDefaultInput: Bool { captureMic && micSelection == KAGE_MIC_SYSTEM_DEFAULT }
+    /// Último padrão do sistema tratado, mesmo que ele tenha falhado e o mic esteja em outro.
+    private var followedDefaultID = AudioObjectID(kAudioObjectUnknown)
+    /// Último dispositivo aberto (não é zerado ao parar) e o que estava em uso antes dele.
+    private var lastMicID = AudioObjectID(kAudioObjectUnknown)
+    private var previousMicID = AudioObjectID(kAudioObjectUnknown)
+    /// Falharam ao abrir, ou não entregaram frames, desde a última troca de padrão.
+    private var rejectedMics: Set<AudioObjectID> = []
+    /// Aberturas seguidas do dispositivo atual que terminaram sem nenhum frame.
+    private var silentMicOpens = 0
 
     private var outputListener: AudioObjectPropertyListenerBlock?
+    private var inputListener: AudioObjectPropertyListenerBlock?
     private var pidSources: [DispatchSourceProcess] = []
     private var running = false
 
@@ -214,6 +234,11 @@ final class TapSession {
     private var micStallMs: UInt32 = 0
     private var lastSystemRestart = Date.distantPast
     private var lastMicRestart = Date.distantPast
+    /// Reinícios do mic por falta de frames desde o último frame visto (recuo no modo `default`).
+    private var micIdleRestarts = 0
+    /// Reinícios do mic por troca de taxa em sequência (limite contra laço).
+    private var micRateRestarts = 0
+    private var lastMicRateRestart = Date.distantPast
     /// Reconstruções do sistema por falta de frames desde o último frame visto (recuo, T33).
     private var systemIdleRestarts = 0
     /// `false` com `KAGE_TAP_WATCHDOG=off`: o sistema não é reconstruído por falta de frames.
@@ -273,6 +298,8 @@ final class TapSession {
                 watchTargetPIDs()
             }
             if captureMic {
+                // Antes de abrir: uma troca durante a abertura fica na fila e é tratada em seguida.
+                if followsDefaultInput { installInputListener() }
                 let s = startMic()
                 if s != status(KAGE_AUDIO_OK) {
                     stopAllLocked()
@@ -414,6 +441,7 @@ final class TapSession {
         watchdog?.cancel()
         watchdog = nil
         removeOutputListener()
+        removeInputListener()
         pidSources.forEach { $0.cancel() }
         pidSources.removeAll()
         stopMic()
@@ -421,30 +449,86 @@ final class TapSession {
         running = false
     }
 
-    // MARK: Microfone via HAL (preserva A2DP; ver RFC 01 §3.1.2)
+    // MARK: Microfone via HAL (IOProc direto, sem AVAudioEngine)
 
+    /// Fila de controle, com o microfone parado. Abre o dispositivo da seleção configurada.
     private func startMic() -> Int32 {
+        if followsDefaultInput { return startDefaultMic() }
         guard let device = resolveMicDevice(selection: micSelection, uid: micDeviceUID) else {
             emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
                  "microfone não encontrado (seleção \(micSelection.rawValue), uid \(micDeviceUID ?? "-"))")
             return status(KAGE_AUDIO_ERR_INVALID_ARG)
         }
+        let result = openMic(device)
+        if let failure = result.failure {
+            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0, failure)
+        }
+        return result.status
+    }
+
+    /// Modo `default`: abre a entrada padrão do sistema. Se ela falhar, usa o dispositivo atual, o
+    /// anterior ou o embutido, com aviso (`defaultMicCandidates`).
+    private func startDefaultMic() -> Int32 {
+        let unknown = AudioObjectID(kAudioObjectUnknown)
+        let devices = inputDevices()
+        let systemDefault = defaultInputDeviceID().flatMap { id in devices.first { $0.id == id } }
+        // Um padrão que ainda não aparece na lista não conta como tratado: `followDefaultInput`
+        // tenta de novo no próximo tique do watchdog.
+        followedDefaultID = systemDefault?.id ?? unknown
+        let inUseBefore = lastMicID
+        let candidates = defaultMicCandidates(devices, defaultID: followedDefaultID, currentID: lastMicID,
+                                              previousID: previousMicID, rejected: rejectedMics)
+        var failures: [String] = []
+        var firstError = status(KAGE_AUDIO_ERR_INVALID_ARG)
+        for device in candidates {
+            let result = openMic(device)
+            if let failure = result.failure {
+                if failures.isEmpty { firstError = result.status }
+                failures.append(failure)
+                rejectedMics.insert(device.id)
+                continue
+            }
+            if device.id != followedDefaultID, !failures.isEmpty || device.id != inUseBefore {
+                let why = failures.isEmpty
+                    ? "\(systemDefault?.name ?? "entrada padrão") não está entregando áudio"
+                    : failures.joined(separator: "; ")
+                emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
+                     "\(why); a gravação segue com \(device.name)")
+            }
+            return result.status
+        }
+        emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
+             failures.isEmpty ? "nenhum microfone disponível" : failures.joined(separator: "; "))
+        return firstError
+    }
+
+    /// Abre `device` e registra o estado. `failure` traz o motivo quando não abre.
+    private func openMic(_ device: InputDevice) -> (status: Int32, failure: String?) {
         guard inputStreamIsFloat32(device.id) else {
-            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0,
-                 "\(device.name): formato de entrada não é Float32 (ainda não suportado)")
-            return status(KAGE_AUDIO_ERR_INVALID_ARG)
+            return (status(KAGE_AUDIO_ERR_INVALID_ARG),
+                    "\(device.name): formato de entrada não é Float32 (ainda não suportado)")
         }
         let rate = deviceNominalRateHz(device.id)
         micCtx.pointee.sampleRateHz = rate > 0 ? rate : 48_000
+        // Antes de iniciar: os frames que chegarem durante a abertura já contam.
+        lastMicFrames = kage_ffi_counter_load(micCtx.pointee.frameCounter)
         guard let procID = startIOProc(on: device.id, ctx: micCtx) else {
-            emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, 0, "falha ao iniciar \(device.name)")
-            return status(KAGE_AUDIO_ERR_IOPROC_FAILED)
+            return (status(KAGE_AUDIO_ERR_IOPROC_FAILED), "falha ao iniciar \(device.name)")
         }
         micDeviceID = device.id
         micProcID = procID
+        micTransport = device.transport
+        micOpenedAt = Date()
+        micSawFrames = false
+        micStallMs = 0
+        if device.id != lastMicID {
+            previousMicID = lastMicID
+            lastMicID = device.id
+            silentMicOpens = 0
+        }
         // Informa qual microfone está sendo gravado (diagnóstico e UI).
         emit(KAGE_EVENT_DEVICE_SWITCHED, KAGE_CHANNEL_LOCAL_MIC, micCtx.pointee.sampleRateHz, device.name)
-        return status(KAGE_AUDIO_OK)
+        return (status(KAGE_AUDIO_OK), nil)
     }
 
     private func stopMic() {
@@ -456,10 +540,11 @@ final class TapSession {
 
     private func startWatchdog() {
         lastSystemFrames = kage_ffi_counter_load(systemCtx.pointee.frameCounter)
-        lastMicFrames = kage_ffi_counter_load(micCtx.pointee.frameCounter)
         systemStallMs = 0
         micStallMs = 0
         systemIdleRestarts = 0
+        micIdleRestarts = 0
+        micRateRestarts = 0
         let timer = DispatchSource.makeTimerSource(queue: control)
         timer.schedule(deadline: .now() + .milliseconds(watchdogIntervalMs),
                        repeating: .milliseconds(watchdogIntervalMs))
@@ -494,18 +579,50 @@ final class TapSession {
             }
         }
         if captureMic {
-            let frames = kage_ffi_counter_load(micCtx.pointee.frameCounter)
-            micStallMs = frames == lastMicFrames ? micStallMs + step : 0
-            lastMicFrames = frames
-            let rate = micDeviceID == kAudioObjectUnknown ? 0 : deviceNominalRateHz(micDeviceID)
-            if rate > 0, rate != micCtx.pointee.sampleRateHz {
-                restartMic(stalledMs: 0, reason: "taxa do microfone mudou para \(rate) Hz")
-            } else if micStallMs >= stallThresholdMs,
-                      Date().timeIntervalSince(lastMicRestart) >= minRestartIntervalSec
-            {
-                restartMic(stalledMs: micStallMs, reason: "microfone sem frames")
-            }
+            followDefaultInput() // rede de segurança do listener
+            checkMic(step: step)
         }
+    }
+
+    private func checkMic(step: UInt32) {
+        let frames = kage_ffi_counter_load(micCtx.pointee.frameCounter)
+        if frames == lastMicFrames {
+            micStallMs += step
+        } else {
+            micStallMs = 0
+            micSawFrames = true
+            micIdleRestarts = 0
+            silentMicOpens = 0
+        }
+        lastMicFrames = frames
+
+        let now = Date()
+        let rate = micDeviceID == kAudioObjectUnknown ? 0 : deviceNominalRateHz(micDeviceID)
+        if rate > 0, rate != micCtx.pointee.sampleRateHz {
+            let sinceLast = now.timeIntervalSince(lastMicRateRestart)
+            if sinceLast > 2 * micSettleSec { micRateRestarts = 0 }
+            guard micRateRestartAllowed(recentRestarts: micRateRestarts, sinceLastSec: sinceLast,
+                                        minIntervalSec: minRestartIntervalSec)
+            else { return }
+            micRateRestarts += 1
+            lastMicRateRestart = now
+            restartMic(stalledMs: 0, reason: "taxa do microfone mudou para \(rate) Hz")
+            return
+        }
+
+        let limitMs = micProcID == nil ? stallThresholdMs : micStallLimitMs(
+            transport: micTransport, sawFrames: micSawFrames,
+            sinceOpenSec: now.timeIntervalSince(micOpenedAt), normalMs: stallThresholdMs)
+        // O recuo só vale no modo `default`, em que a troca de padrão reabre o mic na hora.
+        let intervalSec = followsDefaultInput
+            ? idleRestartIntervalSec(idleRestarts: micIdleRestarts) : minRestartIntervalSec
+        guard micStallMs >= limitMs, now.timeIntervalSince(lastMicRestart) >= intervalSec else { return }
+        micIdleRestarts += 1
+        if followsDefaultInput, micProcID != nil, !micSawFrames {
+            silentMicOpens += 1
+            if silentMicOpens >= maxSilentMicOpens { rejectedMics.insert(micDeviceID) }
+        }
+        restartMic(stalledMs: micStallMs, reason: "microfone sem frames")
     }
 
     /// Fila de controle. Mantém o tap; recria o Aggregate Device + IOProc.
@@ -530,6 +647,49 @@ final class TapSession {
             emit(KAGE_EVENT_STREAM_RESTARTED, KAGE_CHANNEL_LOCAL_MIC, stalledMs, reason)
         } else {
             emit(KAGE_EVENT_DEVICE_DISCONNECTED, KAGE_CHANNEL_LOCAL_MIC, stalledMs, "\(reason); reinício falhou")
+        }
+    }
+
+    // MARK: Troca da entrada padrão (só no modo `default`) — fora do thread RT
+
+    private func installInputListener() {
+        guard inputListener == nil else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.followDefaultInput()
+        }
+        var addr = address(kAudioHardwarePropertyDefaultInputDevice)
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, control, block) == noErr {
+            inputListener = block
+        }
+    }
+
+    private func removeInputListener() {
+        guard let block = inputListener else { return }
+        var addr = address(kAudioHardwarePropertyDefaultInputDevice)
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, control, block)
+        inputListener = nil
+    }
+
+    /// Fila de controle. Reabre o microfone se a entrada padrão do sistema mudou. Pode ser chamado
+    /// à vontade: avisos repetidos para o mesmo dispositivo não fazem nada (`defaultInputAction`).
+    private func followDefaultInput() {
+        guard running, followsDefaultInput, let defaultID = defaultInputDeviceID() else { return }
+        switch defaultInputAction(defaultID: defaultID, followedID: followedDefaultID, openID: micDeviceID) {
+        case .ignore:
+            return
+        case .adopt:
+            followedDefaultID = defaultID
+            rejectedMics.removeAll()
+        case .reopen:
+            // Fone recém-conectado: pode levar um instante até expor os canais de entrada. O mic
+            // atual continua gravando, e o watchdog volta aqui no próximo tique.
+            guard inputDevices().contains(where: { $0.id == defaultID }) else { return }
+            rejectedMics.removeAll()
+            silentMicOpens = 0
+            micIdleRestarts = 0
+            lastMicRestart = Date()
+            stopMic()
+            _ = startMic() // emite a troca ou o aviso; se nada abrir, o watchdog tenta de novo
         }
     }
 

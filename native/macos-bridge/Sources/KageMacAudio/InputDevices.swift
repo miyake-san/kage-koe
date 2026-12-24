@@ -1,10 +1,16 @@
-// Enumeração e seleção do microfone (RFC 01 §3.1.2: preservar A2DP em fones Bluetooth).
+// Enumeração e seleção do microfone.
 //
 // Abrir o microfone de um fone Bluetooth (ex.: Sony WH-1000XM5, AirPods) força o perfil HFP:
 // a saída cai de A2DP 44,1/48 kHz estéreo para 16 kHz mono "modo chamada" e o dispositivo se
-// reconfigura por ~2–3 s. Isso para o IOProc do Aggregate Device (ancorado na saída) e o
-// AVAudioEngine. Por isso, o modo `auto` usa o microfone embutido quando o padrão é Bluetooth.
-// Enumerar dispositivos NÃO exige permissão TCC.
+// reconfigura por ~2–3 s, durante os quais o microfone não entrega frames.
+//
+// - `default` (padrão do KageKoe, decisão do mantenedor de 2026-12-24): segue a entrada padrão do
+//   macOS, fone incluído, e aceita esse custo. O tap não é afetado: o Aggregate Device é ancorado
+//   nos alto-falantes embutidos, e o mic é um IOProc direto (sem AVAudioEngine).
+// - `auto`: usa o microfone embutido quando o padrão é Bluetooth (preserva o A2DP) ou virtual.
+//
+// As decisões de "seguir o padrão" são funções puras no fim deste arquivo; quem as executa é o
+// `TapSession`. Enumerar dispositivos NÃO exige permissão TCC.
 
 import CoreAudio
 import Foundation
@@ -166,6 +172,74 @@ func resolveMicDevice(selection: KageMicSelection, uid: String?) -> InputDevice?
     default:
         return autoMicChoice(devices)
     }
+}
+
+// MARK: - Seguir a entrada padrão (T40): decisões puras, sem HAL
+
+/// O que fazer quando a entrada padrão do sistema é `defaultID`.
+enum DefaultInputAction: Equatable {
+    /// O padrão já foi tratado (aviso repetido, ou um padrão que falhou e já teve fallback).
+    case ignore
+    /// O novo padrão já é o dispositivo aberto: só registrar, sem reabrir.
+    case adopt
+    /// Abrir o novo padrão.
+    case reopen
+}
+
+/// `followedID` é o último padrão tratado; `openID`, o dispositivo aberto agora (ou
+/// `kAudioObjectUnknown`). Compara IDs, não UIDs: um fone que some e volta ganha um ID novo, e o
+/// IOProc antigo não serve mais.
+func defaultInputAction(defaultID: AudioObjectID, followedID: AudioObjectID,
+                        openID: AudioObjectID) -> DefaultInputAction
+{
+    if defaultID == kAudioObjectUnknown || defaultID == followedID { return .ignore }
+    return defaultID == openID ? .adopt : .reopen
+}
+
+/// Ordem em que o modo `default` tenta abrir o microfone: padrão do sistema, dispositivo atual,
+/// anterior e embutido, só os que existem em `devices` e sem repetir. Os `rejected` (falharam ao
+/// abrir ou não entregaram frames desde a última troca de padrão) vão para o fim, como último
+/// recurso, para que um dispositivo ruim não seja tentado antes de um que funciona.
+func defaultMicCandidates(_ devices: [InputDevice], defaultID: AudioObjectID, currentID: AudioObjectID,
+                          previousID: AudioObjectID, rejected: Set<AudioObjectID>) -> [InputDevice]
+{
+    let builtInID = devices.first { $0.transport == KAGE_TRANSPORT_BUILT_IN }?.id
+    var ordered: [InputDevice] = []
+    for id in [defaultID, currentID, previousID, builtInID ?? AudioObjectID(kAudioObjectUnknown)] {
+        guard let device = devices.first(where: { $0.id == id }),
+              !ordered.contains(where: { $0.id == id })
+        else { continue }
+        ordered.append(device)
+    }
+    return ordered.filter { !rejected.contains($0.id) } + ordered.filter { rejected.contains($0.id) }
+}
+
+/// Tempo que um dispositivo de partida lenta tem para se estabilizar depois de aberto (o fone leva
+/// ~2–3 s para entrar em HFP).
+let micSettleSec: TimeInterval = 5
+
+/// Tempo sem frames (ms) a partir do qual o microfone é considerado parado.
+///
+/// Embutido e USB começam na hora: `normalMs`. Os demais (Bluetooth em especial) têm
+/// `micSettleSec` até o 1º frame, e a mesma folga para pausas logo depois de abrir. Reabrir no
+/// meio da troca para HFP recomeçaria a troca, e o watchdog entraria em laço.
+func micStallLimitMs(transport: KageTransportKind, sawFrames: Bool, sinceOpenSec: TimeInterval,
+                     normalMs: UInt32) -> UInt32
+{
+    if transport == KAGE_TRANSPORT_BUILT_IN || transport == KAGE_TRANSPORT_USB { return normalMs }
+    return !sawFrames || sinceOpenSec < micSettleSec ? UInt32(micSettleSec * 1_000) : normalMs
+}
+
+/// Aberturas seguidas sem nenhum frame até o modo `default` desistir do dispositivo.
+let maxSilentMicOpens = 2
+
+/// `true` se o microfone pode ser reaberto agora por troca de taxa. As 3 primeiras de uma sequência
+/// são imediatas (até a reabertura, os blocos sairiam com a taxa errada); se a taxa continuar
+/// oscilando, no máximo uma a cada `minIntervalSec`, para não entrar em laço.
+func micRateRestartAllowed(recentRestarts: Int, sinceLastSec: TimeInterval,
+                           minIntervalSec: TimeInterval) -> Bool
+{
+    recentRestarts < 3 || sinceLastSec >= minIntervalSec
 }
 
 @_cdecl("kage_audio_list_input_devices")

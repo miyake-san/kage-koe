@@ -1,7 +1,7 @@
 //! Probe manual da transcrição ao vivo: Process Tap + mic → VAD por canal → fila única → Apple Speech.
 //!
 //! ```bash
-//! cargo run -p kage-core-cli --features macos-live --example live_probe -- 60 [pt-BR] [auto|default|<UID>]
+//! cargo run -p kage-core-cli --features macos-live --example live_probe -- 60 [pt-BR] [default|auto|<UID>]
 //! ```
 //! - Mostra a legenda parcial (`  Você: …`) enquanto a pessoa fala, quando o reconhecedor está livre,
 //!   e imprime cada frase como `[mm:ss] Você: …` (microfone) ou `[mm:ss] Remoto: …` (sistema) logo

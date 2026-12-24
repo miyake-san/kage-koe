@@ -153,6 +153,28 @@ fn show(p: &Pumped, quiet: bool, caption: &mut Caption) {
     let _ = std::io::stdout().flush();
 }
 
+/// Aviso de troca de dispositivo: entrada (o mic gravado) ou saída do sistema.
+fn device_switch_line(channel: AudioChannelSource, device_name: &str) -> String {
+    match channel {
+        AudioChannelSource::LocalMic => format!("🎙 mic: {device_name}"),
+        AudioChannelSource::SystemAudio | AudioChannelSource::Mixed => {
+            format!("🔁 saída do sistema: {device_name}")
+        }
+    }
+}
+
+/// Problema com o microfone (falha ao abrir, ou volta ao anterior), em texto para o usuário.
+/// `None` para os outros eventos, que seguem como diagnóstico.
+fn mic_problem_line(ev: &BackendEvent) -> Option<String> {
+    match ev {
+        BackendEvent::DeviceDisconnected {
+            channel: AudioChannelSource::LocalMic,
+            detail,
+        } => Some(format!("⚠ mic: {detail}")),
+        _ => None,
+    }
+}
+
 fn show_bus(events: &mut tokio::sync::broadcast::Receiver<CoreEvent>, quiet: bool) {
     loop {
         match events.try_recv() {
@@ -166,7 +188,7 @@ fn show_bus(events: &mut tokio::sync::broadcast::Receiver<CoreEvent>, quiet: boo
                 ..
             }) if !quiet => {
                 clear_line();
-                eprintln!("🎙 {}: {device_name}", live::label(channel));
+                eprintln!("{}", device_switch_line(channel, &device_name));
             }
             Ok(CoreEvent::AudioAnalysisDisabled { reason, .. }) if !quiet => {
                 clear_line();
@@ -244,7 +266,7 @@ pub async fn run(
         if json || matches!(ev, BackendEvent::DeviceSwitched { .. }) {
             return;
         }
-        if let Some(line) = line {
+        if let Some(line) = mic_problem_line(&ev).or(line) {
             eprint!("\x1b[2K\r");
             eprintln!("{line}");
         }
@@ -439,6 +461,32 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_switch_tells_input_from_output() {
+        assert_eq!(
+            device_switch_line(AudioChannelSource::LocalMic, "WH-1000XM5"),
+            "🎙 mic: WH-1000XM5"
+        );
+        assert_eq!(
+            device_switch_line(AudioChannelSource::SystemAudio, "WH-1000XM5"),
+            "🔁 saída do sistema: WH-1000XM5"
+        );
+    }
+
+    #[test]
+    fn mic_fallback_is_a_plain_warning_and_other_events_stay_diagnostic() {
+        let lost = |channel| BackendEvent::DeviceDisconnected {
+            channel,
+            detail: "falha ao iniciar WH-1000XM5; a gravação segue com MacBook Pro".into(),
+        };
+        assert_eq!(
+            mic_problem_line(&lost(AudioChannelSource::LocalMic)).as_deref(),
+            Some("⚠ mic: falha ao iniciar WH-1000XM5; a gravação segue com MacBook Pro")
+        );
+        assert!(mic_problem_line(&lost(AudioChannelSource::SystemAudio)).is_none());
+        assert!(mic_problem_line(&BackendEvent::TargetProcessExited { pid: 1 }).is_none());
+    }
 
     #[test]
     fn analysis_notes_show_disabled_reason_and_dropped_ms() {

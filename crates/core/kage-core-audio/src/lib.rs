@@ -65,22 +65,26 @@ impl Default for CaptureConfig {
             sample_rate_hz: 16_000,
             silence_tcc_watchdog_ms: 2_000,
             target_process_pids: Vec::new(),
-            mic_device: MicDeviceSelection::Auto,
+            mic_device: MicDeviceSelection::default(),
         }
     }
 }
 
 /// Qual microfone gravar.
 ///
-/// Abrir o microfone de um fone Bluetooth força o perfil HFP (16 kHz, "modo chamada"): a saída do
-/// fone se reconfigura por ~2–3 s, o que derrubava a captura do sistema e o mic. Por isso o padrão
-/// `Auto` usa o mic embutido quando o padrão do sistema é Bluetooth (o fone segue em A2DP).
+/// O padrão é `SystemDefault`: grava a entrada padrão do macOS, fone Bluetooth incluído, e
+/// acompanha as trocas durante a sessão. Custo conhecido: abrir o microfone de um fone Bluetooth
+/// força o perfil HFP (som mono, "modo chamada"), e o fone se reconfigura por ~2–3 s, que viram
+/// silêncio na trilha do mic. `Auto` evita isso usando o mic embutido (o fone segue em A2DP).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MicDeviceSelection {
-    #[default]
+    /// Padrão do sistema, exceto se for Bluetooth ou virtual: aí, o mic embutido. Não acompanha
+    /// trocas durante a sessão.
     Auto,
-    /// Sempre o padrão do sistema (aceita o HFP se for Bluetooth).
+    /// Segue o padrão do sistema, também durante a sessão. Se o dispositivo falhar, a gravação
+    /// continua no anterior ou no embutido, com aviso.
+    #[default]
     SystemDefault,
     /// Dispositivo específico pelo UID do CoreAudio.
     Uid(String),
@@ -349,6 +353,102 @@ mod tests {
             "{:?}",
             report.recording
         );
+    }
+
+    #[test]
+    fn default_capture_follows_the_system_input_and_other_choices_still_parse() {
+        assert_eq!(
+            CaptureConfig::default().mic_device,
+            MicDeviceSelection::SystemDefault
+        );
+        // Vale também para uma configuração salva sem o campo (`#[serde(default)]`).
+        assert_eq!(
+            MicDeviceSelection::default(),
+            MicDeviceSelection::SystemDefault
+        );
+
+        for (text, expected) in [
+            ("default", MicDeviceSelection::SystemDefault),
+            ("auto", MicDeviceSelection::Auto),
+            (
+                "BuiltInMicrophoneDevice",
+                MicDeviceSelection::Uid("BuiltInMicrophoneDevice".into()),
+            ),
+        ] {
+            assert_eq!(text.parse(), Ok(expected), "{text}");
+        }
+    }
+
+    /// Troca de microfone no meio da sessão (T40): MacBook a 48 kHz, fone em HFP a 16 ou 24 kHz
+    /// depois de ~2,5 s sem frames, e de volta ao MacBook. A lacuna vira silêncio, e o que é dito
+    /// depois dela fica no instante certo do arquivo.
+    #[test]
+    fn mic_switch_to_a_headset_with_another_rate_keeps_the_timeline() {
+        for headset_hz in [16_000u32, 24_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut p, c) = pcm_ring(DEFAULT_RING_PACKETS);
+            let cfg = IngestConfig::new(
+                Uuid::new_v4(),
+                dir.path().to_path_buf(),
+                CaptureMode::MicOnly,
+            );
+            let inputs = IngestInputs {
+                mic: Some(c),
+                system: None,
+            };
+            let worker =
+                AudioIngestWorker::spawn(cfg, inputs, Box::new(NullAnalysisSink), None).unwrap();
+
+            // (início ms, fim ms, taxa): lacunas em 1.000–3.500 e 5.000–5.200.
+            for (from, to, rate) in [
+                (0u64, 1_000u64, 48_000u32),
+                (3_500, 5_000, headset_hz),
+                (5_200, 6_000, 48_000),
+            ] {
+                let block = vec![0.3f32; rate as usize / 100];
+                for t in (from..to).step_by(10) {
+                    while p.free_packets() == 0 {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    p.push_interleaved(rate, 1, &block, t * 1_000_000);
+                }
+            }
+            drop(p);
+            let report = worker.stop().unwrap();
+
+            assert_eq!(report.dropped_frames, 0);
+            assert!(
+                (report.gap_filled_ms as i64 - 2_700).abs() <= 15,
+                "{headset_hz} Hz: {} ms de lacuna",
+                report.gap_filled_ms
+            );
+            let bytes = std::fs::read(dir.path().join("audio.wav")).unwrap();
+            let samples: Vec<i16> = bytes[44..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect();
+            assert!(
+                (samples.len() as i64 / 48 - 6_000).abs() <= 15,
+                "{headset_hz} Hz: {} ms",
+                samples.len() / 48
+            );
+            // Janelas a 30 ms das bordas: som onde houve frames, silêncio nas lacunas.
+            for (from, to, sound) in [
+                (30usize, 970usize, true),
+                (1_030, 3_470, false),
+                (3_530, 4_970, true),
+                (5_030, 5_170, false),
+                (5_230, 5_970, true),
+            ] {
+                let window = &samples[from * 48..to * 48];
+                let ok = window
+                    .iter()
+                    .all(|s| (i32::from(*s) - if sound { 9_830 } else { 0 }).abs() < 600);
+                assert!(ok, "{headset_hz} Hz: trecho {from}–{to} ms fora do lugar");
+            }
+        }
     }
 
     #[test]

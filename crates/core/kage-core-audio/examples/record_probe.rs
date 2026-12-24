@@ -1,15 +1,16 @@
 //! Probe manual do pipeline completo: Process Tap + mic → anéis SPSC → ingestão → `audio.wav`.
 //!
 //! ```bash
-//! cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 10 [auto|default|<UID>]
+//! cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- 10 [default|auto|<UID>]
 //! ```
 //! Grava N segundos em uma pasta temporária, imprime o relatório e converte para FLAC (mantendo o
 //! WAV para comparação). O arquivo é estéreo:
 //! canal esquerdo = microfone, canal direito = áudio do sistema. Troque a saída de áudio
 //! (alto-falante ↔ AirPods) durante a gravação para testar a reconstrução do Aggregate Device.
 //!
-//! Microfone: `auto` (padrão) evita o mic de fones Bluetooth (que força o perfil HFP e derruba a
-//! captura) usando o mic embutido; `default` força o padrão do sistema; ou passe o UID listado.
+//! Microfone: `default` (padrão) segue a entrada padrão do sistema, inclusive se ela mudar durante a
+//! gravação (o mic de um fone Bluetooth força o perfil HFP); `auto` evita Bluetooth e virtuais
+//! usando o mic embutido; ou passe o UID listado.
 
 #[cfg(all(target_os = "macos", feature = "macos-process-tap"))]
 fn main() {
