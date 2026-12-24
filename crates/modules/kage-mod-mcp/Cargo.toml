@@ -5,5 +5,4 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-kage-core-storage = { path = "../../core/kage-core-storage" }
 serde.workspace = true

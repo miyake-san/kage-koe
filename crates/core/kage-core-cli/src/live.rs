@@ -59,18 +59,69 @@ pub fn make_vad(config: &VadConfig) -> (AnyVad, &'static str) {
     )
 }
 
+/// Aviso mostrado logo antes do pedido de permissão (o prompt do macOS aparece em seguida).
+pub const PERMISSION_PROMPT_NOTICE: &str = "Pedindo permissão de Reconhecimento de Fala ao macOS…";
+
+/// O que o `speech status` e o [`ensure_speech_ready`] consultam no Apple Speech. Nos testes, um
+/// backend falso toma o lugar do [`AppleSpeechPlatform`] (nenhum teste pede a permissão real).
+pub trait SpeechPlatform {
+    fn authorization_status(&self) -> SpeechAuthorization;
+    /// Mostra o prompt do macOS (se ainda não decidido) e espera a resposta.
+    fn request_authorization(&self) -> SpeechAuthorization;
+    /// Sonda os dois backends para `locale` (só consulta).
+    fn probe_locale(&self, locale: &str) -> BackendProbe;
+}
+
+/// O Apple Speech de verdade, pela ponte Swift.
+pub struct AppleSpeechPlatform;
+
+impl SpeechPlatform for AppleSpeechPlatform {
+    fn authorization_status(&self) -> SpeechAuthorization {
+        apple::authorization_status()
+    }
+
+    fn request_authorization(&self) -> SpeechAuthorization {
+        // A ponte espera a resposta do macOS: fora da main thread. Pânico na thread = nada decidido.
+        std::thread::spawn(apple::request_authorization)
+            .join()
+            .unwrap_or(SpeechAuthorization::NotDetermined)
+    }
+
+    fn probe_locale(&self, locale: &str) -> BackendProbe {
+        apple::probe_locale(locale, AppleSpeechBackend::Auto)
+    }
+}
+
+/// Pede a permissão de Reconhecimento de Fala só se ela ainda não foi pedida (`NotDetermined`),
+/// avisando antes por `notice`; devolve o estado depois do pedido. Já decidida, só consulta. É o
+/// mesmo caminho do `record`/`transcribe` ([`ensure_speech_ready`]) e do `speech status`.
+pub fn authorize_if_undetermined(
+    platform: &impl SpeechPlatform,
+    notice: impl FnOnce(&str),
+) -> SpeechAuthorization {
+    let auth = platform.authorization_status();
+    if auth != SpeechAuthorization::NotDetermined {
+        return auth;
+    }
+    notice(PERMISSION_PROMPT_NOTICE);
+    platform.request_authorization()
+}
+
+/// Se o `speech status` pode pedir a permissão quando ela ainda não foi pedida.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionPrompt {
+    /// Pede se estiver `NotDetermined` (padrão do `speech status`).
+    IfUndetermined,
+    /// Só consulta (`speech status --no-prompt` e o resumo depois do `speech install`).
+    Never,
+}
+
 /// Garante a permissão de Reconhecimento de Fala e um backend pronto para o idioma, segundo
 /// `KAGE_APPLE_SPEECH_BACKEND` (padrão `auto`). Nada é baixado aqui: se faltarem os assets do
 /// `SpeechAnalyzer`, o erro cita `kage-core speech install <locale>`.
 /// Chame depois de `tcc::ensure_responsible_or_exit()`.
 pub fn ensure_speech_ready(locale: &str) -> Result<(), String> {
-    let mut auth = apple::authorization_status();
-    if auth == SpeechAuthorization::NotDetermined {
-        println!("Pedindo permissão de Reconhecimento de Fala ao macOS…");
-        auth = std::thread::spawn(apple::request_authorization)
-            .join()
-            .unwrap_or(auth);
-    }
+    let auth = authorize_if_undetermined(&AppleSpeechPlatform, |m| println!("{m}"));
     if auth != SpeechAuthorization::Authorized {
         return Err(permission_message(auth));
     }
@@ -153,7 +204,8 @@ pub fn not_ready_message(
     }
 }
 
-/// O que `kage-core speech status <locale>` mostra. Só consulta: não pede permissão nem baixa.
+/// O que `kage-core speech status <locale>` mostra. Nunca baixa nada; com
+/// [`PermissionPrompt::IfUndetermined`], pede a permissão se ela ainda não foi pedida.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeechStatus {
     pub locale: String,
@@ -167,16 +219,38 @@ pub struct SpeechStatus {
 }
 
 impl SpeechStatus {
-    /// Sonda os dois backends (só consulta). Erro só se `KAGE_APPLE_SPEECH_BACKEND` for inválida.
-    pub fn query(locale: &str) -> Result<Self, String> {
+    /// Sonda os dois backends no Apple Speech de verdade; antes, conforme `prompt`, pede a
+    /// permissão (avisando por `notice`). Erro só se `KAGE_APPLE_SPEECH_BACKEND` for inválida.
+    pub fn query(
+        locale: &str,
+        prompt: PermissionPrompt,
+        notice: impl FnOnce(&str),
+    ) -> Result<Self, String> {
         let requested = AppleSpeechBackend::from_env()?;
-        let probe = apple::probe_locale(locale, AppleSpeechBackend::Auto);
-        Ok(Self::from_parts(
+        Ok(Self::query_with(
+            &AppleSpeechPlatform,
             locale,
-            apple::authorization_status(),
             requested,
-            probe,
+            prompt,
+            notice,
         ))
+    }
+
+    /// [`Self::query`] sobre qualquer [`SpeechPlatform`] (testado com um backend falso). A sondagem
+    /// vem depois do pedido: antes da permissão, os backends respondem "permissão ainda não pedida".
+    pub fn query_with(
+        platform: &impl SpeechPlatform,
+        locale: &str,
+        requested: AppleSpeechBackend,
+        prompt: PermissionPrompt,
+        notice: impl FnOnce(&str),
+    ) -> Self {
+        let authorization = match prompt {
+            PermissionPrompt::IfUndetermined => authorize_if_undetermined(platform, notice),
+            PermissionPrompt::Never => platform.authorization_status(),
+        };
+        let probe = platform.probe_locale(locale);
+        Self::from_parts(locale, authorization, requested, probe)
     }
 
     /// Parte pura de [`Self::query`].
@@ -221,9 +295,12 @@ impl SpeechStatus {
             Err(reason) => {
                 lines.push(format!("  em uso ({policy}):  nenhum"));
                 let why = if self.authorization == SpeechAuthorization::NotDetermined {
-                    "permissão ainda não pedida: o `kage-core record` (ou `transcribe`) pede na 1ª \
-                     vez; depois, rode este comando de novo para ver os idiomas."
-                        .to_string()
+                    format!(
+                        "permissão ainda não pedida: `kage-core speech status {}` (sem \
+                         `--no-prompt`), `record` ou `transcribe` pedem; depois, rode este comando \
+                         de novo para ver os idiomas.",
+                        self.locale
+                    )
                 } else {
                     not_ready_message(&self.locale, self.requested, reason, &self.probe)
                 };
@@ -394,7 +471,8 @@ pub fn is_error(ev: &SttStreamEvent) -> bool {
     ev.is_error()
 }
 
-/// Grava as frases finais (sem erros nem vazias) em ordem de tempo.
+/// Grava as frases finais (sem erros nem as sem fala, ver [`crate::speech_text::has_speech`]) em
+/// ordem de tempo.
 pub fn write_transcript(path: &Path, finals: &mut [SttStreamEvent]) -> std::io::Result<()> {
     finals.sort_by_key(|e| {
         (
@@ -405,7 +483,7 @@ pub fn write_transcript(path: &Path, finals: &mut [SttStreamEvent]) -> std::io::
     });
     let body: String = finals
         .iter()
-        .filter(|e| !is_error(e) && !e.text.trim().is_empty())
+        .filter(|e| !is_error(e) && crate::speech_text::has_speech(&e.text))
         .map(|e| format_line(e) + "\n")
         .collect();
     std::fs::write(path, body)
@@ -571,6 +649,125 @@ mod tests {
         );
         assert_eq!(unasked.decision, Err(NotReady::Permission));
         assert!(unasked.lines().join("\n").contains("ainda não pedida"));
+    }
+
+    /// Apple Speech falso: guarda a permissão, conta os pedidos e só mostra os idiomas depois
+    /// da permissão concedida (como o macOS).
+    struct FakeSpeech {
+        auth: std::cell::Cell<SpeechAuthorization>,
+        /// O que a pessoa responde no prompt.
+        answer: SpeechAuthorization,
+        /// O que os backends respondem com a permissão concedida.
+        authorized_probe: BackendProbe,
+        requests: std::cell::Cell<u32>,
+    }
+
+    impl FakeSpeech {
+        fn new(auth: SpeechAuthorization, answer: SpeechAuthorization) -> Self {
+            Self {
+                auth: std::cell::Cell::new(auth),
+                answer,
+                authorized_probe: probe(true, LocaleStatus::Ready, LocaleStatus::Ready),
+                requests: std::cell::Cell::new(0),
+            }
+        }
+
+        fn status(&self, prompt: PermissionPrompt) -> (SpeechStatus, Vec<String>) {
+            let mut notices = Vec::new();
+            let status =
+                SpeechStatus::query_with(self, "pt-BR", AppleSpeechBackend::Auto, prompt, |m| {
+                    notices.push(m.to_string())
+                });
+            (status, notices)
+        }
+    }
+
+    impl SpeechPlatform for FakeSpeech {
+        fn authorization_status(&self) -> SpeechAuthorization {
+            self.auth.get()
+        }
+
+        fn request_authorization(&self) -> SpeechAuthorization {
+            self.requests.set(self.requests.get() + 1);
+            if self.auth.get() == SpeechAuthorization::NotDetermined {
+                self.auth.set(self.answer);
+            }
+            self.auth.get()
+        }
+
+        fn probe_locale(&self, _locale: &str) -> BackendProbe {
+            let both = |s| probe(true, s, s);
+            match self.auth.get() {
+                SpeechAuthorization::Authorized => self.authorized_probe,
+                SpeechAuthorization::NotDetermined => both(LocaleStatus::NeedsAuthorization),
+                _ => both(LocaleStatus::PermissionDenied),
+            }
+        }
+    }
+
+    #[test]
+    fn speech_status_asks_for_permission_when_not_determined_and_shows_the_real_state() {
+        use SpeechAuthorization::{Authorized, Denied, NotDetermined};
+
+        let granted = FakeSpeech::new(NotDetermined, Authorized);
+        let (status, notices) = granted.status(PermissionPrompt::IfUndetermined);
+        assert_eq!(granted.requests.get(), 1, "pede uma vez");
+        assert_eq!(notices, [PERMISSION_PROMPT_NOTICE], "avisa antes do prompt");
+        assert!(PERMISSION_PROMPT_NOTICE.starts_with("Pedindo permissão"));
+        assert_eq!(status.authorization, Authorized);
+        assert_eq!(status.decision, Ok(ResolvedBackend::Analyzer));
+        let text = status.lines().join("\n");
+        assert!(text.contains("permissão:          Authorized"), "{text}");
+        assert!(text.contains("SpeechAnalyzer:     pronto"), "{text}");
+        assert!(text.contains("SFSpeechRecognizer: pronto"), "{text}");
+        assert!(
+            text.contains("em uso (KAGE_APPLE_SPEECH_BACKEND=auto):  SpeechAnalyzer"),
+            "a sondagem vem depois do pedido: {text}"
+        );
+        assert!(!text.contains("ainda não pedida"), "{text}");
+
+        // Recusada no prompt: mostra o estado real e como liberar.
+        let refused = FakeSpeech::new(NotDetermined, Denied);
+        let (status, notices) = refused.status(PermissionPrompt::IfUndetermined);
+        assert_eq!((refused.requests.get(), notices.len()), (1, 1));
+        assert_eq!(status.authorization, Denied);
+        let text = status.lines().join("\n");
+        assert!(text.contains("permissão:          Denied"), "{text}");
+        assert!(text.contains("SpeechAnalyzer:     sem permissão"), "{text}");
+        assert!(text.contains("Ajustes › Privacidade e Segurança"), "{text}");
+
+        // Já decidida: só consulta, sem aviso nem prompt.
+        for decided in [Authorized, Denied] {
+            let fake = FakeSpeech::new(decided, Authorized);
+            let (status, notices) = fake.status(PermissionPrompt::IfUndetermined);
+            assert_eq!(fake.requests.get(), 0, "{decided:?}");
+            assert!(notices.is_empty(), "{decided:?}");
+            assert_eq!(status.authorization, decided);
+        }
+    }
+
+    #[test]
+    fn speech_status_no_prompt_keeps_only_querying() {
+        let fake = FakeSpeech::new(
+            SpeechAuthorization::NotDetermined,
+            SpeechAuthorization::Authorized,
+        );
+        let (status, notices) = fake.status(PermissionPrompt::Never);
+        assert_eq!(fake.requests.get(), 0, "--no-prompt nunca pede");
+        assert!(notices.is_empty());
+        assert_eq!(status.authorization, SpeechAuthorization::NotDetermined);
+        assert_eq!(status.decision, Err(NotReady::Permission));
+        let text = status.lines().join("\n");
+        assert!(text.contains("permissão:          NotDetermined"), "{text}");
+        assert!(
+            text.contains("em uso (KAGE_APPLE_SPEECH_BACKEND=auto):  nenhum"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ainda não pedida")
+                && text.contains("`kage-core speech status pt-BR` (sem `--no-prompt`)"),
+            "diz como pedir: {text}"
+        );
     }
 
     fn final_event(channel: AudioChannelSource, start_ms: u64, text: &str) -> SttStreamEvent {

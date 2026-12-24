@@ -21,7 +21,7 @@
 
 ## Onda 1 (12 tarefas, em 3 lotes de 4 agentes em paralelo): ✅ concluída em 2026-12-11
 
-Resta uma validação em hardware: a T10 (`SpeechAnalyzer`), no roteiro [`como-testar.md` §2j](como-testar.md). Todas as outras estão ✅.
+A T10 (`SpeechAnalyzer`) foi validada em hardware em 2026-12-18; as 12 estão ✅.
 
 Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes rodam **em sequência**: cada um parte do resultado integrado do anterior. Prompts e protocolo em [`prompt-paralelo.md`](prompt-paralelo.md).
 
@@ -265,7 +265,7 @@ Dentro de um lote, nenhuma tarefa edita o mesmo arquivo que outra. Os lotes roda
 
 ### T10: `SpeechAnalyzer` (macOS 26) como backend do Apple Speech · Marco 1, fatia 3
 
-- **Status:** ⏳ pronta, aguardando hardware · **Lote 3** · **Commit:** `b87b6a8` (integrado em `ec695f4`). ABI do Speech sobe para v2; revisor independente sem achados bloqueantes. Roteiro: [`como-testar.md` §2j](como-testar.md). · **Depende de:** T02 integrada (compartilham `kage-core-stt`).
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-18:** `live_probe` 60 s com o SpeechAnalyzer (14 de 14 ao vivo, 0 erros) e com o SFSpeechRecognizer (11 de 11, 0 erros). · **Lote 3** · **Commit:** `b87b6a8` (integrado em `ec695f4`). ABI do Speech sobe para v2; revisor independente sem achados bloqueantes. Roteiro: [`como-testar.md` §2j](como-testar.md). · **Depende de:** T02 integrada (compartilham `kage-core-stt`).
 - **Área:**
   - `native/macos-bridge/Sources/KageMacSpeech/**`;
   - `native/macos-bridge/include/kage_mac_speech.h` e `native/macos-bridge/Sources/KageMacFFI/include/kage_speech_types.h`;
@@ -365,6 +365,14 @@ Antes de despachar qualquer tarefa, o orquestrador escreve a ficha dela (área d
 | T28 | Análise (VAD/STT) num thread próprio com canal limitado (RFC 01 §3.3), para que um `AnalysisSink` lento nunca atrase a drenagem dos anéis; a CLI passa a mostrar `analysis_disabled` | T24 |
 | T29 | Campo `language` no `TranscriptSegment` (bus, storage v4, CLI e STT) | T16 |
 | T30 | Checkout do CI sem `actions/checkout` (repositório SHA-256) | T20 |
+| T31 | Linha do tempo da análise igual à do arquivo (trilha que começa ou volta atrasada) | T28 |
+| T32 | Descartar finais sem texto falado (`"."`, `[BLANK_AUDIO]`) | — |
+| T33 | Watchdog do áudio do sistema ocioso (recuo e saída mais limpa) | — |
+| T34 | `speech status` pede a permissão quando ainda não foi pedida | T32 |
+| T35 | Trocar `serde_yml`/`libyml` (alertas Dependabot #1 e #2, sem correção) por `serde-saphyr` no converter e no summarizer | — |
+| T37 | Pendências da CLI e do STT: `stream_notice` na lib (testes no CI Linux), comentário de `needs_tcc`, `SequentialStats.finals` sem finais sem fala | T32, T33 |
+| T38 | Core de áudio: escrever no disco entre os pedaços de uma lacuna longa e compensar o atraso do reamostrador da análise | T31 |
+| T39 | Remover as 6 dependências declaradas e não usadas; `actions/cache` com Node 24 | — |
 
 ### Divisão em lotes (aprovada pelo mantenedor em 2026-12-15; o lote 4 começa agora)
 
@@ -416,12 +424,173 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 **Lote 6 concluído (2026-12-16):** 6a, 6b e 6c integrados; checagens verdes na árvore final (657 testes passaram, 0 falharam, 9 ignorados; `swift build` ok). ✅ T19, T26, T27, T28; ⏳ hardware T18, T22, T23, T29; ⏳ GitHub T30. Sem revisores independentes neste lote (o limite de uso apertou; os subagentes cobriram os critérios com testes e o orquestrador conferiu a migração v4 e o escape do HTML da T27). **Pendências que o lote deixou:**
 - **CI:** o checkout novo (T30) e o código só-Linux da T21 só rodam depois do push; o job `macos` depende de runner disponível.
-- **Whisper real:** o `WhisperEngine` nunca compilou (sem `cmake`); T17, T26 e T23 dependem do roteiro §2k/§2s.
+- **Whisper real:** o `WhisperEngine` nunca compilou (sem `cmake`); T17, T26 e T23 dependem do roteiro §2k/§2s. **Resolvido em 2026-12-18** (§2r).
 - **Testes com `macos-live`:** o binário de teste não acha `libswift_Concurrency.dylib` (falta `-rpath /usr/lib/swift` no `build.rs` da `kage-core-cli`); hoje roda com `DYLD_FALLBACK_LIBRARY_PATH=/usr/lib/swift`.
 - **Retranscrição:** não reagenda o resumo; um crash no meio da troca pode deixar disco e índice divergentes até a reindexação (`doctor` não avisa).
 - **Whisper:** marcadores como `[BLANK_AUDIO]` não são filtrados; o worker só é procurado ao lado do executável (não em `target/release` quando roda de `target/debug`).
 - **Apple Speech:** uma `CancellationError` externa no analyzer não emite final (a fila espera o prazo).
 - **Logs:** só a CLI está instrumentada; `record`/`transcribe` sem ids de sessão e contagens.
+
+**Push do lote 6 (2026-12-18, aprovado pelo mantenedor):** `origin` em `2db8258`. CI run 50289365775 **verde** nos dois jobs (Linux 8 min, macOS 2 min): checkout SHA-256 (T30) e código só-Linux da T21 confirmados. Aviso não bloqueante: `actions/cache@v4` ainda declara Node 20.
+
+### Hardware em 2026-12-18 (roteiros §2o a §2r)
+
+| Roteiro | Resultado |
+|---|---|
+| §2o LLM real (T15), Gemini | Keychain lido (o macOS pediu a senha das chaves "login", esperado) e HTTP feito; o Gemini respondeu **503 "high demand"**, classificado como `Transient` (correto). O teste usa `max_retries: 0`, então falhou. Falta só o caminho feliz: repetir mais tarde ou com outro modelo/provedor. |
+| §2p `speech status/install` (T22) | `install pt-BR` ok ("✓ assets instalados"); mensagem do `ja-JP` sem assets correta e o áudio gravado mesmo assim. `status` mostra "permissão ainda não pedida" enquanto o `kage-core` não pediu a permissão (o binário tem identidade TCC própria) → **T34**. |
+| §2p/§2j `live_probe` analyzer × legacy (T10, T22) | **SpeechAnalyzer:** 14 de 14 ao vivo, 0 erros, sem `[erro 1110]` nem linhas vazias no silêncio. **SFSpeechRecognizer:** 11 de 11, 0 erros. **T10 validada.** |
+| §2p `record --lang pt-BR --lang-remote en-US` (T16, T29) | Cabeçalho "Você SpeechAnalyzer · Remoto SFSpeechRecognizer": o `auto` caiu no legado para o `en-US` sem assets, como previsto. `language: "pt-BR"` gravado nos segmentos; o `en-US` não apareceu porque o remoto não teve final com texto. |
+| §2p `--json record` (T28) | `analysis_disabled: null`, `analysis_dropped_ms: 0`, `dropped_frames: 0`; parada com Ctrl+C em 84 s, `completed`. |
+| §2q retranscrição (T18) | `transcript.prev.json` criado, `search` acha as sessões, id inexistente dá a mensagem certa. **T18 validada.** |
+| §2r Whisper na CLI (T17, T26, T23) | `whisper-metal` **compilou pela 1ª vez** (25 s); `models download whisper-tiny` ok; `transcribe <arquivo>` e `--session` com `--engine whisper` ok; nenhum worker vivo depois. **T17, T23 validadas.** |
+
+**Achados (viram o lote 7 proposto):**
+- **Linha do tempo da análise deslocada (T31, importante).** Na sessão `1b0b6fba` (`record --json`), os 4 segmentos do `SystemAudio` gravados ao vivo ficaram **8,96 s adiantados** em relação ao arquivo: ao vivo 10.400 / 17.088 / 33.792 / 42.304 ms; Whisper no `audio.flac` 19.360 / 26.048 / 42.752 / 51.264 ms. O `LocalMic` bate nos dois (79.552 ms). O tap do sistema só entregou o 1º frame ~9 s depois do início (3 `StreamRestarted "sem frames"`). No disco, o `DualTrackAligner` completa a trilha atrasada com silêncio; na análise, o `fill_gap_before` só age a partir do 2º pacote (`next_host_ns` começa `None`) e o `stream_ms` conta do 1º frame real. Efeito: timestamps ao vivo errados (`transcript.json`, `live_probe`) e o bleed gate (T16) comparando janelas deslocadas. O arquivo está certo.
+- **Segmento só com pontuação (T32).** Os dois motores gravaram um final `"."` de 0 a 7 s no mic.
+- **Watchdog do tap ocioso (T33).** Sem nada tocando, o tap do sistema não entrega frames e o watchdog reconstrói o Aggregate Device a cada ~3 s; as linhas `[captura] StreamRestarted` poluem a saída de toda sessão.
+- **`speech status` antes da 1ª permissão (T34).** Mostra "permissão ainda não pedida" e nenhum idioma, mesmo depois do `install`.
+
+### Lote 7 (aprovado pelo mantenedor em 2026-12-18): correções do hardware
+
+| Tarefa | Área | Por quê junto |
+|---|---|---|
+| **T31** | `kage-core-audio/src/ingest.rs`, `dsp.rs` | Áreas disjuntas: core de áudio (T31), filtros de texto da CLI (T32), ponte Swift + exibição de eventos (T33), `live.rs` do `speech status` (T34). T32 e T34 tocam em `live.rs` em funções diferentes: T34 integra depois da T32 |
+| **T32** | `kage-core-cli`: `recording.rs`, `transcription.rs`, `transcribe.rs`, `live.rs` (filtro), `examples/live_probe.rs` | |
+| **T33** | `native/macos-bridge/.../ProcessTapCapture.swift`; exibição de `StreamRestarted` em `record.rs` e `examples/live_probe.rs` | |
+| **T34** | `kage-core-cli/src/live.rs` (só o `speech status`) | |
+
+**Lote 7 integrado (2026-12-20):** T32 `167d82b`, T34 `b6a9069`, T33 `263609b`, T31 `8f08168` + `a9b5d24` (correções da revisão). Todas ⏳ hardware (roteiro [`como-testar.md` §2t](como-testar.md)). Revisor independente na T31 (core de áudio): 1 bloqueante (conteúdo real chegando à análise antes do disco quando o alinhador acolchoava uma trilha fora da taxa do disco) e 1 importante (zeros do sistema parado disputando a fila da análise do mic), os dois corrigidos pelo subagente antes da integração. T32, T33 e T34 sem revisor (CLI e exibição, cobertas por testes). **Pendências que o lote deixou:**
+- **Worktrees do Agent tool** nascem agora da `main` do `origin` (`6f5082a`, merge do PR #1, árvore igual à `2db8258`): o passo 0 com `--ff-only` falha. Os 4 subagentes moveram a própria branch para a base do lote (`git switch -C <branch> miyake-san/chore-rust-workspace-setup`), sem perda. O briefing passa a usar esse comando.
+- **T31:** o silêncio de lacunas longas ainda fica inteiro em `disk_out`/`analysis_out` até o próximo `push` (até 30 min quando as duas trilhas param juntas); escrever no disco entre os pedaços resolveria. O atraso do reamostrador da análise (~10 ms) pode ser compensado com `output_delay()`. Uma trilha que atrasa a entrega mais de `max_track_lead_ms` sem parar de capturar continua deslocada (desfazer exigiria descartar áudio).
+- **T32:** o "reconhecidas X de Y" do `record` (`SequentialStats.finals`, em `kage-core-stt`) ainda conta os finais sem fala; um marcador no meio de texto real fica no texto.
+- **T33:** os 7 testes do `stream_notice` só rodam com `macos-live` (fora do CI Linux); promover o módulo para a lib os levaria ao CI. Com o recuo, o `stalled_ms` das reconstruções ociosas chega a 30.000.
+- **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
+- **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
+
+### Lote 8 (aprovado pelo mantenedor em 2026-12-21): segurança de dependências e pendências dos lotes 6 e 7
+
+**Triagem do Dependabot (12 alertas abertos, 3 crates, mesmas versões na `main` e no branch):**
+
+| Crate (lock) | Alertas | Decisão do mantenedor (2026-12-21) |
+|---|---|---|
+| `zip` 8.6.0 | #3 crítico, #4, #6, #7 altos, #5 moderado (`Cargo.lock`); #8–#12 repetem no `Cargo.toml` do converter | **Rota D: dispensar.** O `docx-rs` 0.4.22 (a última) exige `zip ^8.6.0`, então 9.x não entra por upgrade. Todos os avisos são de **leitura/extração** de ZIP (ZIP64, symlinks, AES, *zip cloaking*); o `docx-rs` só usa `ZipWriter` no `pack`, e o único `ZipArchive` do repositório está nos testes, sobre o DOCX gerado por nós. Reavaliar quando o `docx-rs` publicar uma versão com `zip` 9. Sem T36. |
+| `serde_yml` 0.0.12 / `libyml` 0.0.5 | #2 moderado, #1 alto: *unsound* e sem manutenção, sem versão corrigida | **Trocar por `serde-saphyr` 3.1.0** (T35). Desvio da RFC 07 §1 (linha do "Parser YAML"), a registrar no fechamento. |
+
+| Tarefa | Área | Por quê junto |
+|---|---|---|
+| **T35** | `kage-mod-converter` (`markdown.rs`, `Cargo.toml`), `kage-mod-summarizer` (`templates.rs`, `Cargo.toml`), `Cargo.lock` | Áreas disjuntas: módulos de documento (T35), CLI + STT (T37), core de áudio (T38), manifestos e CI (T39). Conflitos só mecânicos: `Cargo.lock` (T35 e T39) e `lib.rs` (adição) |
+| **T37** | `kage-core-cli` (`record.rs`, `record/stream_notice.rs`, `lib.rs`, `main.rs` só o comentário, `speech_text.rs`, `examples/live_probe.rs`), `kage-core-stt` (`sequential.rs`, `lib.rs`, módulo novo) | |
+| **T38** | `kage-core-audio` (`ingest.rs`, `dsp.rs`) | |
+| **T39** | `Cargo.toml` de `kage-mod-scheduler`, `kage-mod-voice-studio`, `kage-mod-dictation`, `kage-mod-mcp`; `.github/workflows/ci.yml`; `Cargo.lock` | |
+
+**Lote 8 integrado (2026-12-21), nesta ordem:** T38 `6c2bf6a` + `d08af45`, T37 `da62338`, T39 `cec2ebd`, T35 `f50596c` (sem conflito; o `Cargo.lock` mesclou sozinho). **Dependabot:** alertas do `zip` (#3 a #12) dispensados no GitHub como `not_used`; #1 e #2 (`libyml`, `serde_yml`) saem da `main` quando o branch chegar nela. **Pendências do lote 6 e 7 que fecharam:** `stream_notice` no CI Linux, comentário de `needs_tcc`, `SequentialStats.finals`, silêncio de lacuna longa em memória, atraso do reamostrador da análise, 6 dependências não usadas, `actions/cache` com Node 24. **Continua aberto:** o rpath do Swift nos testes `macos-live` (`build.rs` do mantenedor), um marcador no meio de texto real (T32), uma trilha que atrasa a entrega sem parar de capturar (T31).
+
+**Ordem de integração:** T38 (revisor independente), T37, T39, T35. **Fora do lote:** o `build.rs` do `kage-core-cli` com `-rpath /usr/lib/swift` (continua modificado e não commitado na árvore do mantenedor; decisão pendente sobre cobrir também os binários de teste do `macos-live`). Corrigido no orquestrador antes do lote: `fix(storage)` do fsync do diretório quando o destino do FLAC não tem pai (`f0c3630`, com teste).
+
+### T35: Trocar o parser YAML por `serde-saphyr` · Marco 2 (segurança de dependências)
+
+- **Status:** ✅ concluída · **Lote 8** · **Depende de:** nada. · **Commit:** `eb402d4` (integrado em `f50596c`). `serde_yml`, `libyml` e `anyhow` saem do lock; `serde-saphyr =3.1.0` (`default-features = false`, `deserialize`). Opções de compatibilidade: `strict_booleans`, `allow_numeric_underscores: false`, `leading_zero_numbers_as_strings`, `MergeKeyPolicy::AsOrdinary`, `NonFiniteFloatPolicy::PassThrough`; teto de 256 KiB e orçamento baixo (profundidade 24, 20 mil eventos/nós, 200 aliases). 13 testes hostis no converter e 4 no summarizer, cada um com limite de 10 s. Diferenças que restam (mais permissivas): tab no início da linha aceito; chave inteira no template do summarizer aceita; inteiro abaixo de `i64::MIN` vira float. `yaml_options()` e `MAX_FRONTMATTER_BYTES` estão duplicados nas duas crates.
+- **Área:** `crates/modules/kage-mod-converter/src/markdown.rs` e `Cargo.toml`; `crates/modules/kage-mod-summarizer/src/templates.rs` e `Cargo.toml`; `Cargo.lock` (só pelo cargo).
+- **Exceções:** os testes dessas duas crates. Nenhum outro arquivo.
+- **Dependência aprovada pelo mantenedor:** `serde-saphyr = "=3.1.0"` (versão exata, sem outras dependências novas diretas; as transitivas dela entram pelo lock). Pode ser preciso ajustar `default-features` (só desserialização). O `rust-version` dela é 1.89 e o toolchain é 1.100.
+- **Ler:** `markdown.rs` (`split_frontmatter`, `yaml_value_to_json`, os testes de frontmatter), `templates.rs` (a leitura do frontmatter dos templates), a documentação do `serde-saphyr` (em especial as opções/orçamento contra alias e aninhamento excessivos), alertas Dependabot #1 e #2 em `tarefas.md` (Lote 8).
+- **Critérios de aceite:**
+  1. `serde_yml` e `libyml` somem do `Cargo.lock` (`cargo tree --workspace --locked -i serde_yml` e `-i libyml` falham com "did not match any packages").
+  2. **Comportamento preservado:** os testes de frontmatter existentes passam sem enfraquecer; YAML inválido continua virando frontmatter vazio; chaves que não são texto continuam ignoradas; tags (`!!str`, `!custom`) continuam virando o valor sem a tag; número, booleano, nulo, lista e mapa aninhado convertem como antes.
+  3. **Entrada hostil não derruba nem trava:** testes (nome citado no relatório) com aninhamento muito profundo, expansão de alias exponencial (*billion laughs*), escalar de vários MiB, chaves duplicadas e bytes inválidos: nenhum pânico, resposta em tempo limitado (use os limites do `serde-saphyr`; se o padrão for frouxo, configure-os) e o resultado é frontmatter vazio ou o valor truncado, nunca memória sem teto.
+  4. O summarizer lê o frontmatter dos templates com o mesmo resultado de antes (testes existentes de `templates.rs` verdes).
+  5. Sem `unsafe` novo, sem `#[allow]` para calar o clippy.
+- **Fora do escopo:** outros parsers de YAML do repositório (não há), mudar o contrato público do `DocumentIr` ou dos templates, qualquer outra dependência.
+
+### T37: Pendências da CLI e do STT (lotes 6 e 7) · Marco 1
+
+- **Status:** ✅ concluída · **Lote 8** · **Depende de:** T32 e T33 integradas. · **Commit:** `ae3a5d4` (integrado em `da62338`). `stream_notice` virou módulo da lib (os 7 testes rodam sem `macos-live`, logo no CI Linux); `has_speech` em `kage_core_stt::speech_text`, reexportado pela CLI; `SequentialStats.finals` só conta finais com fala (`finals_without_speech_are_forwarded_but_not_counted`); comentário de `needs_tcc` corrigido. O teste `a_punctuation_only_final_is_not_a_phrase` (`recording.rs`) passou de `finals == 2` para `1` (o `2` era a pendência da T32).
+- **Área:** `crates/core/kage-core-cli/src/` (`record.rs`, `record/stream_notice.rs` e o destino novo dele, `lib.rs`, `speech_text.rs`, `main.rs` **só o comentário** de `Command::needs_tcc`) e `examples/live_probe.rs`; `crates/core/kage-core-stt/src/` (`sequential.rs`, `lib.rs`, um módulo novo para o `has_speech`).
+- **Exceções:** os testes dessas crates. **Não** mexa no `build.rs` da `kage-core-cli` (modificação do mantenedor, fora do lote).
+- **Ler:** as pendências T32, T33 e T34 do "Lote 7" acima; `speech_text.rs`; `stream_notice.rs` e como `record.rs` e o `live_probe.rs` o incluem (`mod` e `#[path]`); `SequentialStats` e o ponto onde `finals` é incrementado em `sequential.rs`; o comentário de `needs_tcc` e o `speech status`.
+- **Critérios de aceite:**
+  1. **`stream_notice` na lib:** o módulo passa a fazer parte da biblioteca `kage_core_cli` (público o bastante para o exemplo), o `live_probe.rs` o usa pela lib e perde o `#[path]`. Os 7 testes dele rodam **sem a feature `macos-live`** (`cargo test -p kage-core-cli --lib stream_notice`), logo no CI Linux. O comportamento do `record` não muda.
+  2. **Comentário de `needs_tcc`** descreve o que o código faz hoje: `speech status` pede a permissão quando ela está `NotDetermined`, e só consulta com `--no-prompt` (ver T34 e o teste de `needs_tcc` em `main.rs`). Nenhuma mudança de lógica.
+  3. **`SequentialStats.finals` só conta finais com fala.** O `has_speech` sobe para a `kage-core-stt` (módulo próprio, por exemplo `speech_text`), e a CLI o reexporta (`pub use`) para que `kage_core_cli::speech_text::has_speech` continue valendo. Teste com o motor falso emitindo `"."`, `"[BLANK_AUDIO]"` e um texto real: `finals == 1`; `submitted` e `timeouts` não mudam; os finais continuam sendo repassados como antes (o filtro de saída é da CLI).
+  4. Os testes do `has_speech` vão junto para a crate nova do módulo, sem perder nenhum caso.
+- **Fora do escopo:** um marcador entre texto real (continua no texto); mexer na lógica do `SequentialRecognizer`; o `build.rs`.
+
+### T38: Lacunas longas e atraso do reamostrador no `ingest.rs` · Marco 0 (robustez)
+
+- **Status:** ⏳ hardware (roteiro [`como-testar.md` §2u](como-testar.md)) · **Lote 8** · **Depende de:** T31 integrada. · **Commits:** `daab45f` + `682af73` (integrados em `6c2bf6a` e `d08af45`). Lacuna de 20 min: pico de memória pendente de 588 MiB para 1,34 MiB; erro do `stream_ms` da análise de 10–15 ms para menos de 1 ms; WAV a 44,1 kHz de 11,7 ms para 0. **Revisor independente (2 rodadas):** a 1ª achou 1 importante (o alinhamento no meio da lacuna punha silêncio numa trilha com pacotes ainda no anel, deslocando-a: WAV 6.000 ms contra 4.500) e 3 menores; o subagente refez a lacuna como "dívida" paga em pedaços, intercalada com a outra trilha, e a 2ª rodada (probes A/B/C e fuzz de 300 cenários, sem falha nem travamento) liberou. Compensou também o reamostrador do disco e acrescentou o atalho de silêncio na FFT (`process_silence`, igual bit a bit). **Fica registrado:** com a fila padrão da análise (5 s por trilha), uma lacuna muito longa enche o orçamento e o resto é descartado e contado em `analysis_dropped_ms`; a trilha com dívida não drena o próprio anel enquanto paga (lacuna próxima de 30 min com disco lento pode estourar o anel); com `max_track_lead_ms` menor que 250 ms o caminho `stuck` poderia reintroduzir o deslocamento (não reproduzido); a doc do módulo diz "~1 MiB" de pico, mas com backlog no anel da outra trilha o pico chega a ~5 s por trilha.
+- **Área:** `crates/core/kage-core-audio/src/ingest.rs` e `src/dsp.rs`.
+- **Exceções:** nenhuma. `recorder.rs`, a ponte Swift, a CLI e o bus não mudam.
+- **Ler:** a pendência "T31" do "Lote 7" acima; `fill_gap_before`, `push_silence`, `DiskPath`, `insert_alignment_silence`, `run`; `dsp.rs`; fichas da T24, T28 e T31; a API do reamostrador usado (`rubato`: o atraso de saída, `output_delay`).
+- **Critérios de aceite:**
+  1. **Lacuna longa em pedaços:** o silêncio de uma trilha que para e volta (ou que as duas param juntas) é escrito no `.wav.part` **entre os pedaços** (no máximo ~1 s de áudio por vez), em vez de ficar inteiro em `disk_out`/`analysis_out` até o próximo `push`. Teste com uma lacuna de dezenas de minutos de relógio sintético: o pico do buffer pendente (medido por um contador ou gancho de teste) fica limitado ao tamanho do pedaço, e o WAV final continua com a duração do relógio (±50 ms).
+  2. **Atraso do reamostrador da análise (~10 ms) compensado** com o `output_delay` do reamostrador: o `stream_ms` entregue ao sink não adianta nem atrasa por causa dele. Os testes de linha do tempo (`assert_timeline`) passam a exigir erro ≤ 5 ms na análise (hoje 10–15 ms), sem afrouxar o do WAV (0 ms a 48 kHz).
+  3. **Garantias anteriores intactas:** bloco no disco antes da análise (T24), sink lento não atrasa a gravação (T28), análise do mic espera no máximo `max_track_lead_ms` por uma trilha parada e invariante da linha do tempo (T31). Todos os testes existentes passam sem enfraquecer.
+  4. O relatório diz o que foi medido: pico de memória na lacuna longa antes e depois, e o erro de `stream_ms` antes e depois.
+- **Fora do escopo:** o caso de uma trilha que atrasa a entrega sem parar de capturar (desfazer exigiria descartar áudio); mudar o laço de disco síncrono; o watchdog da ponte.
+
+### T39: Dependências não usadas e `actions/cache` com Node 24 · Marco 1 (higiene)
+
+- **Status:** ✅ concluída (o `actions/cache@v6` só se confirma no CI, depois do push) · **Lote 8** · **Depende de:** nada. · **Commit:** `7346cf9` (integrado em `cec2ebd`). As 6 linhas saíram (confirmadas por `grep`; sobram só comentários `//!`), `Cargo.lock` com −6 linhas e nenhuma versão subindo; as 2 ocorrências de `actions/cache` viraram `@v6` e o comentário do cabeçalho do `ci.yml` foi ajustado no fechamento.
+- **Área:** `Cargo.toml` de `kage-mod-scheduler`, `kage-mod-voice-studio`, `kage-mod-dictation` e `kage-mod-mcp`; `.github/workflows/ci.yml`; `Cargo.lock` (só pelo cargo).
+- **Exceções:** nenhuma.
+- **Ler:** a pendência "Manifestos" do "Onda 2: lote 4" acima; os `use` de cada uma dessas crates.
+- **Dependências a remover** (declaradas e não usadas; **confirme cada uma** com `grep` no `src/`, nos `tests/` e nos `examples/` antes de remover, e pare se alguma for usada): scheduler → `kage-core-storage` e `kage-mod-converter`; voice-studio → `kage-core-stt`; dictation → `kage-core-audio` e `kage-core-stt`; mcp → `kage-core-storage`.
+- **Critérios de aceite:**
+  1. As 6 linhas saem dos manifestos; `cargo build --workspace --locked` e a suíte completa passam; `./scripts/verify-boundaries.sh` verde.
+  2. O `Cargo.lock` muda só pelo que o cargo remove (nenhuma versão sobe).
+  3. As duas ocorrências de `actions/cache@v4` em `ci.yml` viram `actions/cache@v6` (o `action.yml` do tag `v6` declara `using: 'node24'`; conferido pelo orquestrador em 2026-12-21). Nada mais no workflow muda.
+- **Fora do escopo:** fixar ações por SHA; `.github/dependabot.yml`; atualizar qualquer outra dependência.
+
+### T31: Linha do tempo da análise igual à do arquivo · Marco 1 (qualidade da transcrição)
+
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-21** (sessão `ed28b5f0`, 90 s com pausa no vídeo): os `start_ms` do `SystemAudio` ao vivo e do Whisper sobre o arquivo batem (31.744, 41.760 e 51.776 ms exatos; o 1º difere 0,4 s, segmentação), e `audio_seconds` 90,013. Antes eram 8,96 s de diferença. · **Lote 7** · **Depende de:** T28 integrada. · **Commits:** `e86a280` + `b7e32d0` (integrados em `8f08168` e `a9b5d24`). `T0` = 1º pacote de qualquer trilha; a trilha atrasada insere ela mesma o silêncio de alinhamento pelos seus dois reamostradores (o alinhador vira rede de segurança, com folga de 250 ms); orçamento da fila da análise por trilha. Teste (c) antigo: WAV de 20,5 s para 16 s (silêncio em dobro confirmado); o arquivo antigo também deslocava a trilha atrasada em −400 a −500 ms. Erro medido: 0 ms no WAV a 48 kHz, 10–15 ms no sink. Revisor: 1 bloqueante + 1 importante, corrigidos.
+- **Área:** `crates/core/kage-core-audio/src/ingest.rs` e `crates/core/kage-core-audio/src/dsp.rs` (`DualTrackAligner`).
+- **Exceções:** nenhuma. `recorder.rs`, a ponte Swift, a CLI e o bus não mudam.
+- **Ler:** o achado "Linha do tempo da análise deslocada" acima; `ingest.rs` inteiro (`fill_gap_before`, `DiskPath`, `run`); `dsp.rs` (`DualTrackAligner`); fichas da T24 e da T28.
+- **Critérios de aceite:**
+  1. **Invariante:** uma amostra capturada no instante de host `T`, em qualquer trilha, fica no frame `(T − T0) × taxa` do WAV e chega ao sink com `stream_ms` correspondente, os dois com erro ≤ 20 ms. `T0` é o `host_time_ns` do 1º pacote de qualquer trilha da sessão.
+  2. Testes com `host_time_ns` sintético para: (a) a trilha do sistema começando 9 s depois do mic; (b) o mic começando depois do sistema; (c) uma trilha parando 5 s no meio e voltando; (d) uma trilha parando até o fim.
+  3. **Confirmar ou descartar a hipótese de silêncio em dobro:** quando uma trilha para no meio, o alinhador já a completa acima de `max_track_lead_ms`; quando ela volta, o `fill_gap_before` insere a lacuna inteira de novo. O relatório diz o que o teste (c) mostrou antes da correção.
+  4. A duração do WAV continua igual à do relógio de parede (erro ≤ 50 ms) nos 4 cenários.
+  5. As garantias da T24 e da T28 continuam: bloco no disco antes da análise, e a análise do mic espera no máximo `max_track_lead_ms` por uma trilha do sistema parada.
+- **Fora do escopo:** o watchdog da ponte (T33); corrigir os timestamps de sessões já gravadas (`transcribe --session` refaz a partir do arquivo).
+
+### T32: Descartar finais sem texto falado · Marco 1
+
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-21:** ao vivo (6 finais, 4 segmentos, nenhum `"."`) e pelo Whisper com o release recompilado (9 → 8 segmentos, o `"."` de 0–5 s sumiu; sessão `ed28b5f0`). · **Lote 7** · **Depende de:** nada. · **Commit:** `9f93d4d` (integrado em `167d82b`). `speech_text::has_speech` (tira marcadores em `[]`, `()`, `（）`, `【】` e exige um `is_alphanumeric`) usado no `record`, `transcribe`, `live` e `live_probe`; parciais sem fala também saem da legenda.
+- **Área:** `crates/core/kage-core-cli/src/` (`recording.rs`, `transcription.rs`, `transcribe.rs`, `live.rs`: só os filtros de texto vazio) e `examples/live_probe.rs`.
+- **Exceções:** nenhuma.
+- **Ler:** os filtros `!e.text.trim().is_empty()` desses arquivos; a pendência "marcadores do Whisper" do lote 6.
+- **Critérios de aceite:**
+  1. Um helper único decide se um final tem fala: depois de tirar marcadores entre colchetes ou parênteses (`[BLANK_AUDIO]`, `[Música]`, `(risos)`), precisa sobrar pelo menos uma letra ou dígito. Todos os pontos acima o usam.
+  2. Finais como `"."`, `"..."`, `"[BLANK_AUDIO]"` e `"(música)"` não entram no `transcript.json`/`.txt` nem na legenda ao vivo, e não contam como frase. Texto com acento, número ou ideograma (`"Ok."`, `"12"`, `"はい"`) continua.
+  3. Testes unitários do helper e um teste de sessão com o motor falso emitindo `"."`.
+- **Fora do escopo:** mudar o reconhecedor; filtrar alucinações do Whisper com texto real.
+
+### T33: Watchdog do áudio do sistema ocioso · Marco 0 (robustez)
+
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-21:** rodada A (watchdog ligado) com uma linha `StreamRestarted` e uma "áudio do sistema ocioso"; rodada B (`KAGE_TAP_WATCHDOG=off`, 60,1 s, play depois do silêncio) sem nenhum `StreamRestarted` e com o áudio do sistema entrando sozinho quando o vídeo tocou (sessão `2026-12-21_16-56`). **Achado:** o tap ocioso volta sem reconstrução; a reconstrução ociosa (com recuo até 30 s) fica como seguro contra um travamento real, e desligá-la por padrão é decisão futura. · **Lote 7** · **Depende de:** nada. · **Commit:** `8a61052` (integrado em `263609b`). Recuo 3, 6, 12, 24, até 30 s sem frames; `KAGE_TAP_WATCHDOG=off`; `record`/`live_probe` mostram o 1º `StreamRestarted` e depois "áudio do sistema ocioso: nada tocando" (`record/stream_notice.rs`, incluído pelo `live_probe` via `#[path]`). ABI sem mudança.
+- **Área:** `native/macos-bridge/Sources/KageMacAudio/ProcessTapCapture.swift` (watchdog) e a exibição de `StreamRestarted` em `crates/core/kage-core-cli/src/record.rs` e `examples/live_probe.rs`.
+- **Exceções:** nenhuma. A ABI da ponte não muda.
+- **Ler:** `checkStreams`/`restartSystem` no Swift; o achado "Watchdog do tap ocioso" acima.
+- **Critérios de aceite:**
+  1. Reconstruções seguidas do sistema **sem nenhum frame entre elas** recuam o intervalo (3 s, 6 s, 12 s, até 30 s). Um stall depois de frames fluindo continua sendo tratado em 1,5 s.
+  2. A CLI mostra o 1º `StreamRestarted` de uma sequência ociosa e depois uma linha só ("áudio do sistema ocioso: nada tocando"), não uma linha a cada reconstrução; o `--json` e o bus continuam recebendo todos.
+  3. Uma variável de diagnóstico (`KAGE_TAP_WATCHDOG=off`) desliga só a reconstrução por falta de frames, para o mantenedor testar se o tap volta sozinho quando o áudio começa.
+  4. `swift build` verde; roteiro de hardware no relatório: `record` 60 s com 20 s de silêncio antes de tocar um vídeo, com e sem a variável, comparando quanto do início do vídeo entra no arquivo.
+- **Fora do escopo:** trocar o tap por outra API; mudar o watchdog do mic.
+
+### T34: `speech status` pede a permissão · Marco 1
+
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-21:** `--no-prompt` mostrou `NotDetermined` sem prompt (o binário recompilado tem identidade TCC nova); sem a flag, pediu e mostrou `Authorized` com os dois backends prontos; `--json` limpo. · **Lote 7** · **Depende de:** nada. · **Commit:** `85d64d0` (integrado em `b6a9069`). Trait `SpeechPlatform` com backend falso; `authorize_if_undetermined` compartilhado com o `ensure_speech_ready`; `--no-prompt` só consulta; no `--json` o aviso vai para o stderr.
+- **Área:** `crates/core/kage-core-cli/src/live.rs` (só o `speech status`) e o teste dele.
+- **Exceções:** nenhuma.
+- **Ler:** `speech_status`/`SpeechStatus` e `ensure_speech_ready` em `live.rs`; a linha §2p da tabela de hardware acima.
+- **Critérios de aceite:**
+  1. Com a permissão `NotDetermined`, `kage-core speech status <locale>` pede a permissão (a mesma chamada do `ensure_speech_ready`, com a mensagem "Pedindo permissão…") e mostra o estado real depois. `--no-prompt` mantém o comportamento atual.
+  2. Teste com o backend falso cobrindo os dois caminhos; a chamada real fica no roteiro de hardware.
+- **Fora do escopo:** identidade TCC das CLIs (decisão 4 em aberto).
 
 **Sublote 6b integrado (2026-12-16):** T26 `7981475`, T18 `0e4c45b`, T22 `a0aa7e5` (conflito de adição no `main.rs` resolvido pelo orquestrador). Checagens verdes (635 testes, 0 falhas, 7 ignorados; `swift build` ok). Ordem de integração do **6c: T28, T23**.
 
@@ -442,7 +611,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T23: `transcribe --engine whisper` · Marco 1
 
-- **Status:** ⏳ hardware (Whisper real exige `cmake`) · **Lote 6c** · **Depende de:** T16, T17, T18, T26 e T29 integradas. · **Commit:** `1413ec1` (integrado em `3dcb5e0`). `transcribe --engine apple|whisper [--model] [--worker]`; worker por `--worker` > `KAGE_WORKER_STT` > ao lado do `current_exe()`; modelo verificado no diretório do `ModelManager`; o worker é aquecido (1 s de silêncio) antes de criar a sessão, o que pega o worker compilado sem a feature `whisper`. Sem TCC e sem `macos-live`. `SttEngine::failure`: falha do STT não grava transcript parcial (arquivo: sessão fechada sem transcript; sessão: transcript antigo intacto). 2 testes `#[ignore]` com o worker real + `FakeEngine` (rodados pelo subagente). Sem revisor independente.
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-18** (§2r): arquivo e `--session` com `--engine whisper --model whisper-tiny`, nenhum worker vivo depois. · **Lote 6c** · **Depende de:** T16, T17, T18, T26 e T29 integradas. · **Commit:** `1413ec1` (integrado em `3dcb5e0`). `transcribe --engine apple|whisper [--model] [--worker]`; worker por `--worker` > `KAGE_WORKER_STT` > ao lado do `current_exe()`; modelo verificado no diretório do `ModelManager`; o worker é aquecido (1 s de silêncio) antes de criar a sessão, o que pega o worker compilado sem a feature `whisper`. Sem TCC e sem `macos-live`. `SttEngine::failure`: falha do STT não grava transcript parcial (arquivo: sessão fechada sem transcript; sessão: transcript antigo intacto). 2 testes `#[ignore]` com o worker real + `FakeEngine` (rodados pelo subagente). Sem revisor independente.
 - **Área:** `crates/core/kage-core-cli/src/{transcribe.rs, transcription.rs}`; em `main.rs`, só os argumentos do `transcribe`; `crates/core/kage-core-cli/Cargo.toml` (se precisar de feature).
 - **Exceções:** nenhuma. `record` com Whisper fica fora (a T28 mexe no `record.rs`).
 - **Ler:** fichas da T17, T18, T26 e T29; `kage-core-stt/src/whisper_worker.rs` (`WhisperWorkerConfig`, `WhisperWorkerProvider`) e `src/models.rs` (catálogo: `whisper-large-v3-turbo-q5_0`, `whisper-tiny`); `transcription.rs` (`retranscribe_session`, motor falso); `como-testar.md` §2k.
@@ -474,7 +643,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T22: Pendências da T10 (Apple Speech) · Marco 1
 
-- **Status:** ⏳ hardware · **Lote 6b** · **Depende de:** T10 integrada (a validação em hardware da T10 continua pendente; esta tarefa não depende do resultado). · **Commit:** `9e26c2f` (integrado em `a0aa7e5`, conflito de adição no `main.rs` resolvido pelo orquestrador). `kage-core speech status|install <locale>`; backend visível no `record`/`live_probe`; mensagens citam o comando; `teardown` do analyzer em toda falha (Swift); "nenhuma fala detectada" (`kAFAssistantErrorDomain` 1110 e 203) vira final vazio via `KAGE_SPEECH_ERR_NO_SPEECH = -8` (**ABI do Speech v3**). Achado: o binário de teste com `macos-live` não acha `libswift_Concurrency.dylib` (falta rpath em `build.rs`); rodar com `DYLD_FALLBACK_LIBRARY_PATH=/usr/lib/swift`.
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-18** (§2p): `install`, mensagem do idioma sem assets, backend visível e silêncio sem `[erro 1110]`. O `status` antes da 1ª permissão ficou para a T34. · **Lote 6b** · **Depende de:** T10 integrada (a validação em hardware da T10 continua pendente; esta tarefa não depende do resultado). · **Commit:** `9e26c2f` (integrado em `a0aa7e5`, conflito de adição no `main.rs` resolvido pelo orquestrador). `kage-core speech status|install <locale>`; backend visível no `record`/`live_probe`; mensagens citam o comando; `teardown` do analyzer em toda falha (Swift); "nenhuma fala detectada" (`kAFAssistantErrorDomain` 1110 e 203) vira final vazio via `KAGE_SPEECH_ERR_NO_SPEECH = -8` (**ABI do Speech v3**). Achado: o binário de teste com `macos-live` não acha `libswift_Concurrency.dylib` (falta rpath em `build.rs`); rodar com `DYLD_FALLBACK_LIBRARY_PATH=/usr/lib/swift`.
 - **Área:**
   - `crates/core/kage-core-stt/src/**`, **exceto** `whisper_worker.rs` e `Cargo.toml` (T26);
   - `native/macos-bridge/**`;
@@ -492,7 +661,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T18: `kage-core transcribe --session <id>` (retranscrever) · Marco 1
 
-- **Status:** ⏳ hardware · **Lote 6b** · **Depende de:** T01, T06, T16 e T29 integradas. · **Commit:** `e3caf64` (integrado em `0e4c45b`). `SessionStore::replace_transcript` (valida tudo antes, grava os arquivos por escrita atômica, troca o índice numa transação; em erro devolvido, restaura os 3 arquivos) e `find_sessions_by_id_prefix`. Falha injetada em 4 pontos testada. **Limite documentado:** se o processo morrer entre os arquivos e o commit, disco e índice podem divergir até a próxima troca/reindexação (`transcript.prev.json` guarda o antigo). Retranscrever não muda `metadata.json` nem reagenda o resumo.
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-18** (§2q, Apple e Whisper). · **Lote 6b** · **Depende de:** T01, T06, T16 e T29 integradas. · **Commit:** `e3caf64` (integrado em `0e4c45b`). `SessionStore::replace_transcript` (valida tudo antes, grava os arquivos por escrita atômica, troca o índice numa transação; em erro devolvido, restaura os 3 arquivos) e `find_sessions_by_id_prefix`. Falha injetada em 4 pontos testada. **Limite documentado:** se o processo morrer entre os arquivos e o commit, disco e índice podem divergir até a próxima troca/reindexação (`transcript.prev.json` guarda o antigo). Retranscrever não muda `metadata.json` nem reagenda o resumo.
 - **Área:**
   - `crates/core/kage-core-cli/src/{transcribe.rs, transcription.rs}` e, em `main.rs`, só os argumentos do `transcribe`;
   - `crates/core/kage-core-storage/src/session_store.rs` (API nova de substituição do transcript) e `src/lib.rs` (reexport, se preciso).
@@ -508,7 +677,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T29: Campo `language` no `TranscriptSegment` · Marco 1 (decisão do mantenedor, 2026-12-16)
 
-- **Status:** ⏳ hardware (`record` real) · **Lote 6a** · **Depende de:** T16 integrada. · **Commits:** `156ca0a` + `6be4fd7` (integrados em `c9d9785` e `d4a4ce9`; o segundo com exceção de área para uma chamada no `record.rs`, omissão da ficha). Migração `core_storage` v4: `ALTER TABLE transcript_segments ADD COLUMN language TEXT`. `SttStreamEvent` não ganhou idioma: ele vem de quem monta a sessão do canal (`to_segment_in`). Whisper: idioma do pedido, senão o da configuração, senão `None`.
+- **Status:** ✅ concluída · **Hardware 2026-12-18:** `language: "pt-BR"` gravado pelo `record` e pelo Whisper; e, em 2026-12-21, `en-US` nos 5 segmentos `SystemAudio` de `record --lang pt-BR --lang-remote en-US` (sessão `2026-12-21_16-56`). · **Lote 6a** · **Depende de:** T16 integrada. · **Commits:** `156ca0a` + `6be4fd7` (integrados em `c9d9785` e `d4a4ce9`; o segundo com exceção de área para uma chamada no `record.rs`, omissão da ficha). Migração `core_storage` v4: `ALTER TABLE transcript_segments ADD COLUMN language TEXT`. `SttStreamEvent` não ganhou idioma: ele vem de quem monta a sessão do canal (`to_segment_in`). Whisper: idioma do pedido, senão o da configuração, senão `None`.
 - **Área:**
   - `crates/core/kage-core-bus/src/lib.rs`: só o `TranscriptSegment` (e testes de serde dele);
   - `crates/core/kage-core-storage/**`, exceto `src/vault/**`, `src/router_jobs.rs` e `src/pipeline_jobs.rs`; migração nova `core_storage` v4 (`0004_…sql`);
@@ -529,7 +698,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T30: Checkout do CI num repositório SHA-256 · Marco 1 (empacotamento)
 
-- **Status:** ⏳ primeiro run no GitHub · **Lote 6a** · **Depende de:** T20 integrada. · **Commit:** `d4e877b` (integrado em `7795dde`). Checkout por `git` explícito (`--object-format=sha256`, fetch do commit, token só no processo do fetch via `GIT_CONFIG_*` e mascarado); em PR, testa o `head.sha`. Testado localmente num repositório SHA-256 via `file://`; o header HTTPS real só roda no GitHub.
+- **Status:** ✅ concluída · **Confirmada no GitHub 2026-12-18** (run 50289365775 verde). · **Lote 6a** · **Depende de:** T20 integrada. · **Commit:** `d4e877b` (integrado em `7795dde`). Checkout por `git` explícito (`--object-format=sha256`, fetch do commit, token só no processo do fetch via `GIT_CONFIG_*` e mascarado); em PR, testa o `head.sha`. Testado localmente num repositório SHA-256 via `file://`; o header HTTPS real só roda no GitHub.
 - **Área:** `.github/workflows/ci.yml`.
 - **Exceções:** nenhuma.
 - **Contexto:** o 1º run (49834538613, 2026-12-16) falhou no checkout do job `linux`: o repositório usa `objectformat = sha256`, e o `actions/checkout@v4` faz `git init` em SHA-1 e depois `git fetch origin +<sha-256>`, que responde "couldn't find remote ref". O job `macos` não conseguiu runner (capacidade do GitHub).
@@ -638,7 +807,7 @@ Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core
 
 ### T21: Motor PDF num worker encerrável · Marco 2, fatia 3 (RFC 07 risco #7)
 
-- **Status:** ⏳ primeiro run do CI Linux · **Lote 5** · **Depende de:** T04 e T13 integradas. · **Commits:** `6baea7e` + `446c5bb` (integrados em `09d4f0d` e `c477116`). Revisor independente: sem bloqueantes; ajustes aplicados (vigia do pai sem corrida + `PR_SET_PDEATHSIG` no Linux; estouro de memória no Linux reconhecido também por `SIGABRT`/pânico de alocação; tetos do protocolo nos dois lados; `rlim_t` sem assumir 64 bits). Um processo por documento; padrões 30 s e 1 GiB. macOS: `proc_pid_rusage` a cada 50 ms (limite não rígido); Linux: `setrlimit(RLIMIT_AS)` + `MALLOC_ARENA_MAX=2`; todos os Unix: `RLIMIT_CORE=0`. Benchmark em `--release` pelo worker: mediana 37–38 ms (meta < 300 ms). `kage convert --to pdf` usa o worker (`kage __pdf-worker`). **O código só-Linux nunca foi compilado aqui**: o job `linux` do CI é o primeiro teste.
+- **Status:** ✅ concluída · **Código só-Linux compilado e testado no CI 2026-12-18** (run 50289365775). · **Lote 5** · **Depende de:** T04 e T13 integradas. · **Commits:** `6baea7e` + `446c5bb` (integrados em `09d4f0d` e `c477116`). Revisor independente: sem bloqueantes; ajustes aplicados (vigia do pai sem corrida + `PR_SET_PDEATHSIG` no Linux; estouro de memória no Linux reconhecido também por `SIGABRT`/pânico de alocação; tetos do protocolo nos dois lados; `rlim_t` sem assumir 64 bits). Um processo por documento; padrões 30 s e 1 GiB. macOS: `proc_pid_rusage` a cada 50 ms (limite não rígido); Linux: `setrlimit(RLIMIT_AS)` + `MALLOC_ARENA_MAX=2`; todos os Unix: `RLIMIT_CORE=0`. Benchmark em `--release` pelo worker: mediana 37–38 ms (meta < 300 ms). `kage convert --to pdf` usa o worker (`kage __pdf-worker`). **O código só-Linux nunca foi compilado aqui**: o job `linux` do CI é o primeiro teste.
 - **Área:**
   - `crates/modules/kage-mod-converter/src/pdf/**` (por exemplo `pdf/worker.rs` e `pdf/isolated.rs`, novos);
   - `crates/modules/kage-mod-converter/src/bin/kage-pdf-worker.rs` (novo);
@@ -670,7 +839,7 @@ Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core
 
 ### T16: Idioma por canal + "bleed gate" · Marco 1 (qualidade da transcrição)
 
-- **Status:** ⏳ hardware · **Lote 5** · **Depende de:** T01 integrada. · **Commit:** `f82888e` (integrado em `825d7dd`). Sem revisor independente (só CLI, tudo coberto por testes sintéticos). Bleed gate em `kage-core-cli/src/bleed.rs`: RMS em janelas de 40 ms, referência = máximo do sistema em −300/+80 ms, razão 0,25, fala passa com 240 ms de voz própria; ligado por padrão no `record` dual-track e no `transcribe` estéreo (`--no-bleed-gate`, `--bleed-ratio`). **Desvio:** o `TranscriptSegment` não tem campo de idioma, então o idioma por canal vale no reconhecedor e o `language_hint` fica na sessão (campo por segmento = decisão do mantenedor). Corrigido de passagem: `transcribe --channel mic` com arquivo mono.
+- **Status:** ⏳ hardware · **Hardware 2026-12-18:** `--lang-remote` ok (backend por canal); o bleed gate rodou (0 descartes) mas ainda falta o teste de eco sem fone (§2n), e ao vivo ele compara janelas deslocadas quando a trilha do sistema começa atrasada (T31). · **Lote 5** · **Depende de:** T01 integrada. · **Commit:** `f82888e` (integrado em `825d7dd`). Sem revisor independente (só CLI, tudo coberto por testes sintéticos). Bleed gate em `kage-core-cli/src/bleed.rs`: RMS em janelas de 40 ms, referência = máximo do sistema em −300/+80 ms, razão 0,25, fala passa com 240 ms de voz própria; ligado por padrão no `record` dual-track e no `transcribe` estéreo (`--no-bleed-gate`, `--bleed-ratio`). **Desvio:** o `TranscriptSegment` não tem campo de idioma, então o idioma por canal vale no reconhecedor e o `language_hint` fica na sessão (campo por segmento = decisão do mantenedor). Corrigido de passagem: `transcribe --channel mic` com arquivo mono.
 - **Área:**
   - `crates/core/kage-core-cli/src/{main.rs, record.rs, recording.rs, live.rs, transcribe.rs, transcription.rs}`;
   - `crates/core/kage-core-cli/src/bleed.rs` (novo) e o `pub mod`/`mod` no `lib.rs` da CLI;
@@ -765,7 +934,7 @@ Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core
 
 ### T17: `kage-worker-stt` com Whisper isolado · Marco 1, fatia 3
 
-- **Status:** ⏳ pronta, aguardando hardware · **Lote 4** · **Depende de:** T02 integrada. Catálogo: SHA-256 oficial decidido (ver acima). · **Commits:** `19fffbd` + `b8a6a2d` (integrados em `4a57e1e` e `9bff4df`). Revisor independente: sem bloqueantes; 3 ajustes aplicados (falha fatal do worker vira `Transient`, não `Auth`; prazo do pedido proporcional à duração do áudio; teste de ociosidade estável). **A feature `whisper` NÃO foi compilada** (sem `cmake`): o `WhisperEngine` foi conferido à mão contra o código do `whisper-rs` 0.16.0, mas nunca passou por type-check. Roteiro: [`como-testar.md` §2k](como-testar.md). **Pendências:** crate `kage-worker-protocol` para desfazer o ciclo `kage-core-stt` ↔ `kage-worker-stt`; mover `whisper.rs` para o binário (o `whisper-rs` vazaria com `--all-features`); variante `Unavailable` no `ProviderFailure`; `InvalidRequest` bloqueia o failover; cópias de até 64 MiB do PCM; reusar o `WhisperState`.
+- **Status:** ✅ concluída · **Validada em hardware 2026-12-18:** `whisper-metal` compilou e transcreveu pela CLI (§2r). · **Lote 4** · **Depende de:** T02 integrada. Catálogo: SHA-256 oficial decidido (ver acima). · **Commits:** `19fffbd` + `b8a6a2d` (integrados em `4a57e1e` e `9bff4df`). Revisor independente: sem bloqueantes; 3 ajustes aplicados (falha fatal do worker vira `Transient`, não `Auth`; prazo do pedido proporcional à duração do áudio; teste de ociosidade estável). **A feature `whisper` NÃO foi compilada** (sem `cmake`): o `WhisperEngine` foi conferido à mão contra o código do `whisper-rs` 0.16.0, mas nunca passou por type-check. Roteiro: [`como-testar.md` §2k](como-testar.md). **Pendências:** crate `kage-worker-protocol` para desfazer o ciclo `kage-core-stt` ↔ `kage-worker-stt`; mover `whisper.rs` para o binário (o `whisper-rs` vazaria com `--all-features`); variante `Unavailable` no `ProviderFailure`; `InvalidRequest` bloqueia o failover; cópias de até 64 MiB do PCM; reusar o `WhisperState`.
 - **Área:**
   - `crates/core/kage-worker-stt/**` (crate nova: biblioteca com o protocolo e o binário `kage-worker-stt`);
   - `crates/core/kage-core-stt/src/whisper_worker.rs` (novo: o **cliente** que sobe o worker e implementa `SttProvider`), mais `pub mod` no `lib.rs` e dependências no `Cargo.toml` da crate;
@@ -784,7 +953,7 @@ Ordem de integração: **T24, T25, T21, T16, T15**. As tarefas que mexem no core
 
 ### T20: CI mínimo (Linux) e diagramas de arquitetura · Marco 1 (empacotamento) / documentação
 
-- **Status:** ⏳ pronta, aguardando o primeiro run do CI · **Lote 4** · **Depende de:** nada. · **Commit:** `d971857` (integrado em `3b31d09`). Nenhum linter de Actions estava instalado e não havia alvo Linux para `cargo check`: o workflow só foi validado como YAML. Ações usadas: `actions/checkout@v4` e `actions/cache@v4` (tag major, não SHA). Diagramas atualizados depois da T13/T14/T17. Roteiro: [`como-testar.md` §2l](como-testar.md).
+- **Status:** ✅ concluída · **CI verde em 2026-12-18** (run 50289365775, depois da T30). · **Lote 4** · **Depende de:** nada. · **Commit:** `d971857` (integrado em `3b31d09`). Nenhum linter de Actions estava instalado e não havia alvo Linux para `cargo check`: o workflow só foi validado como YAML. Ações usadas: `actions/checkout@v4` e `actions/cache@v4` (tag major, não SHA). Diagramas atualizados depois da T13/T14/T17. Roteiro: [`como-testar.md` §2l](como-testar.md).
 - **Área:** `.github/workflows/**` (novo) e `docs/architecture/diagrams/**` (novo). **Nenhum código Rust ou Swift.**
 - **Exceções:** nenhuma. Se o CI exigir mudar `Cargo.toml`, `cfg` ou código para compilar em Linux, **não mude**: descreva no relatório o que quebra e onde.
 - **Ler:** `.agents/references/github-actions-ci-cd-best-practices.instructions.md`; RFC 07 §2 (fronteiras) e a seção de CI/empacotamento (procure `ci-release`); ADR-0001 e ADR-0004; `scripts/verify-boundaries.sh`; `AGENTS.md` §2 e §3.

@@ -106,6 +106,34 @@ private let stallThresholdMs: UInt32 = 1_500
 private let watchdogIntervalMs = 500
 /// Intervalo mínimo entre reinícios do mesmo stream (evita loop de reconstrução).
 private let minRestartIntervalSec: TimeInterval = 3
+/// Teto do recuo entre reconstruções do sistema sem nenhum frame entre elas (T33).
+private let maxIdleRestartIntervalSec: TimeInterval = 30
+
+/// Intervalo mínimo desde a última reconstrução do áudio do sistema antes da próxima (T33).
+///
+/// `idleRestarts` conta as reconstruções por falta de frames feitas desde o último frame visto.
+/// Sem nada tocando, o tap global não entrega frames, e reconstruir o Aggregate Device não muda
+/// isso: o recuo dobra a cada tentativa ociosa (3 s, 6 s, 12 s, 24 s, depois 30 s). Basta um frame
+/// para a contagem voltar a 0, e um stall depois de frames fluindo volta a ser tratado assim que
+/// passa de `stallThresholdMs` (respeitado o mínimo de sempre, `minRestartIntervalSec`).
+///
+/// | `idleRestarts` | 0   | 1   | 2   | 3    | 4    | ≥ 5  |
+/// |----------------|-----|-----|-----|------|------|------|
+/// | intervalo      | 3 s | 3 s | 6 s | 12 s | 24 s | 30 s |
+func idleRestartIntervalSec(idleRestarts: Int) -> TimeInterval {
+    guard idleRestarts > 1 else { return minRestartIntervalSec }
+    let doublings = min(idleRestarts - 1, 16) // 3 s × 2^16 já passa do teto; evita estouro
+    return min(minRestartIntervalSec * Double(1 << doublings), maxIdleRestartIntervalSec)
+}
+
+/// Lê `KAGE_TAP_WATCHDOG` (T33, diagnóstico). `off`, `0`, `false` ou `no` desligam só a
+/// reconstrução do áudio do sistema por falta de frames, para testar se o tap volta sozinho quando
+/// o áudio começa. A troca de taxa e o watchdog do microfone continuam ativos.
+func tapStallRestartEnabled(_ value: String?) -> Bool {
+    guard let value else { return true }
+    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !["off", "0", "false", "no"].contains(normalized)
+}
 
 // MARK: - Helpers HAL
 
@@ -186,6 +214,11 @@ final class TapSession {
     private var micStallMs: UInt32 = 0
     private var lastSystemRestart = Date.distantPast
     private var lastMicRestart = Date.distantPast
+    /// Reconstruções do sistema por falta de frames desde o último frame visto (recuo, T33).
+    private var systemIdleRestarts = 0
+    /// `false` com `KAGE_TAP_WATCHDOG=off`: o sistema não é reconstruído por falta de frames.
+    private let systemStallRestartEnabled =
+        tapStallRestartEnabled(ProcessInfo.processInfo.environment["KAGE_TAP_WATCHDOG"])
 
     init(config: KageTapStartConfig,
          pcmCallback: KageAudioPcmCallback?,
@@ -426,6 +459,7 @@ final class TapSession {
         lastMicFrames = kage_ffi_counter_load(micCtx.pointee.frameCounter)
         systemStallMs = 0
         micStallMs = 0
+        systemIdleRestarts = 0
         let timer = DispatchSource.makeTimerSource(queue: control)
         timer.schedule(deadline: .now() + .milliseconds(watchdogIntervalMs),
                        repeating: .milliseconds(watchdogIntervalMs))
@@ -439,14 +473,23 @@ final class TapSession {
         let step = UInt32(watchdogIntervalMs)
         if captureSystem {
             let frames = kage_ffi_counter_load(systemCtx.pointee.frameCounter)
-            systemStallMs = frames == lastSystemFrames ? systemStallMs + step : 0
+            if frames == lastSystemFrames {
+                systemStallMs += step
+            } else {
+                systemStallMs = 0
+                systemIdleRestarts = 0 // frames fluindo: o próximo stall é tratado em 1,5 s
+            }
             lastSystemFrames = frames
             let rate = deviceNominalRateHz(aggregateID)
             if rate > 0, rate != systemCtx.pointee.sampleRateHz {
                 restartSystem(stalledMs: 0, reason: "taxa do áudio do sistema mudou para \(rate) Hz")
-            } else if systemStallMs >= stallThresholdMs,
-                      Date().timeIntervalSince(lastSystemRestart) >= minRestartIntervalSec
+            } else if systemStallRestartEnabled,
+                      systemStallMs >= stallThresholdMs,
+                      Date().timeIntervalSince(lastSystemRestart)
+                      >= idleRestartIntervalSec(idleRestarts: systemIdleRestarts)
             {
+                // Sem frames desde a última reconstrução: a próxima espera mais (recuo).
+                systemIdleRestarts += 1
                 restartSystem(stalledMs: systemStallMs, reason: "áudio do sistema sem frames")
             }
         }

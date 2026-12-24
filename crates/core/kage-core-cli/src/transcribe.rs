@@ -72,7 +72,7 @@ impl SttEngine for AppleBatchStt {
         };
         let _stats = rec.finish();
         rx.try_iter()
-            .filter(|e| e.is_final && !e.text.trim().is_empty() && !e.is_error())
+            .filter(|e| e.is_final && crate::speech_text::has_speech(&e.text) && !e.is_error())
             .map(|e| SttEvent {
                 channel: e.channel,
                 start_ms: e.start_ms,

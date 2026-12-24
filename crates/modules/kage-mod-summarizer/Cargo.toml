@@ -17,7 +17,8 @@ kage-mod-llm = { path = "../kage-mod-llm" }
 minijinja = { version = "2", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-serde_yml = "0.0.12"
+# Parser YAML do frontmatter dos templates (T35). Substitui o `serde_yml`/`libyml`.
+serde-saphyr = { version = "=3.1.0", default-features = false, features = ["deserialize"] }
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -14,4 +14,6 @@ fn main() {
     let arg = format!("-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
     println!("cargo:rustc-link-arg-bins={arg}");
     println!("cargo:rustc-link-arg-examples={arg}");
+    println!("cargo:rustc-link-arg-bins=-Wl,-rpath,/usr/lib/swift");
+    println!("cargo:rustc-link-arg-examples=-Wl,-rpath,/usr/lib/swift");
 }

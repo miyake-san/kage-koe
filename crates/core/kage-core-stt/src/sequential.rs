@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use kage_core_bus::AudioChannelSource;
 use kage_core_vad::VadSpeechChunk;
 
+use crate::speech_text::has_speech;
 use crate::streaming::{StreamingSttSession, SttStreamEvent};
 
 /// Margem além da duração da fala para esperar o resultado final.
@@ -38,6 +39,8 @@ const TICK: Duration = Duration::from_millis(10);
 pub struct SequentialStats {
     /// Tarefas de reconhecimento abertas (uma fala refeita após falha conta duas vezes).
     pub submitted: u64,
+    /// Finais com fala: os sem texto falado (`"."`, `[BLANK_AUDIO]`, ver
+    /// [`has_speech`]) e os erros não contam.
     pub finals: u64,
     /// Falas que não receberam resultado final dentro do prazo.
     pub timeouts: u64,
@@ -372,7 +375,10 @@ impl<S: StreamingSttSession> Worker<S> {
             let failed = ev.is_error();
             if failed {
                 self.stats.provider_errors += 1;
-            } else {
+            } else if has_speech(&ev.text) {
+                // Final sem fala (`"."`, `[BLANK_AUDIO]`) fecha a fala e libera a fila, mas não
+                // conta como frase reconhecida (T37). O evento segue para a saída; o filtro de
+                // texto é de quem consome.
                 self.stats.finals += 1;
             }
             match std::mem::replace(&mut self.state, State::Idle) {
@@ -883,6 +889,79 @@ mod tests {
         assert!(
             out_rx.try_iter().all(|e| e.is_error()),
             "nenhum erro vira texto de transcrição"
+        );
+    }
+
+    /// Motor falso que devolve, em ordem, os textos de um roteiro: um final por fala.
+    struct ScriptedSession {
+        channel: AudioChannelSource,
+        tx: Sender<SttStreamEvent>,
+        script: VecDeque<&'static str>,
+        current: Option<(u64, u64)>,
+    }
+
+    impl StreamingSttSession for ScriptedSession {
+        fn provider_id(&self) -> &'static str {
+            "scripted"
+        }
+        fn begin_utterance(&mut self, id: u64, start_ms: u64) -> Result<(), ProviderFailure> {
+            self.current = Some((id, start_ms));
+            Ok(())
+        }
+        fn push_audio(&mut self, _: &[f32]) -> Result<(), ProviderFailure> {
+            Ok(())
+        }
+        fn end_utterance(&mut self) -> Result<(), ProviderFailure> {
+            let (id, start) = self.current.take().expect("fala aberta");
+            let _ = self.tx.send(SttStreamEvent {
+                channel: self.channel,
+                utterance_id: id,
+                start_ms: start,
+                end_ms: start + 100,
+                text: self.script.pop_front().unwrap_or("").to_string(),
+                is_final: true,
+                confidence: Some(0.9),
+                provider: "scripted".into(),
+            });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finals_without_speech_are_forwarded_but_not_counted() {
+        let (res_tx, res_rx) = channel();
+        let (out_tx, out_rx) = channel();
+        let mic = AudioChannelSource::LocalMic;
+        let sessions = HashMap::from([(
+            mic,
+            ScriptedSession {
+                channel: mic,
+                tx: res_tx.clone(),
+                script: VecDeque::from([".", "[BLANK_AUDIO]", "olá, tudo bem?"]),
+                current: None,
+            },
+        )]);
+        let recognizer = SequentialRecognizer::spawn(sessions, res_rx, out_tx);
+        for i in 0..3 {
+            recognizer.submit(chunk(mic, i * 1_000, 300));
+        }
+        let stats = recognizer.finish();
+
+        assert_eq!(
+            (stats.submitted, stats.finals, stats.timeouts),
+            (3, 1, 0),
+            "só o texto real conta; as 3 falas foram abertas e fechadas"
+        );
+        assert_eq!(stats.provider_errors, 0);
+        let texts: Vec<String> = out_rx
+            .try_iter()
+            .filter(|e| e.is_final)
+            .map(|e| e.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [".", "[BLANK_AUDIO]", "olá, tudo bem?"],
+            "os finais seguem para a saída como antes: o filtro de texto é da CLI"
         );
     }
 

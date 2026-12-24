@@ -289,9 +289,13 @@ export KAGE_LLM_BASE_URL=https://api.anthropic.com
 export KAGE_LLM_MODEL=SEU_MODELO_AQUI
 ```
 ```bash
+export KAGE_LLM_KIND=gemini
+export KAGE_LLM_BASE_URL=https://generativelanguage.googleapis.com
+export KAGE_LLM_MODEL=gemini-4-hydrogen
+
 cargo test -p kage-mod-summarizer --test live_llm -- --ignored --nocapture
 ```
-Esperado: o resumo em Markdown impresso, com `template_id: executive-minutes` e o provedor que respondeu no frontmatter, e o teste ok. Na 1ª leitura, o macOS pode pedir para liberar o acesso ao item do Keychain.
+Esperado: o resumo em Markdown impresso, com `template_id: executive-minutes` e o provedor que respondeu no frontmatter, e o teste ok. Na 1ª leitura, o macOS abre uma janela dizendo que o binário de teste (`live_llm-…`) quer usar o item `dev.miyake.kagekoe` e pede "a senha das chaves 'login'": é a senha do seu usuário do Mac (a de login), e quem a confere é o próprio macOS, não o programa. Digite e clique em **Permitir** (ou **Sempre Permitir**). Ela aparece porque o item foi criado pelo `security` e só ele está liberado; como o binário de teste muda a cada compilação (ainda sem assinatura persistente, ADR-0003), a pergunta pode voltar depois de recompilar.
 
 ### 2p. Apple Speech: `speech status|install`, backend visível e fala vazia (T22; pede permissão de fala)
 
@@ -391,6 +395,68 @@ ls -l /tmp/kk-t19/_system/logs
 cat /tmp/kk-t19/_system/logs/kage-core.*.jsonl
 ```
 Esperado: `-v` mostra "comando iniciado"/"comando concluído", o arquivo tem permissão `-rw-------` e não contém o termo `reuniao`.
+
+### 2t. Lote 7: linha do tempo, finais vazios, tap ocioso e `speech status` (T31–T34; pede permissão de fala)
+
+Tudo na raiz do repositório. Compile uma vez (o worker e o `kage-core` em release da §2r continuam valendo para o Whisper):
+```bash
+cargo build -p kage-core-cli --features macos-live
+```
+
+**T34, `speech status`.** O primeiro nunca abre o prompt do macOS; o segundo pede a permissão se ela ainda não foi pedida e depois mostra o estado real (com os assets do `pt-BR` instalados: SpeechAnalyzer "pronto" e "em uso … SpeechAnalyzer"); no `--json`, o aviso sai no stderr e o stdout tem só o JSON. Como o `record` de 2026-12-18 já pediu a permissão, é normal o segundo vir direto, sem aviso:
+```bash
+./target/debug/kage-core speech status --no-prompt pt-BR
+```
+```bash
+./target/debug/kage-core speech status pt-BR
+```
+```bash
+./target/debug/kage-core --json speech status pt-BR
+```
+
+**T31 + T32, linha do tempo e finais vazios.** Grave 90 s: fale no mic desde o começo, sem nada tocando nos primeiros ~10 s; aos ~10 s comece um vídeo com fala; aos ~50 s pause o vídeo por ~10 s e retome até o fim:
+```bash
+./target/debug/kage-core --json record --duration 90
+```
+Retranscreva a mesma sessão com o Whisper (troque `COLE_O_ID` pelo `session_id` do JSON):
+```bash
+./target/release/kage-core transcribe --session COLE_O_ID --engine whisper --model whisper-tiny
+```
+Na pasta da sessão, compare os `start_ms` dos segmentos `SystemAudio` entre `transcript.prev.json` (ao vivo) e `transcript.json` (Whisper sobre o arquivo). Esperado: a mesma fala começa com diferença de no máximo ~1 s (antes eram ~9 s); os `LocalMic` continuam batendo; `audio_seconds` perto de 90 (e não 90 mais a pausa); nenhum segmento só com pontuação (`"."`) nos dois arquivos. Cole os pares de `start_ms` do `SystemAudio`, o `audio_seconds` e o `transcript.txt`.
+
+**T33, tap ocioso.** Duas rodadas de 60 s no mesmo terminal. Em cada uma, espere 20 s sem nada tocando e depois dê play num vídeo com fala logo no começo. Rodada A (watchdog ligado): deve sair uma linha `[captura] StreamRestarted … stalled_ms: 1500 …` e logo depois uma única `[captura] áudio do sistema ocioso: nada tocando`, sem mais nenhuma até o vídeo tocar:
+```bash
+./target/debug/kage-core record --duration 60 --lang pt-BR
+```
+Rodada B (reconstrução por falta de frames desligada; não deve aparecer nenhum `StreamRestarted` do sistema). O `export` só vale neste terminal, e o `unset` volta ao normal:
+```bash
+export KAGE_TAP_WATCHDOG=off
+```
+```bash
+./target/debug/kage-core record --duration 60 --lang pt-BR
+```
+```bash
+unset KAGE_TAP_WATCHDOG
+```
+Compare A e B: a primeira frase do vídeo entrou no `transcript.txt` das duas? Se em B o áudio do sistema voltar sozinho quando o vídeo começa (tanto ou mais do início do vídeo quanto em A), a reconstrução ociosa é dispensável. Cole as duas saídas.
+
+### 2u. Lote 8: lacunas no `ingest.rs` e atraso do reamostrador (T38; pede microfone e áudio do sistema)
+
+A T38 é coberta por testes sintéticos (lacuna de 10 e 20 min em segundos, anéis cheios, trocas de taxa). O hardware só confirma que a gravação real não regrediu. Tudo na raiz do repositório, no mesmo terminal. Compile uma vez:
+```bash
+cargo build -p kage-core-cli --features macos-live
+```
+Grave 90 s como na §2t: fale no mic desde o começo, sem nada tocando nos primeiros ~10 s; aos ~10 s comece um vídeo com fala; aos ~50 s pause o vídeo por ~10 s e retome até o fim:
+```bash
+./target/debug/kage-core --json record --duration 90
+```
+Esperado: nenhuma linha "análise descartada", `audio_seconds` perto de 90, sessão `completed`, e os `start_ms` do `SystemAudio` ao vivo (`transcript.json`) iguais aos do Whisper sobre o arquivo como na T31 (31.744, 41.760 e 51.776 ms na sessão `ed28b5f0`), sem piora. O ganho de ~10–15 ms da análise não aparece na segmentação do Whisper: o que se confere é que nada piorou.
+
+Troca de taxa no meio da sessão (caminho do `flush` compensado). Com fone Bluetooth, aos ~20 s troque a saída de áudio (alto-falante para o fone, ou o inverso). Esta é a mesma situação do §4.0 do Marco 0 (troca de saída durante a captura); se o roteiro do §4.0 pedir mais do que isso, siga o dele:
+```bash
+./target/debug/kage-core record --duration 60 --lang pt-BR
+```
+Esperado: sessão `completed`, `transcript.txt` com a fala de antes e depois da troca e arquivo com cerca de 60 s (confira com `./target/debug/kage-core sessions`). Se algo falhar, cole a saída e o `metadata.json` da sessão.
 
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 

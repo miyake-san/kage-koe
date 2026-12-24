@@ -89,11 +89,15 @@ pub struct SpeechArgs {
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum SpeechActionArgs {
     /// Mostra a permissão, o estado do idioma no `SpeechAnalyzer` e no `SFSpeechRecognizer` e qual
-    /// backend uma gravação usaria. Só consulta: não pede permissão nem baixa nada.
+    /// backend uma gravação usaria. Se a permissão de Reconhecimento de Fala ainda não foi pedida,
+    /// pede (como o `record`); nunca baixa nada.
     Status {
         /// Idioma BCP-47 (ex.: pt-BR, en-US).
         #[arg(value_name = "LOCALE", value_parser = parse_locale)]
         locale: String,
+        /// Só consulta: não pede a permissão, mesmo que ela ainda não tenha sido pedida.
+        #[arg(long)]
+        no_prompt: bool,
     },
     /// Baixa e instala os assets do `SpeechAnalyzer` para o idioma (pode levar minutos). É o
     /// único comando que baixa modelos do Apple Speech; já instalado, não faz nada.
@@ -108,7 +112,7 @@ impl SpeechActionArgs {
     /// Idioma pedido (os dois subcomandos recebem um).
     pub fn locale(&self) -> &str {
         match self {
-            Self::Status { locale } | Self::Install { locale } => locale,
+            Self::Status { locale, .. } | Self::Install { locale } => locale,
         }
     }
 }
@@ -255,8 +259,10 @@ pub struct RecordArgs {
 
 impl Command {
     /// Comandos que pedem (ou consultam) permissões do TCC (microfone, áudio do sistema, fala). O
-    /// `speech` só consulta, mas o status da permissão é o do processo responsável: sem o
-    /// relançamento, ele leria o do terminal.
+    /// `speech status` pede a permissão de fala quando ela ainda está `NotDetermined` (T34) e só
+    /// consulta com `--no-prompt`; o `speech install` só consulta. Nos dois casos o status da
+    /// permissão é o do processo responsável: sem o relançamento, ele leria (ou pediria) o do
+    /// terminal.
     fn needs_tcc(&self) -> bool {
         cfg!(all(target_os = "macos", feature = "macos-live"))
             && match self {
@@ -584,7 +590,7 @@ async fn apple_session(
 /// `kage-core speech status|install <locale>` (Apple Speech; só no macOS com `macos-live`).
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
 async fn run_speech(action: SpeechActionArgs, json: bool) -> Result<(), Box<dyn Error>> {
-    use kage_core_cli::live::{self, SpeechStatus};
+    use kage_core_cli::live::{self, PermissionPrompt, SpeechStatus};
 
     fn status_json(s: &SpeechStatus) -> serde_json::Value {
         serde_json::json!({
@@ -600,16 +606,30 @@ async fn run_speech(action: SpeechActionArgs, json: bool) -> Result<(), Box<dyn 
         })
     }
 
-    // As consultas e o download bloqueiam (a ponte espera o Swift): fora das threads do runtime.
-    let query = |locale: String| async move {
-        tokio::task::spawn_blocking(move || SpeechStatus::query(&locale))
-            .await
-            .map_err(|e| e.to_string())?
+    // As consultas, o pedido de permissão e o download bloqueiam (a ponte espera o Swift): fora
+    // das threads do runtime. No `--json`, o aviso do pedido vai para o stderr.
+    let query = |locale: String, prompt: PermissionPrompt| async move {
+        tokio::task::spawn_blocking(move || {
+            SpeechStatus::query(&locale, prompt, |m| {
+                if json {
+                    eprintln!("{m}");
+                } else {
+                    println!("{m}");
+                }
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
     let locale = action.locale().to_string();
     match action {
-        SpeechActionArgs::Status { .. } => {
-            let status = query(locale).await?;
+        SpeechActionArgs::Status { no_prompt, .. } => {
+            let prompt = if no_prompt {
+                PermissionPrompt::Never
+            } else {
+                PermissionPrompt::IfUndetermined
+            };
+            let status = query(locale, prompt).await?;
             if json {
                 return print_json(&status_json(&status));
             }
@@ -628,7 +648,7 @@ async fn run_speech(action: SpeechActionArgs, json: bool) -> Result<(), Box<dyn 
             tokio::task::spawn_blocking(move || live::install_speech_assets(&target))
                 .await
                 .map_err(|e| e.to_string())??;
-            let status = query(locale).await?;
+            let status = query(locale, PermissionPrompt::Never).await?;
             if json {
                 return print_json(&serde_json::json!({
                     "installed": true,
@@ -871,8 +891,21 @@ mod tests {
         assert_eq!(
             speech(&["status", "en-US"]).unwrap(),
             SpeechActionArgs::Status {
-                locale: "en-US".into()
+                locale: "en-US".into(),
+                no_prompt: false,
             }
+        );
+        assert_eq!(
+            speech(&["status", "--no-prompt", "pt-BR"]).unwrap(),
+            SpeechActionArgs::Status {
+                locale: "pt-BR".into(),
+                no_prompt: true,
+            },
+            "--no-prompt só consulta"
+        );
+        assert!(
+            speech(&["install", "--no-prompt", "pt-BR"]).is_err(),
+            "--no-prompt é só do status"
         );
         assert_eq!(
             speech(&["status", "zh-Hans-CN"]).unwrap().locale(),

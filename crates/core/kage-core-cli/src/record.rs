@@ -6,7 +6,7 @@
 
 use std::error::Error;
 use std::io::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kage_core_audio::macos::MacProcessTapBackend;
@@ -17,6 +17,7 @@ use kage_core_cli::live;
 use kage_core_cli::recording::{
     self, ActiveRecording, ChannelLanguages, Pumped, RecordingRequest, Transcription,
 };
+use kage_core_cli::stream_notice;
 use kage_core_storage::{SessionStore, SqliteSessionStore};
 use kage_core_vad::{VadConfig, VoiceActivityDetector};
 use tokio::signal::unix::{signal, SignalKind};
@@ -231,11 +232,21 @@ pub async fn run(
     // Backend do Apple Speech por canal (vazio sem transcrição).
     let backends = stt.as_ref().map(|s| s.backends.clone()).unwrap_or_default();
 
+    // O áudio do sistema ocioso reconstrói o tap em sequência: só a 1ª reconstrução aparece,
+    // depois uma linha "ocioso" (ver `stream_notice`). O bus recebe todos os eventos antes daqui.
+    let notices = Mutex::new(stream_notice::SystemStallNotice::default());
     let backend_events: BackendEventSink = Arc::new(move |ev: BackendEvent| {
+        let line = notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .render(&ev, Instant::now(), "[captura]");
         // Trocas de dispositivo chegam pelo barramento; o resto é diagnóstico.
-        if !json && !matches!(ev, BackendEvent::DeviceSwitched { .. }) {
+        if json || matches!(ev, BackendEvent::DeviceSwitched { .. }) {
+            return;
+        }
+        if let Some(line) = line {
             eprint!("\x1b[2K\r");
-            eprintln!("[captura] {ev:?}");
+            eprintln!("{line}");
         }
     });
     let request = RecordingRequest {

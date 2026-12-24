@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-kage-core-stt = { path = "../../core/kage-core-stt" }
 serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

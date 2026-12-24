@@ -15,7 +15,7 @@
 
 use std::io::Write as _;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kage_core_audio::macos::MacProcessTapBackend;
@@ -27,6 +27,7 @@ use kage_core_audio::{
 use kage_core_bus::{AudioChannelSource, CaptureMode, SessionId};
 use kage_core_cli::live::{self, AnyVad};
 use kage_core_cli::recording::ChannelLanguages;
+use kage_core_cli::stream_notice;
 use kage_core_stt::{SequentialRecognizer, SttStreamEvent};
 use kage_core_vad::{SegmentEvent, SpeechSegmenter, VadConfig};
 
@@ -129,7 +130,7 @@ fn drain(rx: &Receiver<SttStreamEvent>, finals: &mut Vec<SttStreamEvent>, errors
             *errors += 1;
             print!("\x1b[2K\r");
             println!("  ⚠ {} {}", live::label(ev.channel), ev.text);
-        } else if !ev.text.trim().is_empty() {
+        } else if kage_core_cli::speech_text::has_speech(&ev.text) {
             print!("\x1b[2K\r");
             println!("{}", live::format_line(&ev));
             finals.push(ev);
@@ -203,15 +204,27 @@ fn main() {
         None,
     )
     .expect("falha ao iniciar a ingestão");
-    let on_event: BackendEventSink = Arc::new(|ev: BackendEvent| match ev {
-        BackendEvent::DeviceSwitched {
-            channel: AudioChannelSource::LocalMic,
-            device_name,
-            ..
-        } => {
-            eprintln!("\x1b[2K\r🎙 microfone: {device_name}")
+    // Sem nada tocando, só a 1ª reconstrução do tap aparece, depois uma linha "ocioso".
+    let notices = Mutex::new(stream_notice::SystemStallNotice::default());
+    let on_event: BackendEventSink = Arc::new(move |ev: BackendEvent| {
+        let line = notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .render(&ev, Instant::now(), "[backend]");
+        match ev {
+            BackendEvent::DeviceSwitched {
+                channel: AudioChannelSource::LocalMic,
+                device_name,
+                ..
+            } => {
+                eprintln!("\x1b[2K\r🎙 microfone: {device_name}")
+            }
+            _ => {
+                if let Some(line) = line {
+                    eprintln!("\x1b[2K\r{line}");
+                }
+            }
         }
-        other => eprintln!("\x1b[2K\r[backend] {other:?}"),
     });
     let mut backend = MacProcessTapBackend::new();
     backend
