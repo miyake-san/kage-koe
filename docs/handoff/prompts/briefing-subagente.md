@@ -6,6 +6,12 @@
 
 Você é um subagente implementando a tarefa **<ID>** do kage-koe (Rust, arquitetura hexagonal: core em `crates/core`, módulos em `crates/modules`), num git worktree isolado. Trabalhe em português (pt-BR) nos comentários, na documentação e no relatório.
 
+**Passo 0, antes de ler ou editar:** o worktree nasce da `main` do `origin`, não da branch do lote. Um comando por chamada:
+1. `git branch --show-current` (anote o nome: é a branch do seu worktree).
+2. `git status --short` (precisa estar vazio).
+3. `git switch -C <branch-do-worktree> miyake-san/onda2-lote9`
+4. `git log -1 --oneline` (confira que é o commit informado pelo orquestrador; se não for, pare e avise).
+
 **Leia, nesta ordem:**
 1. `MEMORY.md` (seção de armadilhas).
 2. `AGENTS.md`.

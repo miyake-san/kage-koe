@@ -11,7 +11,7 @@ cd /Users/miyake-san/orca/workspaces/kage-koe/dogfish
 git pull
 ```
 
-Se preferir o checkout principal (`/Volumes/miyake-san-data/projects/kage-koe`), faça `git switch miyake-san/chore-rust-workspace-setup` e `git pull` lá. Todos os comandos abaixo partem da raiz do repositório.
+Se preferir o checkout principal (`/Volumes/miyake-san-data/projects/kage-koe`), use lá a branch atual registrada em [`MEMORY.md`](../../MEMORY.md) (`git switch <branch>` e, se ela já estiver no GitHub, `git pull`). Todos os comandos abaixo partem da raiz do repositório.
 
 ---
 

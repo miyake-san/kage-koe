@@ -471,7 +471,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
 - **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
 
-### Lote 9 (proposto em 2026-12-24, despacho aguarda o "pode seguir"): dispositivo padrão e achados do hardware
+### Lote 9 (aprovado pelo mantenedor em 2026-12-24): dispositivo padrão e achados do hardware
 
 **Hardware de 2026-12-24** (`record --duration 60`, MacBook Pro + WH-1000XM5):
 
@@ -490,7 +490,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T40: Microfone segue a entrada padrão do macOS · Marco 0 (captura)
 
-- **Status:** ⬜ · **Lote 9** · **Depende de:** nada.
+- **Status:** 🔵 · **Lote 9** · **Depende de:** nada.
 - **Área:** `native/macos-bridge/Sources/KageMacAudio/ProcessTapCapture.swift` e `InputDevices.swift`; `crates/core/kage-core-audio/src/lib.rs` (`MicDeviceSelection` e o padrão do `CaptureConfig`); `crates/core/kage-core-cli/src/main.rs` (só a flag `--mic` e a ajuda) e `src/record.rs` (só a exibição da troca).
 - **Exceções:** comentários de `kage_ffi.h`, `examples/live_probe.rs` e `record_probe.rs`, se o padrão deles mudar. A ABI não muda.
 - **Ler:** a decisão acima; RFC 01 §3.1.2; `resolveMicDevice`, `autoMicChoice`, `restartMic`, `checkStreams` e `installOutputListener`.
@@ -506,7 +506,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T41: VAD de energia com som contínuo · Marco 1 (qualidade da transcrição)
 
-- **Status:** ⬜ · **Lote 9** · **Depende de:** nada.
+- **Status:** 🔵 · **Lote 9** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-vad/src/lib.rs` (`EnergyVad` e testes).
 - **Exceções:** nenhuma.
 - **Ler:** `EnergyVad::process_frame`, `SpeechSegmenter`; a sessão `479bb2df` na tabela acima.
@@ -519,7 +519,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T42: Aviso de áudio do sistema zerado no meio da sessão · Marco 0 (robustez)
 
-- **Status:** ⬜ · **Lote 9** · **Depende de:** nada.
+- **Status:** 🔵 · **Lote 9** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-audio/src/watchdog.rs` e `src/ingest.rs` (só a ligação do watchdog).
 - **Exceções:** nenhuma. O evento continua sendo `AudioSilenceWarning`.
 - **Ler:** `TccSilenceWatchdog`, que se desarma para sempre no primeiro som; o ponto do `ingest.rs` que publica o aviso.

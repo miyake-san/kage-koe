@@ -83,11 +83,11 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 8 integrado e consolidado (âncora: tag `onda2-lote8-base` = `f0c3630`). Lote 9 (T40, T41, T42) com fichas escritas; o despacho aguarda o "pode seguir". |
+| T41, T42, T40 (lote 9) | 🔵 subagentes em worktree | 2026-12-24 | Aprovado pelo mantenedor em 2026-12-24. Âncora: tag `onda2-lote9-base`. Ordem de integração: T41, T42, T40; revisor independente na T42 e na T40. |
 
 **Branches do lote 8 mantidas** (worktrees já removidos): `worktree-agent-abb7db90e25439113` (T38 `daab45f`, `682af73`), `worktree-agent-a4302eda6c473e2b0` (T37 `ae3a5d4`), `worktree-agent-a2466260073ed1bac` (T39 `7346cf9`), `worktree-agent-a0e2a811a278ed237` (T35 `eb402d4`). Podem ser apagadas depois do push.
 
-**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado no GitHub como `not_used` (rota D: só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saem do lock na T35, mas o alerta só fecha quando o branch chegar à `main`. **Fora do lote:** o `build.rs` (rpath Swift) segue modificado e não commitado na árvore do mantenedor.
+**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado no GitHub como `not_used` (rota D: só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saíram do lock na T35, e os alertas fecharam com o merge do PR #3. O `build.rs` (rpath Swift em bins e examples) foi commitado em `e8e8cb3`.
 
 **Branches do lote 7 mantidas** (worktrees já removidos): `worktree-agent-a8b9b3c9d8a1e5b46` (T31 `e86a280`, `b7e32d0`), `worktree-agent-ad421f4c791590c7f` (T32 `9f93d4d`), `worktree-agent-a268dc92499e83de1` (T33 `8a61052`), `worktree-agent-a1baa94fca0e7bcff` (T34 `85d64d0`). Podem ser apagadas depois do push.
 
@@ -108,7 +108,7 @@
 - **T08:** `CatchUpPolicy.grace` (padrão 5 min) é um desvio da RFC 04 §3.4.2. `ArtifactHashStore` em SQLite e o loop do scheduler ficam para a T14; **atenção à fronteira do core** (ver "Próximo" em `tarefas.md`).
 - **Lote 4 (onda 2):** as pendências estão em [`tarefas.md`](docs/handoff/tarefas.md), "Onda 2". Decididas em 2026-12-15 (delegação do mantenedor): AGENTS.md §2 lista `kage-worker-stt` e o §3 ficou explícito (aplicados); o código do §3 (bloco no disco antes da análise, pânico do sink isolado) fica com a **T24**; contrato de `DurableJobQueue` e `ProviderFailure::Unavailable` com a **T25**; ciclo stt ↔ worker com a **T26**; `RichDoc` → `ir.rs` com a **T27**. A T24 e a T21 foram integradas em 2026-12-16; do §3 só falta o caso do sink lento (T28).
 - **Lote 5 (onda 2):** pendências na seção "Lote 5" de [`tarefas.md`](docs/handoff/tarefas.md): sink lento (T28), CLI sem `analysis_disabled`, `Unavailable` ainda não usado pelo Ollama/404/Apple Speech, `waiter` bloqueante no router, `summaries.provider_used` vazio, idioma por segmento (decisão do mantenedor), código só-Linux da T21 sem compilar, flake de tempo real em `kage-core-audio`.
-- **Agent tool:** cria worktrees a partir da `main`, **não** da branch do lote. Desde o merge do PR #1 (`6f5082a`, 2026-12-18) o `git merge --ff-only miyake-san/chore-rust-workspace-setup` falha (branches divergentes, árvores iguais); o passo 0 do briefing passa a ser `git switch -C <branch-do-worktree> miyake-san/chore-rust-workspace-setup` (autorizado pelo orquestrador; o worktree nasce limpo). O download de arquivos externos (fontes, crates.io API) é negado aos subagentes: quem precisa é o mantenedor.
+- **Agent tool:** cria worktrees a partir da `main`, **não** da branch do lote. Desde o merge do PR #1 (`6f5082a`, 2026-12-18) o `git merge --ff-only miyake-san/chore-rust-workspace-setup` falha (branches divergentes, árvores iguais); o passo 0, agora escrito no [briefing](docs/handoff/prompts/briefing-subagente.md), é `git switch -C <branch-do-worktree> <branch-atual>` (o worktree nasce limpo). O download de arquivos externos (fontes, crates.io API) é negado aos subagentes: quem precisa é o mantenedor.
 - **`opt-level = 3` do Typst no perfil dev:** aplicado em 2026-12-15 para 9 crates (Cargo não aceita curinga em `[profile.dev.package.*]`). `emit_pdf` em debug: de 8,00 s para 0,61 s. Se o Typst trocar de crates numa atualização, revise a lista.
 
 ## Aguardando o mantenedor (agentes não fazem)

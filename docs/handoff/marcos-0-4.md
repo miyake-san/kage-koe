@@ -3,7 +3,7 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-11 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit de código `6880c3a`; HEAD de consolidação `a8d15d4`; `origin` em `58405b8`)
+> - **Atualizado em:** 2026-12-24 · **Branch:** `miyake-san/onda2-lote9`, criada da `main` (`36a0ba0`, merge do PR #3, com os lotes 6 a 8)
 > - **Estado vivo e por onde começar:** [`MEMORY.md`](../../MEMORY.md). **Quando está pronto / quando parar:** [`definition-of-done.md`](definition-of-done.md). **Tarefas com critérios de aceite:** [`tarefas.md`](tarefas.md). **Vários agentes em paralelo:** [`prompt-paralelo.md`](prompt-paralelo.md).
 
 ---
@@ -59,8 +59,7 @@
 
 Automáticos, sem prompt de permissão. Todos devem ficar verdes; o `verify-boundaries` termina em `verify-boundaries: OK`, e o teste de áudio lista os microfones:
 ```bash
-git switch miyake-san/chore-rust-workspace-setup
-git pull
+git switch miyake-san/onda2-lote9
 cargo test --workspace
 ./scripts/verify-boundaries.sh
 swift build --package-path native/macos-bridge
