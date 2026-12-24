@@ -129,9 +129,24 @@ pub struct VadSpeechChunk {
 // EnergyVad
 // ---------------------------------------------------------------------------
 
+/// Amostras (a 16 kHz) do histórico usado para decidir se o som é estacionário: 2 s, o bastante
+/// para conter várias sílabas (a fala oscila a ~3–5 Hz).
+const STATIONARITY_SAMPLES: usize = 32_000;
+
+/// Dispersão máxima (P90 − P10 dos níveis por janela, em dB) de um som estacionário. Nos sinais
+/// sintéticos dos testes, ventilador grave: até ~3 dB; fala com sílabas de ±5 dB: 9 dB ou mais.
+const STATIONARY_SPREAD_DB: f32 = 6.0;
+
 /// VAD por energia (RMS em dBFS) relativo a um piso de ruído que se adapta devagar.
 ///
-/// Não substitui o Silero em ambientes ruidosos, mas funciona sem modelo e é determinístico.
+/// O piso desce com qualquer janela mais baixa, mas **só sobe quando o som é estacionário** (nível
+/// quase constante por 2 s). Assim a fala contínua, cujo nível oscila a cada sílaba, não é
+/// aprendida como ruído, e um ventilador é. Com som que oscila, um piso alto demais (aprendido de um
+/// som estacionário forte) volta a descer aos poucos.
+///
+/// Limites: o que oscila como fala (música, teclado, vozes ao fundo) conta como fala enquanto
+/// durar, e um som de nível constante deixa de contar. Não substitui o Silero em ambientes
+/// ruidosos, mas funciona sem modelo e é determinístico.
 #[derive(Debug, Clone)]
 pub struct EnergyVad {
     window_samples: usize,
@@ -140,16 +155,67 @@ pub struct EnergyVad {
     /// Abaixo disso nunca é fala (silêncio digital / ruído de fundo muito baixo).
     absolute_floor_db: f32,
     noise_floor_db: f32,
+    /// Níveis (dB) das janelas mais recentes, até `history_windows`.
+    history: VecDeque<f32>,
+    history_windows: usize,
+    /// Rascunho reutilizado para os percentis (evita alocar a cada janela).
+    scratch: Vec<f32>,
 }
 
 impl EnergyVad {
+    const INITIAL_NOISE_FLOOR_DB: f32 = -60.0;
+
     pub fn new(window_samples: usize) -> Self {
         Self {
             window_samples,
             margin_db: 12.0,
             absolute_floor_db: -55.0,
-            noise_floor_db: -60.0,
+            noise_floor_db: Self::INITIAL_NOISE_FLOOR_DB,
+            history: VecDeque::new(),
+            history_windows: (STATIONARITY_SAMPLES / window_samples.max(1)).max(1),
+            scratch: Vec::new(),
         }
+    }
+
+    /// Registra o nível da janela e devolve (P10, P90) dos últimos 2 s, ou `None` enquanto o
+    /// histórico não está completo.
+    fn observe_level(&mut self, db: f32) -> Option<(f32, f32)> {
+        self.history.push_back(db);
+        if self.history.len() > self.history_windows {
+            self.history.pop_front();
+        }
+        if self.history.len() < self.history_windows {
+            return None;
+        }
+        self.scratch.clear();
+        self.scratch.extend(&self.history);
+        self.scratch.sort_unstable_by(f32::total_cmp);
+        let last = self.scratch.len() - 1;
+        Some((self.scratch[last / 10], self.scratch[last * 9 / 10]))
+    }
+
+    fn update_noise_floor(&mut self, db: f32) {
+        let levels = self.observe_level(db);
+        if db < self.noise_floor_db {
+            // Silêncio real: desce rápido.
+            self.noise_floor_db += 0.2 * (db - self.noise_floor_db);
+        } else if let Some((p10, p90)) = levels {
+            if p90 - p10 <= STATIONARY_SPREAD_DB {
+                // Ruído estacionário: sobe devagar.
+                self.noise_floor_db += 0.005 * (db - self.noise_floor_db);
+            } else {
+                // Fala (ou algo que oscila como ela): o piso não sobe. Se um som estacionário
+                // anterior o deixou perto demais do nível atual, volta aos poucos, até o limiar
+                // ficar `margin_db` abaixo dos picos.
+                let ceiling = p90 - 2.0 * self.margin_db;
+                self.noise_floor_db += 0.02 * (ceiling - self.noise_floor_db).min(0.0);
+            }
+        }
+        // Abaixo disto o piso não muda a decisão, só atrasaria a adaptação ao próximo ruído
+        // (silêncio digital mede -120 dB).
+        self.noise_floor_db = self
+            .noise_floor_db
+            .max(self.absolute_floor_db - self.margin_db);
     }
 
     fn rms_db(samples: &[f32]) -> f32 {
@@ -167,14 +233,8 @@ impl VoiceActivityDetector for EnergyVad {
             });
         }
         let db = Self::rms_db(pcm);
-        // Piso de ruído: desce rápido (silêncio real) e sobe devagar (não aprende a fala como ruído).
-        let alpha = if db < self.noise_floor_db { 0.2 } else { 0.005 };
-        self.noise_floor_db += alpha * (db - self.noise_floor_db);
-
-        let above = db
-            - self
-                .noise_floor_db
-                .max(self.absolute_floor_db - self.margin_db);
+        self.update_noise_floor(db);
+        let above = db - self.noise_floor_db;
         let probability = if db < self.absolute_floor_db {
             0.0
         } else {
@@ -187,7 +247,8 @@ impl VoiceActivityDetector for EnergyVad {
     }
 
     fn reset(&mut self) {
-        self.noise_floor_db = -60.0;
+        self.noise_floor_db = Self::INITIAL_NOISE_FLOOR_DB;
+        self.history.clear();
     }
 }
 
@@ -765,5 +826,170 @@ mod tests {
         let last = seg.flush().expect("fala em andamento ao encerrar");
         assert!(last.end_ms >= 1_400);
         assert!(seg.flush().is_none());
+    }
+
+    // --- EnergyVad com som contínuo (T41) ---
+
+    /// Ruído branco determinístico (xorshift) em -1..1.
+    struct Noise(u32);
+
+    impl Noise {
+        fn next(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 as f32 / u32::MAX as f32 * 2.0 - 1.0
+        }
+    }
+
+    /// Ruído branco cujo RMS (dBFS) segue `level_db(t em segundos)`.
+    fn noise_with_level(ms: usize, seed: u32, level_db: impl Fn(f32) -> f32) -> Vec<f32> {
+        let mut noise = Noise(seed);
+        (0..RATE * ms / 1000)
+            .map(|i| {
+                let rms = 10f32.powf(level_db(i as f32 / RATE as f32) / 20.0);
+                // RMS do ruído uniforme em -1..1 é 1/sqrt(3).
+                noise.next() * 3f32.sqrt() * rms
+            })
+            .collect()
+    }
+
+    /// Ventilador: ruído estacionário grave (passa-baixas de um polo, ~200 Hz), cujo nível por
+    /// janela oscila mais que o do ruído branco.
+    fn fan(ms: usize, level_db: f32) -> Vec<f32> {
+        let mut noise = Noise(0x1234_5678);
+        let mut y = 0.0f32;
+        let mut out: Vec<f32> = (0..RATE * ms / 1000)
+            .map(|_| {
+                y += 0.075 * (noise.next() - y);
+                y
+            })
+            .collect();
+        let gain = 10f32.powf((level_db - EnergyVad::rms_db(&out)) / 20.0);
+        out.iter_mut().for_each(|s| *s *= gain);
+        out
+    }
+
+    /// Fala contínua em torno de `mean_db`: sílabas a 4 Hz (±`syllable_db`) sobre uma variação
+    /// lenta de ±3 dB. Sem pausas.
+    fn continuous_speech(ms: usize, mean_db: f32, syllable_db: f32) -> Vec<f32> {
+        use std::f32::consts::TAU;
+        noise_with_level(ms, 0x9E37_79B9, |t| {
+            mean_db + syllable_db * (TAU * 4.0 * t).sin() + 3.0 * (TAU * 0.3 * t).sin()
+        })
+    }
+
+    fn mix(a: &[f32], b: &[f32]) -> Vec<f32> {
+        a.iter().zip(b).map(|(x, y)| x + y).collect()
+    }
+
+    /// Fração de janelas com fala em cada bloco de `block_ms`.
+    fn speech_ratio(vad: &mut EnergyVad, samples: &[f32], block_ms: usize) -> Vec<f32> {
+        let decisions: Vec<bool> = samples
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .map(|w| vad.process_frame(w).unwrap().is_speech)
+            .collect();
+        decisions
+            .chunks_exact(block_ms / 32)
+            .map(|b| b.iter().filter(|s| **s).count() as f32 / b.len() as f32)
+            .collect()
+    }
+
+    #[test]
+    fn continuous_speech_stays_detected_for_a_minute() {
+        // 3 dB: fala quase plana (AGC forte); 8 dB: vales perto de -39 dB.
+        for syllable_db in [3.0, 5.0, 8.0] {
+            let speech = continuous_speech(60_000, -28.0, syllable_db);
+            let quietest = speech
+                .as_chunks::<512>()
+                .0
+                .iter()
+                .map(|w| EnergyVad::rms_db(w))
+                .fold(f32::INFINITY, f32::min);
+            assert!(quietest > -43.0, "sem pausas: {quietest}");
+
+            let ratios = speech_ratio(&mut EnergyVad::new(512), &speech, 5_000);
+            assert!(
+                ratios.iter().all(|r| *r >= 0.9),
+                "±{syllable_db} dB: {ratios:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn continuous_speech_is_fully_covered_by_segments() {
+        let mut seg = segmenter(VadConfig::meeting_default());
+        let chunks = run(
+            &mut seg,
+            &[silence(1_000), continuous_speech(60_000, -28.0, 3.0)],
+        );
+        let covered: u64 = chunks.iter().map(|c| c.end_ms - c.start_ms).sum();
+        assert!(covered >= 59_500, "coberto: {covered} ms");
+    }
+
+    #[test]
+    fn continuous_speech_recovers_after_a_loud_stationary_sound() {
+        // O piso aprende o som estacionário no nível da fala; a fala o traz de volta em até
+        // 8 s, sem precisar de pausa.
+        for syllable_db in [3.0, 8.0] {
+            let mut seg = segmenter(VadConfig::meeting_default());
+            for block in fan(30_000, -28.0).chunks(733) {
+                seg.push(block).unwrap();
+            }
+            let chunks = run(&mut seg, &[continuous_speech(30_000, -28.0, syllable_db)]);
+            let covered: u64 = chunks
+                .iter()
+                .map(|c| c.end_ms - c.start_ms.max(30_000).min(c.end_ms))
+                .sum();
+            assert!(covered >= 22_000, "±{syllable_db} dB: {covered} ms");
+        }
+    }
+
+    #[test]
+    fn stationary_noise_stops_being_speech_and_speech_above_it_is_detected() {
+        let white = noise_with_level(30_000, 7, |_| -45.0);
+        for noise in [white, fan(30_000, -45.0)] {
+            // Do zero e depois de silêncio digital, que não pode afundar o piso.
+            for lead_in_ms in [0, 10_000] {
+                let mut vad = EnergyVad::new(512);
+                speech_ratio(&mut vad, &vec![0.0; 16 * lead_in_ms], 5_000);
+
+                let ratios = speech_ratio(&mut vad, &noise, 1_000);
+                assert!(ratios[0] > 0.5, "antes de adaptar: {ratios:?}");
+                assert!(
+                    ratios[10..].iter().all(|r| *r <= 0.05),
+                    "depois de adaptar: {ratios:?}"
+                );
+
+                // Fala com média 15 dB acima do ruído, por 20 s, sobre o próprio ruído.
+                let speech = mix(&continuous_speech(20_000, -30.0, 3.0), &noise);
+                let ratios = speech_ratio(&mut vad, &speech, 5_000);
+                assert!(ratios.iter().all(|r| *r >= 0.9), "fala: {ratios:?}");
+
+                // A fala não desfaz a adaptação ao ruído.
+                let ratios = speech_ratio(&mut vad, &noise, 1_000);
+                assert!(ratios.iter().all(|r| *r <= 0.05), "ruído: {ratios:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn digital_silence_is_never_speech_and_speech_after_it_is_detected_fast() {
+        let mut vad = EnergyVad::new(512);
+        speech_ratio(&mut vad, &continuous_speech(10_000, -28.0, 5.0), 5_000);
+        for _ in 0..3 {
+            let ratios = speech_ratio(&mut vad, &vec![0.0; RATE * 10], 1_000);
+            assert!(ratios.iter().all(|r| *r == 0.0), "{ratios:?}");
+
+            let onset = continuous_speech(2_000, -28.0, 5.0)
+                .as_chunks::<512>()
+                .0
+                .iter()
+                .position(|w| vad.process_frame(w).unwrap().is_speech)
+                .expect("fala detectada");
+            assert!((onset + 1) * 32 <= 200, "janela {onset}");
+        }
     }
 }
