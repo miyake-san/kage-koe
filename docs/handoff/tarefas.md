@@ -480,7 +480,9 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 | `479bb2df` (VAD de energia) | Mic gravado sem interrupção por 60,9 s, 0 frames descartados, mas quase nada reconhecido depois de 16 s. O mic ficou perto de −28 dB sem pausas; numa simulação do `EnergyVad` sobre o arquivo, o limiar subiu de −74 para cerca de −22 dB e as janelas com fala caíram de 100% para 0–10% (**T41**). O canal do sistema virou zero exato aos 3,118 s, porque o mantenedor parou o vídeo; nada avisou (**T42**). |
 | `5ebdc446` (Silero v5) | Falas detectadas até 47 s (10 falas, 6 com texto). O mantenedor trocou a **entrada** para o headset durante a gravação e o `record` continuou no mic do MacBook (**T40**). Nenhum áudio do sistema tocando. |
 
-O **§4.0 (troca de saída) continua sem teste válido**: nas duas sessões não havia áudio do sistema tocando durante a troca.
+**Terceira sessão, `5680cb95` (Silero v5): §4.0 validado e Marco 0 fechado.** Saída trocada alto-falante ↔ WH-1000XM5 nos dois sentidos com vídeo tocando: 60,0 s, 0 frames descartados, 6 falas do sistema transcritas ao longo das trocas, maior silêncio com o vídeo tocando de 217 ms.
+
+**T41 confirmada por retranscrição:** o áudio da `479bb2df` com Silero e `whisper-tiny` deu 14 segmentos, com fala real do mantenedor até 58 s; o `record` com VAD de energia tinha gravado 4 (o último aos 24 s).
 
 **Decisão do mantenedor (2026-12-24):** capturar a entrada e a saída do dispositivo padrão do sistema; com o headset ativo, é ele. Substitui, como comportamento padrão, a política da RFC 01 §3.1.2 (evitar mic Bluetooth para preservar o A2DP). Custo conhecido: abrir o mic do fone o põe em HFP (som mono, qualidade de chamada).
 

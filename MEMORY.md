@@ -68,7 +68,7 @@
   - **T05 router** — `RoutedProvider` + `ResilientRouter::execute` (retry/backoff+jitter, `Retry-After`, failover), `AirGappedLocalOnly` estrutural, `DurableJobQueue` + `InMemoryJobQueue`, `select_streaming`.
   - **T12 RFC 08 — Workflows** — `docs/rfcs/08-workflows.md` (gatilhos + passos encadeados via `pipeline_jobs`), lida pela T08 (lote 3).
 - **Marco 0, fatia 4, quase pronta.** (O que já estava validado em hardware: captura dual-track à prova de crash → FLAC, Silero v5, Apple Speech ao vivo 14/14, `record`/`doctor`, `transcribe`, `models download`, Keychain.)
-- **O que falta para fechar o Marco 0** (critérios em [DoD §5](docs/handoff/definition-of-done.md#5-dod-do-marco-0-status)): **só a troca de saída de áudio durante a captura** (§4.0, em hardware, feita pelo mantenedor). `transcribe`, `models` e a busca < 1 ms já estão ✅.
+- **Marco 0 fechado em 2026-12-24** (critérios em [DoD §5](docs/handoff/definition-of-done.md#5-dod-do-marco-0-status)): o último item, a troca de saída durante a captura (§4.0), passou na sessão `5680cb95`.
 - **Marco 2 e 3:** blocos de base prontos (ver [handoff §1](docs/handoff/marcos-0-4.md)). A **onda 2** (T13–T22) tem os critérios ainda por detalhar e a divisão em lotes aguarda a aprovação do mantenedor (em [`tarefas.md`](docs/handoff/tarefas.md), "Próximo").
 
 ## Por onde começar
@@ -114,7 +114,7 @@
 ## Aguardando o mantenedor (agentes não fazem)
 
 - **Testes em hardware/TCC** (mic, áudio do sistema, fala): o mantenedor roda e cola a saída. Pendentes:
-  - **troca de saída de áudio durante a captura (§4.0):** é o que falta para fechar o Marco 0; as duas sessões de 2026-12-24 não valeram, porque não havia áudio do sistema tocando na troca;
+  - ~~troca de saída de áudio durante a captura (§4.0)~~: ✅ validada em 2026-12-24 (sessão `5680cb95`); **Marco 0 fechado**;
   - **T16, bleed gate** ([`como-testar.md` §2n](docs/handoff/como-testar.md)): sem fone, com vídeo tocando; calibra o `--bleed-ratio`. Melhor depois da T31 (hoje o gate ao vivo compara janelas deslocadas quando o sistema começa atrasado);
   - **T15, LLM real** (opcional, [`como-testar.md` §2o](docs/handoff/como-testar.md)): o 1º teste deu 503 do Gemini; repetir;
   - **T29:** ver um segmento `en-US` no canal remoto (`record --lang-remote en-US` com fala em inglês tocando);
@@ -143,7 +143,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
-| 2026-12-24 | merge `36a0ba0` (PR #3); (docs) | **Lotes 6 a 8 na `main`**, alertas #1 e #2 do Dependabot fechados, `build.rs` com rpath em bins e examples (`e8e8cb3`). Hardware: VAD de energia para de detectar com som contínuo (T41), sem aviso quando o sistema zera (T42), troca de entrada ignorada (T40). **Decisão do mantenedor:** gravar a entrada e a saída padrão do sistema, headset incluído. | Claude (orquestrador) |
+| 2026-12-24 | merge `36a0ba0` (PR #3); (docs) | **Lotes 6 a 8 na `main`**, alertas #1 e #2 do Dependabot fechados, `build.rs` com rpath em bins e examples (`e8e8cb3`). Hardware: VAD de energia para de detectar com som contínuo (T41), sem aviso quando o sistema zera (T42), troca de entrada ignorada (T40). **Decisão do mantenedor:** gravar a entrada e a saída padrão do sistema, headset incluído. **Marco 0 fechado:** §4.0 validado na sessão `5680cb95`. | Claude (orquestrador) |
 | 2026-12-21 | fix `f0c3630`; T38 `6c2bf6a`,`d08af45`; T37 `da62338`; T39 `cec2ebd`; T35 `f50596c` (lote 8 integrado e consolidado) | **Lote 8 da onda 2**, aprovado pelo mantenedor (D para o `zip`, `serde-saphyr` para o YAML). Triagem do Dependabot: 12 alertas em 3 crates; 10 do `zip` dispensados (só leitura/extração, `docx-rs` exige `zip ^8.6.0`), `serde_yml`/`libyml` trocados (T35). Pendências dos lotes 6 e 7 fechadas (T37, T38, T39). Revisor independente na T38 em 2 rodadas (1 importante corrigido). `fix(storage)` do fsync do diretório commitado por pedido do mantenedor. `build.rs` (rpath Swift) segue de fora. | Claude (orquestrador) |
 | 2026-12-21 | push `d84c5bf..1abb4c1`; (docs) | **Push do lote 7 aprovado.** Hardware (§2t): **T31 validada** (horários ao vivo do sistema iguais aos do arquivo; antes 8,96 s de diferença) e **T34 validada**. **T32 validada** (ao vivo e pelo Whisper com o release recompilado). T33 validada nas duas rodadas (o tap ocioso volta sozinho, sem reconstrução); T29 viu `en-US` por segmento no canal remoto. | Claude (orquestrador) |
 | 2026-12-20 | T32 `167d82b`, T34 `b6a9069`, T33 `263609b`, T31 `8f08168`,`a9b5d24` (lote 7 integrado e consolidado) | **Lote 7, correções do hardware de 2026-12-18**, aprovado pelo mantenedor: linha do tempo da análise e do arquivo (T31; silêncio em dobro confirmado pelo teste antigo: WAV 20,5 s para 16 s), finais sem fala (T32), watchdog do tap ocioso (T33), `speech status` pede permissão (T34). Revisor independente na T31: 1 bloqueante + 1 importante, corrigidos pelo subagente. Os worktrees passaram a nascer do merge do PR #1; passo 0 trocado para `git switch -C`. Push do `como-testar.md` aprovado e feito (`d84c5bf`). | Claude (orquestrador) |

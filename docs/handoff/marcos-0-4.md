@@ -24,7 +24,7 @@
 **Onda 1 concluída (2026-12-11):** as 12 tarefas T01–T12 estão integradas (ver [`tarefas.md`](tarefas.md)). `transcribe` (T01) e `models` (T02) existem e foram validados em hardware, a busca foi medida em 37 µs (T06).
 
 **1º passo (o que falta):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status).
-1. **Troca de saída em hardware (§4.0):** validar em 1 execução de `record` alternando alto-falante ↔ fone durante a captura (`🔁 saída do sistema`). **É o único item que falta para fechar o Marco 0.**
+1. **Troca de saída em hardware (§4.0):** ✅ validada em 2026-12-24 (sessão `5680cb95`). **O Marco 0 está fechado.**
 2. **T10 em hardware:** comparar o `SpeechAnalyzer` com o `SFSpeechRecognizer` no `live_probe` ([`como-testar.md` §2j](como-testar.md)).
 3. **Onda 2 (aberta em 2026-12-15):** os **lotes 4, 5 e 6 estão integrados** (T13–T30). Falta validar em hardware: Whisper real (T17/T23, [`como-testar.md` §2r](como-testar.md)), bleed gate (T16, §2n), Apple Speech e idioma por segmento (T22/T29, §2p) e retranscrição (T18, §2q); e conferir o CI depois do push (§2l, que também é o 1º teste do checkout SHA-256 da T30 e do código só-Linux da T21). Os **lotes 7 (validado em hardware em 2026-12-21) e 8** (segurança de dependências e pendências; T38 ⏳ hardware, [`como-testar.md` §2u](como-testar.md)) também estão integrados. Não há lote 9 planejado: o próximo passo é escolher entre `kage summarize`, consumidor das filas e o motor de workflows (RFC 08).
 
@@ -90,8 +90,8 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **fatia 4 quase pronta** | `transcribe` (T01) validado em hardware, busca medida (37 µs) e `models` (T02) integrado; **só falta a troca de saída de áudio (§4.0)** para fechar o Marco 0 |
-| **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
+| **0** — Core headless | ✅ **fechado em 2026-12-24** | Último item: troca de saída durante a captura (§4.0), alto-falante ↔ fone, sessão `5680cb95` |
+| **1** — App stealth macOS | ⚪ Não iniciado | Marco 0 completo: pode começar |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | 🟡 **blocos de base prontos** | Onda 1 integrou: router resiliente (T05), storage v2 + filas (T06), cofre (T11), summarizer (T07), conversor HTML/TXT/SRT/VTT/PDF (T03/T04), scheduler (T08). Onda 2 (lotes 4 e 5) ligou: emissor IR → Typst, DOCX, `kage convert` com PDF isolado, filas em SQLite com fencing, clientes LLM BYOK e resumo persistido. Faltam o consumidor das filas, `kage summarize` e o motor de workflows |
 | **3** — Calendários + Windows/Linux + Diarização | 🟡 **fatia 1 parcial** | T09 trouxe RRULE/fusos/links/dedup/`.ics` local; faltam OAuth, CalDAV, EventKit, cache SQLite e `MeetingAutomationEngine` |
 | **4** — Voice Studio + Ditado + MCP + Criptografia | ⚪ Não iniciado | Depende dos Marcos 2–3 |
@@ -260,7 +260,7 @@ Sistema       246272 frames  48000 Hz x2  pico 0.8018  ✓ OK
 Microfone     240000 frames  48000 Hz x1  pico 0.7396  ✓ OK
 ```
 O tap entrega frames continuamente (inclusive em silêncio) e o mic está a 48 kHz mono no MacBook Pro.
-**Ainda não testado:** a troca de saída durante a captura (alto-falante ↔ AirPods), que deve gerar `evento kind=1`. Repita o probe trocando a saída antes de fechar o Marco 0.
+**Troca de saída durante a captura:** ✅ validada em 2026-12-24 (sessão `5680cb95`), alto-falante ↔ WH-1000XM5 nos dois sentidos.
 Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOProc, −6 microfone negado. Se o sistema vier só com silêncio, libere em *Ajustes › Privacidade e Segurança › Gravação de Áudio do Sistema*.
 
 ### 4.1 Fatia 3: pipeline lock-free + gravador + VAD (✅ concluída e validada em hardware)
