@@ -230,6 +230,8 @@ O microfone **NÃO** é inserido dentro do mesmo Aggregate Device do Process Tap
 
 #### 3.1.4 Watchdog de Silêncio Absoluto TCC (`is_absolute_silence`)
 
+> **T42 (2026-12-24, RFC 07 §6.1.1):** além do alarme inicial descrito abaixo, 10 s de zeros depois de já ter havido som geram um aviso neutro, que não fala em permissão.
+
 Quando o usuário nega *System Audio Recording Only* ou quando o *Designated Requirement* do binário muda (por exemplo, rodando build *ad-hoc* sem `KageKoe Local Dev`), o Core Audio Process Tap entrega amostras exatamente iguais a `0.0f32` (`0x00000000`).
 
 **Algoritmo e Máquina de Estados do Watchdog (`TccSilenceWatchdog`):**

@@ -11,7 +11,10 @@
 ## Estado atual (2026-12-24)
 
 - **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md): lotes 10 a 13 (T43–T51), propostos e ainda não abertos. Decisão que bloqueia: a janela do HUD (T48/T50).
-- **Lote 9 em andamento** (T40–T42): ver "Em andamento".
+- **Lote 9 integrado** (T40–T42), checagens verdes, ⏳ hardware ([`como-testar.md` §2v](docs/handoff/como-testar.md)); pendências na seção "Lote 9" de [`tarefas.md`](docs/handoff/tarefas.md):
+  - **T40:** o `record` segue a entrada padrão do macOS (`--mic default`), reabre o mic na troca e cai em outro com aviso.
+  - **T41:** o VAD de energia não aprende fala contínua como ruído. Música e vozes ao fundo contam como fala.
+  - **T42:** 10 s de zeros depois de som geram um aviso neutro.
 
 - **Lote 8 integrado** (2026-12-21), checagens verdes na árvore final; detalhes na seção "Lote 8" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T35:** `serde_yml`/`libyml` (Dependabot #1 e #2) trocados por `serde-saphyr =3.1.0`, com teto e orçamento contra YAML hostil. Alertas do `zip` (#3–#12) dispensados (rota D).
@@ -86,7 +89,9 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T41, T42, T40 (lote 9) | 🔵 subagentes em worktree | 2026-12-24 | Aprovado pelo mantenedor em 2026-12-24. Âncora: tag `onda2-lote9-base`. Ordem de integração: T41, T42, T40; revisor independente na T42 e na T40. |
+| (nenhuma) | | | Lote 9 integrado e consolidado (âncora: tag `onda2-lote9-base` = `df6cf36`). O lote 10 (base do app) aguarda o "pode seguir". |
+
+**Branches do lote 9 mantidas** (worktrees já removidos): `worktree-agent-aba9a2627a294e72a` (T41 `2b7ad26`), `worktree-agent-ae2bf78e8534d6c3a` (T42 `cb717e6`), `worktree-agent-a5538e0d4f53f9d4c` (T40 `7be7b63`, `ee71489`). Podem ser apagadas depois do push.
 
 **Branches do lote 8 mantidas** (worktrees já removidos): `worktree-agent-abb7db90e25439113` (T38 `daab45f`, `682af73`), `worktree-agent-a4302eda6c473e2b0` (T37 `ae3a5d4`), `worktree-agent-a2466260073ed1bac` (T39 `7346cf9`), `worktree-agent-a0e2a811a278ed237` (T35 `eb402d4`). Podem ser apagadas depois do push.
 
@@ -118,6 +123,7 @@
 
 - **Testes em hardware/TCC** (mic, áudio do sistema, fala): o mantenedor roda e cola a saída. Pendentes:
   - ~~troca de saída de áudio durante a captura (§4.0)~~: ✅ validada em 2026-12-24 (sessão `5680cb95`); **Marco 0 fechado**;
+  - **lote 9** ([`como-testar.md` §2v](docs/handoff/como-testar.md)): três gravações com o headset; a B cobre também a gravação longa da T38;
   - **T16, bleed gate** ([`como-testar.md` §2n](docs/handoff/como-testar.md)): sem fone, com vídeo tocando; calibra o `--bleed-ratio`. Melhor depois da T31 (hoje o gate ao vivo compara janelas deslocadas quando o sistema começa atrasado);
   - **T15, LLM real** (opcional, [`como-testar.md` §2o](docs/handoff/como-testar.md)): o 1º teste deu 503 do Gemini; repetir;
   - **T29:** ver um segmento `en-US` no canal remoto (`record --lang-remote en-US` com fala em inglês tocando);
@@ -146,6 +152,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-24 | T41 `6e5b725`; T42 `2e74039`; T40 `a48a83b`,`93d1728` (lote 9 integrado e consolidado); plano `411b968` | **Lote 9 da onda 2**, aprovado pelo mantenedor: mic segue a entrada padrão, VAD de energia com som contínuo (conferido na cópia da `479bb2df`: cobertura até o fim) e aviso de sistema zerado. Revisor independente na T42 (sem achados importantes) e na T40 (2 rodadas, 2 importantes corrigidos). **Plano do app** em `plano-app.md` (T43–T51). | Claude (orquestrador) |
 | 2026-12-24 | merge `36a0ba0` (PR #3); (docs) | **Lotes 6 a 8 na `main`**, alertas #1 e #2 do Dependabot fechados, `build.rs` com rpath em bins e examples (`e8e8cb3`). Hardware: VAD de energia para de detectar com som contínuo (T41), sem aviso quando o sistema zera (T42), troca de entrada ignorada (T40). **Decisão do mantenedor:** gravar a entrada e a saída padrão do sistema, headset incluído. **Marco 0 fechado:** §4.0 validado na sessão `5680cb95`. | Claude (orquestrador) |
 | 2026-12-21 | fix `f0c3630`; T38 `6c2bf6a`,`d08af45`; T37 `da62338`; T39 `cec2ebd`; T35 `f50596c` (lote 8 integrado e consolidado) | **Lote 8 da onda 2**, aprovado pelo mantenedor (D para o `zip`, `serde-saphyr` para o YAML). Triagem do Dependabot: 12 alertas em 3 crates; 10 do `zip` dispensados (só leitura/extração, `docx-rs` exige `zip ^8.6.0`), `serde_yml`/`libyml` trocados (T35). Pendências dos lotes 6 e 7 fechadas (T37, T38, T39). Revisor independente na T38 em 2 rodadas (1 importante corrigido). `fix(storage)` do fsync do diretório commitado por pedido do mantenedor. `build.rs` (rpath Swift) segue de fora. | Claude (orquestrador) |
 | 2026-12-21 | push `d84c5bf..1abb4c1`; (docs) | **Push do lote 7 aprovado.** Hardware (§2t): **T31 validada** (horários ao vivo do sistema iguais aos do arquivo; antes 8,96 s de diferença) e **T34 validada**. **T32 validada** (ao vivo e pelo Whisper com o release recompilado). T33 validada nas duas rodadas (o tap ocioso volta sozinho, sem reconstrução); T29 viu `en-US` por segmento no canal remoto. | Claude (orquestrador) |

@@ -118,7 +118,7 @@ O mesmo pipeline do `live_probe`, mas salvando uma sessão no workspace (pasta +
 export KAGE_KOE_DATA_DIR="$HOME/kage-teste"
 cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --title "Teste record"
 ```
-Ctrl+C encerra. Opções: `--duration 60`, `--mic-only`, `--mic <auto|default|UID>`, `--lang en-US`, `--pid <PID>` (só o áudio de um app), `--tag <tag>`, `--no-transcribe`, `--json`.
+Ctrl+C encerra. Opções: `--duration 60`, `--mic-only`, `--mic <default|auto|UID>` (padrão `default`: segue a entrada do sistema, headset incluído; `auto` evita Bluetooth e virtuais), `--lang en-US`, `--pid <PID>` (só o áudio de um app), `--tag <tag>`, `--no-transcribe`, `--json`.
 
 > Os blocos deste guia não têm comentários `#` porque o zsh interativo, por padrão, não os aceita (`parse error near ')'`). Para aceitar: `setopt interactivecomments` (ou no `~/.zshrc`).
 
@@ -457,6 +457,38 @@ Troca de taxa no meio da sessão (caminho do `flush` compensado). Com fone Bluet
 ./target/debug/kage-core record --duration 60 --lang pt-BR
 ```
 Esperado: sessão `completed`, `transcript.txt` com a fala de antes e depois da troca e arquivo com cerca de 60 s (confira com `./target/debug/kage-core sessions`). Se algo falhar, cole a saída e o `metadata.json` da sessão.
+
+### 2v. Lote 9: dispositivo padrão, som contínuo e sistema zerado (T40–T42; pede microfone, áudio do sistema e fala)
+
+Três gravações, na raiz do repositório. Use um terminal **sem** `KAGE_SILERO_MODEL` nem `ORT_DYLIB_PATH`, para o VAD de energia (T41) ser testado junto. Compile uma vez:
+```bash
+cargo build --release -p kage-core-cli --features macos-live --locked
+```
+
+**A. Começar com o headset (T40, T41 e T42).** Conecte o fone e deixe-o como entrada e saída padrão. Toque um vídeo com fala e fale sem parar. Aos 30 s pause o vídeo por 15 s e retome:
+```bash
+./target/release/kage-core record --title "T40 headset" --duration 60
+```
+Esperado: `🎙 mic` com o nome do fone; suas falas transcritas até o fim; um único `⚠ áudio do sistema em silêncio absoluto há 10 s` durante a pausa. O som do fone fica em qualidade de chamada: é o custo aceito.
+
+**B. Trocar no meio, nos dois sentidos (T40, e a gravação longa que faltava da T38).** Comece com entrada e saída no MacBook e o vídeo tocando. Em Ajustes › Som: aos 20 s mude a entrada para o fone; aos 40 s, a saída para o fone; aos 60 s volte a entrada; aos 80 s volte a saída:
+```bash
+./target/release/kage-core record --title "T40 trocas" --duration 100
+```
+Esperado: uma linha `🎙 mic` por troca de entrada e uma `🔁 saída do sistema` por troca de saída (o macOS pode trocar as duas juntas); cerca de 100 s gravados, 0 frames descartados e uma lacuna de ~2–3 s no mic ao entrar no fone.
+
+**C. Desligar o fone gravando (T40).** Comece com o fone como entrada e saída e desligue-o aos 20 s. Continue falando:
+```bash
+./target/release/kage-core record --title "T40 fone desligado" --duration 60
+```
+Esperado: `🎙 mic` com o microfone do MacBook em poucos segundos (no máximo um `⚠ mic` antes) e gravação até 60 s.
+
+Como ler a saída:
+- Uma ou duas linhas `StreamRestarted` com `taxa do microfone mudou para … Hz` ao entrar no fone são normais.
+- Três ou mais em poucos segundos significam taxa oscilando. O esperado é sair `⚠ mic: … não está entregando áudio de forma estável` e as linhas pararem. Se continuarem, é defeito.
+- Em B, ouça o `audio.flac` (esquerda = mic, direita = sistema): a voz não pode ficar acelerada, lenta nem fora de sincronia depois das trocas.
+
+Cole a saída completa das três.
 
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 

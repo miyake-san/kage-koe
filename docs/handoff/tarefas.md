@@ -488,9 +488,24 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 **Áreas disjuntas:** T40 na ponte Swift e na seleção de mic; T41 em `kage-core-vad`; T42 em `watchdog.rs` e `ingest.rs`. **Ordem de integração:** T41, T42, T40. Revisor independente na T40 e na T42 (core de áudio).
 
+**Lote 9 integrado em 2026-12-24** (âncora `onda2-lote9-base` = `df6cf36`). Checagens verdes na árvore final: fmt, 732 testes (0 falhas), clippy, clippy `macos-live`, fronteira e `swift build`. Tudo ⏳ hardware: [`como-testar.md` §2v](como-testar.md).
+
+- **T41 no áudio real:** a cópia da `479bb2df`, com VAD de energia e `whisper-tiny`, ficou coberta de 0,5 s a 60,9 s. O VAD não achou pausas ali e cortou a cada 10 s; o Silero separa melhor as falas.
+- **T40:** revisor em 2 rodadas. A 1ª achou 2 importantes (reinício sem fim com fone instável; todos os mics rejeitados), corrigidos e re-revisados.
+
+**Pendências do lote 9** (nenhuma impede o uso):
+- Até ~500 ms de áudio com a taxa antiga quando a taxa do mic muda: a trilha pode atrasar até ~1 s ou adiantar até ~0,33 s. Igual à base. Se o hardware mostrar, usar um listener de `kAudioDevicePropertyNominalSampleRate`.
+- `AudioDeviceSwitched` pode levar a taxa anterior do mic; importa quando o app mostrar esse campo.
+- Em `auto`/UID, um mic que oscila reinicia a cada ~3 s, sem teto (a base reiniciava a cada 0,5 s).
+- Entre dois mics rejeitados, um fone que muda de taxa a cada abertura pode não se recuperar.
+- As decisões do mic em Swift são funções puras, mas o `Package.swift` não tem alvo de teste.
+- Falta um teste da T42 com troca de taxa durante os zeros e com estéreo.
+- O comentário de `unsafe` em `kage-core-audio/src/macos.rs` ainda cita o `AVAudioEngine`; o rótulo "alertas TCC" do `record_probe` agora inclui avisos que não são de TCC.
+- **Teste intermitente:** `session_store::tests::old_transcript_json_without_language_is_reindexed_with_null_language` falhou uma vez no `SqliteSessionStore::open` (worktree da T40) e não se repetiu. Causa em aberto.
+
 ### T40: Microfone segue a entrada padrão do macOS · Marco 0 (captura)
 
-- **Status:** 🔵 · **Lote 9** · **Depende de:** nada.
+- **Status:** ⏳ hardware · commits `a48a83b`, `93d1728` · **Lote 9** · **Depende de:** nada.
 - **Área:** `native/macos-bridge/Sources/KageMacAudio/ProcessTapCapture.swift` e `InputDevices.swift`; `crates/core/kage-core-audio/src/lib.rs` (`MicDeviceSelection` e o padrão do `CaptureConfig`); `crates/core/kage-core-cli/src/main.rs` (só a flag `--mic` e a ajuda) e `src/record.rs` (só a exibição da troca).
 - **Exceções:** comentários de `kage_ffi.h`, `examples/live_probe.rs` e `record_probe.rs`, se o padrão deles mudar. A ABI não muda.
 - **Ler:** a decisão acima; RFC 01 §3.1.2; `resolveMicDevice`, `autoMicChoice`, `restartMic`, `checkStreams` e `installOutputListener`.
@@ -506,7 +521,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T41: VAD de energia com som contínuo · Marco 1 (qualidade da transcrição)
 
-- **Status:** 🔵 · **Lote 9** · **Depende de:** nada.
+- **Status:** ⏳ hardware · commit `6e5b725` · **Lote 9** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-vad/src/lib.rs` (`EnergyVad` e testes).
 - **Exceções:** nenhuma.
 - **Ler:** `EnergyVad::process_frame`, `SpeechSegmenter`; a sessão `479bb2df` na tabela acima.
@@ -519,7 +534,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T42: Aviso de áudio do sistema zerado no meio da sessão · Marco 0 (robustez)
 
-- **Status:** 🔵 · **Lote 9** · **Depende de:** nada.
+- **Status:** ⏳ hardware · commit `2e74039` · **Lote 9** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-audio/src/watchdog.rs` e `src/ingest.rs` (só a ligação do watchdog).
 - **Exceções:** nenhuma. O evento continua sendo `AudioSilenceWarning`.
 - **Ler:** `TccSilenceWatchdog`, que se desarma para sempre no primeiro som; o ponto do `ingest.rs` que publica o aviso.
