@@ -5,9 +5,36 @@
 
 KK_APP_ID="dev.miyake.kagekoe"
 
+# Roda a função $1 na saída, inclusive por sinal. PIPE entra na lista porque, com a saída num
+# `| tee`, o Ctrl+C mata o leitor e o próximo echo encerraria o script sem limpeza.
+kk_trap_exit() {
+  # shellcheck disable=SC2064
+  trap "$1" EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 141' PIPE
+  trap 'exit 143' TERM
+}
+
+# Saída do setup-macos-codesign.sh: apaga pelo nome só o que ele cria em TMP_DIR.
+kk_finish_codesign() {
+  local status=$?
+  # Antes de tudo: um segundo Ctrl+C não pode deixar a chave privada em disco.
+  trap '' HUP INT TERM PIPE
+  trap - EXIT
+  set +e
+  if [[ -n "${TMP_DIR}" ]]; then
+    rm -f "${TMP_DIR}/openssl.cnf" "${TMP_DIR}/dev.key" "${TMP_DIR}/dev.crt" "${TMP_DIR}/dev.p12" \
+      || status=1
+    rmdir "${TMP_DIR}" || status=1
+  fi
+  exit "${status}"
+}
+
 # O nome vai para o openssl.cnf e para buscas no Keychain: só caracteres sem significado especial.
+# Espaço no fim é recusado: o OpenSSL o corta, e o nome nunca seria achado de novo no Keychain.
 kk_valid_cert_name() {
-  local re='^[A-Za-z0-9][A-Za-z0-9 ._-]*$'
+  local re='^[A-Za-z0-9]([A-Za-z0-9 ._-]*[A-Za-z0-9._-])?$'
   [[ "$1" =~ $re ]]
 }
 

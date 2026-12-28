@@ -112,6 +112,57 @@ kk_rollback_app() {
   fi
 }
 
+# Procura sobras de uma instalação interrompida à força (queda de energia, por exemplo).
+# Retorna 1 se o app $1 sumiu e há backup: ele precisa voltar antes de uma nova instalação.
+kk_check_leftovers() {
+  local dst="$1" path newest=""
+  # O nome começa pela data, então o último da lista é o mais recente.
+  for path in "${dst}".backup.*; do
+    if kk_exists "${path}"; then newest="${path}"; fi
+  done
+  if [[ -n "${newest}" ]] && ! kk_exists "${dst}"; then
+    echo "[erro] Uma instalação anterior foi interrompida. Restaure o backup mais recente e rode de novo:" >&2
+    echo "  sudo mv '${newest}' '${dst}'" >&2
+    return 1
+  fi
+  for path in "${dst}".backup.* "${dst}".new.*; do
+    kk_exists "${path}" || continue
+    echo "[aviso] Sobra de uma instalação anterior: ${path}" >&2
+  done
+  if [[ -n "${newest}" ]]; then
+    echo "[aviso] Guarde os backups até esta instalação terminar com [ok]: um deles pode ser o único app bom. O mais recente é ${newest}" >&2
+  fi
+}
+
+# Saída do install-macos.sh, com sucesso, erro ou sinal: restaura o app se a troca não terminou e
+# apaga os temporários. Usa as variáveis globais do instalador, que o shellcheck não vê daqui.
+# shellcheck disable=SC2153
+kk_finish_install() {
+  local status=$?
+  # Antes de tudo: nem um segundo Ctrl+C nem um leitor morto (`| tee`) podem parar a restauração.
+  trap '' HUP INT TERM PIPE
+  trap - EXIT
+  set +e
+  if [[ "${SWAP_STARTED}" -eq 1 && "${COMMITTED}" -eq 0 ]]; then
+    [[ "${status}" -ne 0 ]] || status=1
+    echo "[info] Instalação não concluída; restaurando o estado anterior..." >&2
+    if kk_rollback_app "${APP_NEW}" "${APP_DST}" "${APP_BACKUP}" "${HAD_PREVIOUS}"; then
+      kk_sync_links "${BIN_DIR}" "${APP_DST}" >&2
+      echo "[info] Estado anterior restaurado." >&2
+    else
+      echo "[erro] Não consegui restaurar. A versão anterior está em '${APP_BACKUP}' ou em '${APP_DST}'." >&2
+    fi
+  fi
+  if kk_exists "${APP_NEW}"; then
+    kk_remove_app_copy "${APP_NEW}" || echo "[aviso] Não apaguei '${APP_NEW}'." >&2
+  fi
+  # `rm -rf` fica reservado às cópias em /Applications; aqui o find só desce em STAGE_DIR.
+  if [[ "${STAGE_DIR}" == */kagekoe-install.?????? && -d "${STAGE_DIR}" && ! -L "${STAGE_DIR}" && -O "${STAGE_DIR}" ]]; then
+    find "${STAGE_DIR}" -delete || echo "[aviso] Não apaguei '${STAGE_DIR}'." >&2
+  fi
+  exit "${status}"
+}
+
 # --- Links das CLIs ----------------------------------------------------------------------------
 
 # $1: link; $2: binário no bundle; $3: app instalado.

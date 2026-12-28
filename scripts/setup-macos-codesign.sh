@@ -30,21 +30,7 @@ done
 umask 077
 TMP_DIR=""
 
-# Apaga pelo nome só o que este script cria.
-cleanup() {
-  local status=$?
-  trap - EXIT
-  if [[ -n "${TMP_DIR}" ]]; then
-    rm -f "${TMP_DIR}/openssl.cnf" "${TMP_DIR}/dev.key" "${TMP_DIR}/dev.crt" "${TMP_DIR}/dev.p12" \
-      || status=1
-    rmdir "${TMP_DIR}" || status=1
-  fi
-  exit "${status}"
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+kk_trap_exit kk_finish_codesign
 
 ALL_HASHES=""
 TRUSTED_HASHES=""
@@ -61,7 +47,7 @@ read_identities() {
 }
 
 print_partition_command() {
-  echo "  security set-key-partition-list -S '${PARTITIONS}' -s -l '${CERT_NAME}' '${LOGIN_KEYCHAIN}'" >&2
+  echo "  security set-key-partition-list -S '${PARTITIONS}' -s -l '${CERT_NAME}' '${LOGIN_KEYCHAIN}'"
 }
 
 create_identity() {
@@ -83,7 +69,7 @@ create_identity() {
     "${LOGIN_KEYCHAIN}" >/dev/null; then
     echo "[erro] O certificado foi importado, mas a chave não foi liberada para o codesign." >&2
     echo "Repita só esta etapa e depois rode este script de novo:" >&2
-    print_partition_command
+    print_partition_command >&2
     exit 1
   fi
 }
@@ -112,6 +98,8 @@ DECISION="$(kk_cert_decision "${ALL_HASHES}" "${TRUSTED_HASHES}")"
 case "${DECISION}" in
   ready)
     echo "[ok] O certificado '${CERT_NAME}' já está pronto (${TRUSTED_HASHES}). Nada a fazer."
+    echo "Se o codesign pedir a senha do Keychain a cada assinatura, libere a chave com:"
+    print_partition_command
     exit 0
     ;;
   duplicate)

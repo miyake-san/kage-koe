@@ -93,6 +93,8 @@ test_cert_name() {
 [x]"
   assert_fails "nome com cifrão" kk_valid_cert_name "Kage\$HOME"
   assert_fails "nome que parece opção" kk_valid_cert_name "-k"
+  assert_fails "nome terminando em espaço" kk_valid_cert_name "${NAME} "
+  assert_ok "nome de uma letra" kk_valid_cert_name "K"
 }
 
 test_extract_pem() {
@@ -285,6 +287,78 @@ test_swap_and_rollback() {
   assert_ok "o link continua" test -L "${d}/dst"
 }
 
+test_leftovers() {
+  local d="${WORK}/leftovers" out status=0
+  local old="${d}/KageKoe.app.backup.20261227000000-9" new="${d}/KageKoe.app.backup.20261228000000-1"
+  assert_eq "sem sobras, sem aviso" "" "$(kk_check_leftovers "${d}/KageKoe.app" 2>&1)"
+  make_app "${old}" 1
+  make_app "${new}" 2
+  out="$(kk_check_leftovers "${d}/KageKoe.app" 2>&1)" || status=$?
+  assert_eq "app sumido com backup: para" 1 "${status}"
+  assert_eq "sugere o backup mais recente" "  sudo mv '${new}' '${d}/KageKoe.app'" "$(printf '%s\n' "${out}" | grep 'sudo mv')"
+  make_app "${d}/KageKoe.app" 3
+  status=0
+  out="$(kk_check_leftovers "${d}/KageKoe.app" 2>&1)" || status=$?
+  assert_eq "com app instalado: segue" 0 "${status}"
+  case "${out}" in
+    *"${old}"*"${new}"*"Guarde os backups até esta instalação terminar com [ok]"*"${new}") pass ;;
+    *) fail "aviso de backup: ${out}" ;;
+  esac
+}
+
+# Roda as funções de saída num processo filho cuja saída vai para um pipe já fechado, como em
+# `just install-macos 2>&1 | tee log` com o tee morto pelo Ctrl+C.
+# $1: modo (sinal | echo | chave); $2: diretório.
+run_with_closed_pipe() {
+  local child="${WORK}/filho.sh"
+  cat >"${child}" <<'EOF'
+set -euo pipefail
+source "$1/lib/macos-codesign.sh"
+source "$1/lib/macos-install.sh"
+mode="$2" d="$3"
+kk_as_admin() { "$@"; }
+APP_NEW="${d}/new" APP_DST="${d}/dst" APP_BACKUP="${d}/backup" BIN_DIR="${d}/bin" STAGE_DIR=""
+HAD_PREVIOUS=1 SWAP_STARTED=1 COMMITTED=0 TMP_DIR="${d}/chaves"
+if [[ "${mode}" == chave ]]; then
+  kk_trap_exit kk_finish_codesign
+else
+  kk_trap_exit kk_finish_install
+  mv "${APP_DST}" "${APP_BACKUP}"
+fi
+tries=0
+until [[ -e "${d}/fechado" ]]; do
+  tries=$((tries + 1))
+  [[ "${tries}" -lt 100 ]] || exit 98
+  sleep 0.1
+done
+if [[ "${mode}" == sinal ]]; then kill -TERM $$; fi
+echo "o leitor já morreu"
+echo "não deveria chegar aqui" >"${d}/continuou"
+EOF
+  /bin/bash "${child}" "${SCRIPTS_DIR}" "$1" "$2" 2>&1 | {
+    exec 0<&-
+    : >"$2/fechado"
+  } || true
+}
+
+test_closed_pipe() {
+  local mode d
+  for mode in sinal echo; do
+    d="${WORK}/pipe-${mode}"
+    make_app "${d}/dst" 1
+    make_app "${d}/new" 2
+    run_with_closed_pipe "${mode}" "${d}"
+    assert_eq "pipe fechado (${mode}): o app anterior volta" 1 "$(cat "${d}/dst/versao" 2>/dev/null || true)"
+    assert_fails "pipe fechado (${mode}): o backup não fica para trás" kk_exists "${d}/backup"
+    assert_fails "pipe fechado (${mode}): o script para" kk_exists "${d}/continuou"
+  done
+  d="${WORK}/pipe-chave"
+  mkdir -p "${d}/chaves"
+  echo "chave de mentira" >"${d}/chaves/dev.key"
+  run_with_closed_pipe chave "${d}"
+  assert_fails "pipe fechado: a chave do setup é apagada" kk_exists "${d}/chaves"
+}
+
 # --- Critério 5: processos ---------------------------------------------------------------------
 
 ALL_NAMES="KageKoe
@@ -421,6 +495,8 @@ test_requirement
 test_removable_path
 test_remove_guard
 test_swap_and_rollback
+test_leftovers
+test_closed_pipe
 test_match_processes
 test_stop_processes
 test_links

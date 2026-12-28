@@ -44,16 +44,7 @@ MAIN_EXECUTABLE="$(kk_plist_value "${APP_SRC}/Contents/Info.plist" CFBundleExecu
 [[ -f "${APP_SRC}/Contents/MacOS/${MAIN_EXECUTABLE}" ]] \
   || die "O executável principal '${MAIN_EXECUTABLE}' não está no bundle."
 
-# Sobras de uma instalação interrompida à força (queda de energia, por exemplo).
-for leftover in "${APP_DST}".backup.* "${APP_DST}".new.*; do
-  kk_exists "${leftover}" || continue
-  if ! kk_exists "${APP_DST}" && [[ "${leftover}" == "${APP_DST}".backup.* ]]; then
-    echo "[erro] Uma instalação anterior foi interrompida. Restaure o app e rode de novo:" >&2
-    echo "  sudo mv '${leftover}' '${APP_DST}'" >&2
-    exit 1
-  fi
-  echo "[aviso] Sobra de uma instalação anterior, que você pode apagar: ${leftover}" >&2
-done
+kk_check_leftovers "${APP_DST}" || exit 1
 
 all_identities="$(security find-identity -p codesigning "${LOGIN_KEYCHAIN}")" \
   || die "Não consegui ler o Keychain de login."
@@ -72,35 +63,7 @@ HAD_PREVIOUS=0
 SWAP_STARTED=0
 COMMITTED=0
 
-finish() {
-  local status=$?
-  trap - EXIT
-  # Uma segunda interrupção não pode parar a restauração no meio.
-  trap '' HUP INT TERM
-  set +e
-  if [[ "${SWAP_STARTED}" -eq 1 && "${COMMITTED}" -eq 0 ]]; then
-    [[ "${status}" -ne 0 ]] || status=1
-    echo "[info] Instalação não concluída; restaurando o estado anterior..." >&2
-    if kk_rollback_app "${APP_NEW}" "${APP_DST}" "${APP_BACKUP}" "${HAD_PREVIOUS}"; then
-      kk_sync_links "${BIN_DIR}" "${APP_DST}" >&2
-      echo "[info] Estado anterior restaurado." >&2
-    else
-      echo "[erro] Não consegui restaurar. A versão anterior está em '${APP_BACKUP}' ou em '${APP_DST}'." >&2
-    fi
-  fi
-  if kk_exists "${APP_NEW}"; then
-    kk_remove_app_copy "${APP_NEW}" || echo "[aviso] Não apaguei '${APP_NEW}'." >&2
-  fi
-  # `rm -rf` fica reservado às cópias em /Applications; aqui o find só desce em STAGE_DIR.
-  if [[ "${STAGE_DIR}" == */kagekoe-install.?????? && -d "${STAGE_DIR}" && ! -L "${STAGE_DIR}" && -O "${STAGE_DIR}" ]]; then
-    find "${STAGE_DIR}" -delete || echo "[aviso] Não apaguei '${STAGE_DIR}'." >&2
-  fi
-  exit "${status}"
-}
-trap finish EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+kk_trap_exit kk_finish_install
 
 # Assina o item $2 do bundle $1 com o perfil dele e confere o resultado.
 sign_item() {
