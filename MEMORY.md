@@ -59,7 +59,7 @@
   - **T13** — emissor Typst + DOCX com texto sempre escapado (revisor: sem fuga; 4 ajustes) e o binário **`kage convert`** (`apps/cli`). Benchmark do PDF: mediana 20,6 ms.
   - **T20 ⏳** — CI (`.github/workflows/ci.yml`, jobs linux e macOS) e 3 diagramas Mermaid; o CI só roda depois do push.
 
-- **Branch:** `miyake-san/onda2-lote9` (local, criada da `origin/main` em 2026-12-24). A `main` tem os lotes 6 a 8 pelo merge do PR #3 (`36a0ba0`); a branch `miyake-san/chore-rust-workspace-setup` foi apagada no `origin`. O passo 0 dos subagentes passa a usar `miyake-san/onda2-lote9`. Push só com nova aprovação explícita.
+- **Branch:** `miyake-san/onda2-lote10` (local, criada em 2026-12-28 sobre a `miyake-san/onda2-lote9`, que está no `origin` sem PR). A `main` tem os lotes 6 a 8 pelo merge do PR #3 (`36a0ba0`); a branch `miyake-san/chore-rust-workspace-setup` foi apagada no `origin`. O passo 0 dos subagentes usa `miyake-san/onda2-lote10`. Push só com nova aprovação explícita.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
   - **T04 motor PDF Typst** — `kage-mod-converter/src/pdf/`: `KageTypstWorld` com FS virtual em memória (sem disco real, sem rede), fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1) embutidas, `render_pdf` determinístico, `typst =0.15.1`. Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms. Sandbox auditada por revisor: 37 documentos hostis, nenhum escapa. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de 65.535 `FileId`, cache do `comemo`): rodar em worker com timeout (T21).
   - **T08 scheduler** — `kage-mod-scheduler`: cron (croner + chrono-tz, DST testado), catch-up coalescido, lock `fs2`, plano incremental por SHA-256 (`ArtifactHashStore` em memória), destino `LocalFolder` atômico com nomes sanitizados. Sem loop nem SQLite.
@@ -90,7 +90,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 9 integrado e consolidado (âncora: tag `onda2-lote9-base` = `df6cf36`). O lote 10 (base do app) aguarda o "pode seguir". |
+| T43, T45, T46 (lote 10a) | subagentes em worktree | 2026-12-28 | Base: `miyake-san/onda2-lote10`, âncora `onda2-lote10-base`. A T44 (10b) começa depois de T45 e T46 integradas. |
 
 **Branches do lote 9 mantidas** (worktrees já removidos): `worktree-agent-aba9a2627a294e72a` (T41 `2b7ad26`), `worktree-agent-ae2bf78e8534d6c3a` (T42 `cb717e6`), `worktree-agent-a5538e0d4f53f9d4c` (T40 `7be7b63`, `ee71489`). Podem ser apagadas depois do push.
 

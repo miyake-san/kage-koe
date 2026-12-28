@@ -376,6 +376,10 @@ Antes de despachar qualquer tarefa, o orquestrador escreve a ficha dela (área d
 | T40 | Microfone segue o dispositivo de entrada padrão do macOS, headset incluído, também durante a gravação | — |
 | T41 | VAD de energia não pode parar de detectar fala com som contínuo | — |
 | T42 | Aviso quando o áudio do sistema vira zero absoluto no meio da sessão | — |
+| T43 | Assinatura e instalação do app no macOS (scripts) | — |
+| T44 | Ator de sessão: consome o `CommandBus` e monta a gravação para o app | T45, T46 |
+| T45 | Detalhe da sessão e marcadores no storage | — |
+| T46 | Leitura do `config.toml`; Silero, idioma e mic pela configuração | — |
 
 ### Divisão em lotes (aprovada pelo mantenedor em 2026-12-15; o lote 4 começa agora)
 
@@ -470,6 +474,81 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **T33:** os 7 testes do `stream_notice` só rodam com `macos-live` (fora do CI Linux); promover o módulo para a lib os levaria ao CI. Com o recuo, o `stalled_ms` das reconstruções ociosas chega a 30.000.
 - **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
 - **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
+
+### Lote 10 (aprovado pelo mantenedor em 2026-12-28): base do app
+
+Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T45 e T46 em paralelo; 10b = T44, que usa o marcador da T45 e a configuração da T46. O plano previa as quatro juntas; a T44 teria de inventar os dois contratos.
+
+**Áreas disjuntas no 10a:** scripts e plists (T43), `kage-core-storage` (T45), `kage-core-cli` (T46). **Integração:** T45, T46, T43 e depois a T44. **Revisor independente:** T45 (armazenamento), T44 (ciclo de vida da gravação) e T43 (mexe em chaves e em `/Applications`).
+
+**Dependência nova:** `toml = "=0.8.23"` na `kage-core-cli` (T46), já presente no `Cargo.lock` como transitiva.
+
+### T43: Assinatura e instalação · Marco 1 (app)
+
+- **Status:** 🔵 em andamento · **Lote 10a** · **Depende de:** nada.
+- **Área:** `scripts/setup-macos-codesign.sh`, `scripts/install-macos.sh`, `scripts/lib/` (novo), `scripts/tests/` (novo), `justfile` (só as receitas de assinatura, instalação e teste dos scripts), `apps/desktop/src-tauri/entitlements.plist` e `entitlements-cli.plist` (novo).
+- **Exceções:** nenhuma.
+- **Ler:** RFC 06 §3.3, §3.4, §4.2 e §4.6; os achados P0 #3, #4 e #5 em `validation-and-improvements.md` §3.6. O código da RFC tem esses defeitos: não o copie sem corrigir.
+- **⚠️ Proibido executar:** `setup-macos-codesign.sh`, `install-macos.sh`, `sudo`, `security` e `codesign`, nem com stubs no `PATH`. A lógica de decisão vai para funções em `scripts/lib/`, testadas com textos de exemplo. Quem executa os scripts é o mantenedor.
+- **Critérios de aceite:**
+  1. **Certificado:** conta as identidades com o nome **com e sem** a confiança aplicada. Uma confiável: termina sem mudar nada. Uma sem confiança: só aplica a confiança, sem gerar outra. Duas ou mais: para com instruções de limpeza.
+  2. Falha do `set-key-partition-list` ou da confiança aparece e termina com erro. Nenhuma senha vai para arquivo ou log. Arquivos temporários com `umask 077`, apagados na saída. Funciona com o OpenSSL do Homebrew e com o `/usr/bin/openssl` (a opção `-legacy` só existe em um deles).
+  3. **Assinatura de dentro para fora**, sem `--deep`: do item mais profundo para o bundle, com `--options runtime --timestamp=none` e o entitlement certo por tipo. Verificação estrita antes de tocar em `/Applications`.
+  4. **Troca segura:** o app atual vira um backup com nome próprio; o novo é verificado no lugar; se algo falhar, o anterior volta. O backup só é apagado no fim. Em nenhum momento um `rm -rf` recebe variável vazia ou caminho fora de `/Applications/KageKoe.app*`.
+  5. Encerra `KageKoe`, `kage-core`, `kage` e `kage-worker-stt` **do usuário atual** com `TERM`, espera até 10 s (uma gravação precisa fechar) e, se algum continuar, **para com aviso em vez de usar `KILL`**: matar uma gravação deixaria a sessão por recuperar.
+  6. CLIs com identificador próprio e o mesmo certificado, como hoje. Links em `/usr/local/bin` só para os binários que estão no bundle, e nunca sobre um arquivo que não seja link nosso. Sem LaunchAgent (depende do scheduler).
+  7. `bash -n` e `shellcheck` limpos; `plutil -lint` nos plists; testes das funções puras com um comando único (`just test-scripts`). Idempotente e com `set -euo pipefail`.
+  8. O relatório traz o roteiro de execução do mantenedor e diz o que não pôde ser testado.
+- **Fora do escopo:** montar o bundle (`just build-macos`, T51), `disable-library-validation` (decidir na T51), Tauri.
+
+### T44: Ator de sessão · Marco 1 (app)
+
+- **Status:** ⬜ aguarda T45 e T46 · **Lote 10b** · **Depende de:** T45, T46.
+- **Área:** `crates/core/kage-core-cli/src/session_actor.rs` (novo), `src/live_session.rs` (novo, `macos-live`), `src/record.rs` (só para usar a montagem que subir para a lib) e `src/lib.rs`.
+- **Exceções:** `kage-core-bus` só com adições, se faltar um evento para parciais ou falhas; justificar no relatório.
+- **Ler:** `recording.rs` inteiro, `record.rs`, `kage-core-bus/src/lib.rs`, RFC 07 §2.4, `config.rs` (T46), `SessionStore::add_bookmark` (T45).
+- **Critérios de aceite:**
+  1. O ator consome o `Receiver<CoreCommand>` e trata `StartSession`, `StopSession` e `AddBookmark`. Quem chama recebe o resultado (`SessionId` ou erro), não só o envio.
+  2. Uma sessão por vez: um segundo `StartSession` devolve erro claro e não toca a que grava. `StopSession` ou `AddBookmark` com outro id devolve erro.
+  3. Finais, parciais, avisos e fim chegam a quem assina, sem que um assinante lento atrase a gravação.
+  4. **Nunca perde gravação:** fechar o canal de comandos, pedir o encerramento ou largar o ator finaliza a sessão. Erro ao iniciar deixa o ator pronto para outra. Falha da transcrição grava só o áudio, com aviso.
+  5. Parar não bloqueia o ator para consultas de estado (`idle`, `starting`, `recording`, `stopping`).
+  6. O backend e a transcrição entram por injeção. A montagem real do macOS sai do `record.rs` para a lib, e o `record` passa a usá-la sem mudar o comportamento.
+  7. Testes com o backend mock: ciclo completo, início duplo, parar duas vezes, falha ao iniciar, canal fechado durante a gravação, marcador.
+- **Fora do escopo:** Tauri, atalhos, `EnrichActiveSession`, criptografia de sessão, parada automática por silêncio (campos não suportados devolvem erro ou aviso, nunca são ignorados em silêncio).
+
+### T45: Detalhe da sessão e marcadores · Marco 1 (app)
+
+- **Status:** 🔵 em andamento · **Lote 10a** · **Depende de:** nada.
+- **Área:** `crates/core/kage-core-storage/src/` (`session_store.rs`, `lib.rs` e módulos novos).
+- **Exceções:** nenhuma. O `kage-core-bus` não muda.
+- **Ler:** `SessionStore`, `save_manual_notes`, `replace_transcript`, `recover_on_startup`, `atomic.rs`; RFC 04 §3.1.2; RFC 07 §2.4 (`get_session_detail`, `add_session_bookmark`).
+- **Critérios de aceite:**
+  1. `SessionStore::get_session_detail(session_id)` devolve metadados, segmentos, notas com o SHA-256 que o `save_manual_notes` aceita em `expected_sha256`, resumo, marcadores, pasta e caminho do áudio. Tipos serializáveis.
+  2. O disco é a fonte da verdade. Durante a gravação, ou sem `transcript.json`, os segmentos vêm do índice. Arquivo ausente vira `None` ou lista vazia; **arquivo corrompido não derruba o detalhe**: o resto volta, com um aviso.
+  3. O caminho do áudio é sempre um arquivo real dentro da pasta da sessão. `metadata.json` hostil (`../`, caminho absoluto, link simbólico para fora) dá `None`, com teste.
+  4. `SessionStore::add_bookmark(session_id, timestamp_ms, label)` grava `bookmarks.json` (versão de esquema, escrita atômica, ordem de tempo) e devolve o marcador. Funciona durante a gravação e depois. Chamadas simultâneas não perdem marcador. Um `bookmarks.json` corrompido devolve erro e **não é sobrescrito**.
+  5. `finalize_session`, `replace_transcript` e `recover_on_startup` preservam os marcadores, com teste.
+  6. **Teste intermitente:** investigar a falha do `old_transcript_json_without_language_is_reindexed_with_null_language` no `SqliteSessionStore::open` (vista uma vez, com a suíte completa em paralelo). Corrigir só se a causa for demonstrada; senão, relatar o que foi descartado.
+- **Fora do escopo:** apagar ou editar marcadores, indexá-los na busca, migração do SQLite (se parecer necessária, pare e pergunte), comando de CLI.
+
+### T46: Configuração por arquivo · Marco 1 (app)
+
+- **Status:** 🔵 em andamento · **Lote 10a** · **Depende de:** nada.
+- **Área:** `crates/core/kage-core-cli/`: `src/config.rs` (novo), `src/lib.rs`, `src/live.rs`, `src/transcribe.rs`, `src/record.rs`, `src/main.rs`, `examples/`, `Cargo.toml`; `config/kage-koe.example.toml`; `Cargo.lock` só pelo cargo.
+- **Exceções:** nenhuma. `paths.rs` do storage não muda.
+- **Dependência aprovada:** `toml = "=0.8.23"`. Nenhuma outra.
+- **Ler:** `AppRuntimeDirs::config_file`, `live::make_vad`, `transcribe::make_vads`, `RecordArgs`, `config/kage-koe.example.toml`, RFC 07 §1 ("Configuração TOML Única"), ADR-0008, `scripts/fetch-vad-assets.sh`, catálogo de modelos (`kage-core-stt/src/models/`).
+- **Critérios de aceite:**
+  1. `kage_core_cli::config` lê o `config.toml` e devolve valores prontos mais uma lista de avisos. **Nunca impede gravar:** arquivo ausente usa os padrões sem aviso; arquivo ilegível, TOML inválido, tipo errado ou arquivo acima de 1 MiB usa os padrões com aviso. Um campo inválido não descarta os outros. Seções e chaves desconhecidas são aceitas, porque outros módulos usam o mesmo arquivo.
+  2. Precedência: opção da linha de comando, variável de ambiente, `config.toml`, padrão. Testada campo a campo, sem alterar o ambiente do processo nos testes.
+  3. Campos: `[recording]` com `language`, `language_remote`, `mic_device` e `bleed_gate`; `[vad]` com `silero_model` e `onnxruntime_dylib`. Sem `recording.language`, vale `[calendars].default_language_hint` (ADR-0008) e depois `pt-BR`. `~/` é expandido; caminho relativo é recusado com aviso.
+  4. Sem caminhos configurados, o Silero é procurado nos lugares onde o `fetch-vad-assets.sh` e o `models download` o deixam no workspace atual. Se faltar o modelo ou a biblioteca, usa o VAD de energia. Assim, um app aberto pelo Finder acha o Silero sem variáveis.
+  5. `make_vad` e `make_vads` recebem os caminhos por parâmetro; `record`, `transcribe` e os exemplos usam a configuração. Sem `config.toml` e com as variáveis de hoje, o comportamento não muda.
+  6. `kage-core status` diz se o arquivo foi lido, os valores em uso e os avisos (texto e `--json`).
+  7. O `config/kage-koe.example.toml` é lido por um teste, sem avisos.
+  8. Um valor do arquivo só aparece em aviso se for de um campo conhecido, e nunca o conteúdo bruto: o arquivo é editado à mão e pode ter um segredo no lugar errado.
+- **Fora do escopo:** gravar o arquivo, `storage.workspace_dir`, atalhos e `[stealth]` (T47), roteador e LLM.
 
 ### Lote 9 (aprovado pelo mantenedor em 2026-12-24): dispositivo padrão e achados do hardware
 

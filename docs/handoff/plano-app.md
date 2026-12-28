@@ -3,7 +3,7 @@
 > **Para que serve:** dizer o que já existe, o que falta e em que ordem fazer para ter o `KageKoe.app` instalado e em uso no macOS. Escrito em 2026-12-24 a partir da leitura do código, não só das RFCs.
 >
 > - **Canônico:** [RFC 07 §5, Marco 1](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Este plano recorta e ordena; o que ele adia está dito abaixo.
-> - **Status:** proposta. Nenhuma tarefa T43–T51 está aberta; cada lote precisa do "pode seguir" do mantenedor. As fichas completas entram em [`tarefas.md`](tarefas.md) quando o lote abrir.
+> - **Status:** lote 10 aberto em 2026-12-28 (fichas em [`tarefas.md`](tarefas.md)); os lotes 11 a 13 aguardam o "pode seguir" do mantenedor, um de cada vez.
 
 ## 1. O que é a primeira versão
 
@@ -43,7 +43,7 @@ O app está pronto para uso diário quando:
 
 ## 3. Tarefas, em ordem
 
-### Lote 10: base que não depende da interface (4 em paralelo)
+### Lote 10: base que não depende da interface (T43, T45 e T46 em paralelo; depois a T44)
 
 | ID | Tarefa | Área | Pronto quando |
 |---|---|---|---|
@@ -52,7 +52,7 @@ O app está pronto para uso diário quando:
 | **T45** | Leitura do detalhe e marcadores | `kage-core-storage` | devolve metadados, transcrição, notas e SHA, resumo e caminho do áudio dentro da raiz; grava e lê marcadores |
 | **T46** | Configuração | crate ou módulo novo no core; `make_vad` recebe os caminhos por parâmetro | lê o `config.toml` com padrões seguros; arquivo ausente ou inválido não impede gravar; Silero e idioma vêm daí, com as variáveis de ambiente por cima |
 
-T44 e T46 tocam `kage-core-cli`: na ficha, `live.rs` fica com a T46 e o módulo do ator com a T44.
+A T44 vem depois porque usa o marcador da T45 e a configuração da T46.
 
 ### Lote 11: a casca (T47 primeiro, T48 em paralelo na ponte Swift)
 
