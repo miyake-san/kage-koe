@@ -460,6 +460,8 @@ Esperado: sessão `completed`, `transcript.txt` com a fala de antes e depois da 
 
 ### 2v. Lote 9: dispositivo padrão, som contínuo e sistema zerado (T40–T42; pede microfone, áudio do sistema e fala)
 
+> ✅ **Rodado em 2026-12-28** (as três, com Silero); resultado na seção "Lote 9" de [`tarefas.md`](tarefas.md). Não precisa repetir.
+
 Três gravações, na raiz do repositório. Use um terminal **sem** `KAGE_SILERO_MODEL` nem `ORT_DYLIB_PATH`, para o VAD de energia (T41) ser testado junto. Compile uma vez:
 ```bash
 cargo build --release -p kage-core-cli --features macos-live --locked

@@ -8,10 +8,11 @@
 
 ---
 
-## Estado atual (2026-12-24)
+## Estado atual (2026-12-28)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md): lotes 10 a 13 (T43–T51), propostos e ainda não abertos. Decisão que bloqueia: a janela do HUD (T48/T50).
-- **Lote 9 integrado** (T40–T42), checagens verdes, ⏳ hardware ([`como-testar.md` §2v](docs/handoff/como-testar.md)); pendências na seção "Lote 9" de [`tarefas.md`](docs/handoff/tarefas.md):
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md): lotes 10 a 13 (T43–T51). O mantenedor aprovou o **lote 10** e decidiu o **HUD nativo em Swift** (2026-12-28).
+- **Testes de hardware cansam o mantenedor:** junte o que faltar no aceite final do app (T51) e só peça uma rodada antes disso se ela bloquear o trabalho.
+- **Lote 9 integrado** (T40–T42) e validado em hardware em 2026-12-28 (T41 só em áudio gravado); pendências na seção "Lote 9" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T40:** o `record` segue a entrada padrão do macOS (`--mic default`), reabre o mic na troca e cai em outro com aviso.
   - **T41:** o VAD de energia não aprende fala contínua como ruído. Música e vozes ao fundo contam como fala.
   - **T42:** 10 s de zeros depois de som geram um aviso neutro.
@@ -123,7 +124,7 @@
 
 - **Testes em hardware/TCC** (mic, áudio do sistema, fala): o mantenedor roda e cola a saída. Pendentes:
   - ~~troca de saída de áudio durante a captura (§4.0)~~: ✅ validada em 2026-12-24 (sessão `5680cb95`); **Marco 0 fechado**;
-  - **lote 9** ([`como-testar.md` §2v](docs/handoff/como-testar.md)): três gravações com o headset; a B cobre também a gravação longa da T38;
+  - ~~lote 9 (§2v)~~: ✅ rodado em 2026-12-28; a B (100 s) cobriu também a gravação longa da T38;
   - **T16, bleed gate** ([`como-testar.md` §2n](docs/handoff/como-testar.md)): sem fone, com vídeo tocando; calibra o `--bleed-ratio`. Melhor depois da T31 (hoje o gate ao vivo compara janelas deslocadas quando o sistema começa atrasado);
   - **T15, LLM real** (opcional, [`como-testar.md` §2o](docs/handoff/como-testar.md)): o 1º teste deu 503 do Gemini; repetir;
   - **T29:** ver um segmento `en-US` no canal remoto (`record --lang-remote en-US` com fala em inglês tocando);
@@ -152,6 +153,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-28 | (docs) | **Lote 9 validado em hardware** (três gravações com o WH-1000XM5, 0 frames descartados): mic e saída seguem o dispositivo padrão nos dois sentidos e quando o fone é desligado. Push da branch, lote 10 e HUD nativo aprovados pelo mantenedor. | Claude (orquestrador) |
 | 2026-12-24 | T41 `6e5b725`; T42 `2e74039`; T40 `a48a83b`,`93d1728` (lote 9 integrado e consolidado); plano `411b968` | **Lote 9 da onda 2**, aprovado pelo mantenedor: mic segue a entrada padrão, VAD de energia com som contínuo (conferido na cópia da `479bb2df`: cobertura até o fim) e aviso de sistema zerado. Revisor independente na T42 (sem achados importantes) e na T40 (2 rodadas, 2 importantes corrigidos). **Plano do app** em `plano-app.md` (T43–T51). | Claude (orquestrador) |
 | 2026-12-24 | merge `36a0ba0` (PR #3); (docs) | **Lotes 6 a 8 na `main`**, alertas #1 e #2 do Dependabot fechados, `build.rs` com rpath em bins e examples (`e8e8cb3`). Hardware: VAD de energia para de detectar com som contínuo (T41), sem aviso quando o sistema zera (T42), troca de entrada ignorada (T40). **Decisão do mantenedor:** gravar a entrada e a saída padrão do sistema, headset incluído. **Marco 0 fechado:** §4.0 validado na sessão `5680cb95`. | Claude (orquestrador) |
 | 2026-12-21 | fix `f0c3630`; T38 `6c2bf6a`,`d08af45`; T37 `da62338`; T39 `cec2ebd`; T35 `f50596c` (lote 8 integrado e consolidado) | **Lote 8 da onda 2**, aprovado pelo mantenedor (D para o `zip`, `serde-saphyr` para o YAML). Triagem do Dependabot: 12 alertas em 3 crates; 10 do `zip` dispensados (só leitura/extração, `docx-rs` exige `zip ^8.6.0`), `serde_yml`/`libyml` trocados (T35). Pendências dos lotes 6 e 7 fechadas (T37, T38, T39). Revisor independente na T38 em 2 rodadas (1 importante corrigido). `fix(storage)` do fsync do diretório commitado por pedido do mantenedor. `build.rs` (rpath Swift) segue de fora. | Claude (orquestrador) |

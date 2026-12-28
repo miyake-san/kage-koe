@@ -488,10 +488,20 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 **Áreas disjuntas:** T40 na ponte Swift e na seleção de mic; T41 em `kage-core-vad`; T42 em `watchdog.rs` e `ingest.rs`. **Ordem de integração:** T41, T42, T40. Revisor independente na T40 e na T42 (core de áudio).
 
-**Lote 9 integrado em 2026-12-24** (âncora `onda2-lote9-base` = `df6cf36`). Checagens verdes na árvore final: fmt, 732 testes (0 falhas), clippy, clippy `macos-live`, fronteira e `swift build`. Tudo ⏳ hardware: [`como-testar.md` §2v](como-testar.md).
+**Lote 9 integrado em 2026-12-24** (âncora `onda2-lote9-base` = `df6cf36`). Checagens verdes na árvore final: fmt, 732 testes (0 falhas), clippy, clippy `macos-live`, fronteira e `swift build`. Roteiro: [`como-testar.md` §2v](como-testar.md).
 
 - **T41 no áudio real:** a cópia da `479bb2df`, com VAD de energia e `whisper-tiny`, ficou coberta de 0,5 s a 60,9 s. O VAD não achou pausas ali e cortou a cada 10 s; o Silero separa melhor as falas.
 - **T40:** revisor em 2 rodadas. A 1ª achou 2 importantes (reinício sem fim com fone instável; todos os mics rejeitados), corrigidos e re-revisados.
+
+**Hardware de 2026-12-28** (§2v, WH-1000XM5, as três com **Silero v5**; níveis conferidos nos arquivos):
+
+| Sessão | Resultado |
+|---|---|
+| A, `t40-headset` (60,0 s) | Mic do fone gravado e transcrito do início ao fim; sistema zerado de 41,5 s a 55,6 s com **um** aviso, e a captura voltou com o vídeo. 0 frames descartados. |
+| B, `t40-trocas` (100,0 s) | Começou no fone, foi para o MacBook aos ~27 s e voltou aos ~58 s, entrada e saída juntas (ordem diferente da do roteiro). Lacunas do mic nas trocas: 0,3 s e 0,8 s. 0 frames descartados, 18 de 21 falas reconhecidas, 2 descartadas pelo bleed gate. O sistema ficou zerado por 5,6 s na ida para o MacBook; o arquivo não diz se o vídeo pausou sozinho. |
+| C, `t40-fone-desligado` (60,0 s) | Ao desligar o fone, o mic passou para o MacBook com ~0,2 s de lacuna e a fala seguiu transcrita até o fim. O sistema zerou aos 14,1 s, antes da troca, e não voltou a tocar. |
+
+**T40 e T42 (sistema) validadas.** Não exercitados: a **T41** ao vivo (as variáveis do Silero estavam ativas; ela segue provada só na cópia da `479bb2df`) e o aviso de zeros no **mic** da T42 (só testes automáticos).
 
 **Pendências do lote 9** (nenhuma impede o uso):
 - Até ~500 ms de áudio com a taxa antiga quando a taxa do mic muda: a trilha pode atrasar até ~1 s ou adiantar até ~0,33 s. Igual à base. Se o hardware mostrar, usar um listener de `kAudioDevicePropertyNominalSampleRate`.
@@ -505,7 +515,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T40: Microfone segue a entrada padrão do macOS · Marco 0 (captura)
 
-- **Status:** ⏳ hardware · commits `a48a83b`, `93d1728` · **Lote 9** · **Depende de:** nada.
+- **Status:** ✅ concluída, validada em hardware 2026-12-28 · commits `a48a83b`, `93d1728` · **Lote 9** · **Depende de:** nada.
 - **Área:** `native/macos-bridge/Sources/KageMacAudio/ProcessTapCapture.swift` e `InputDevices.swift`; `crates/core/kage-core-audio/src/lib.rs` (`MicDeviceSelection` e o padrão do `CaptureConfig`); `crates/core/kage-core-cli/src/main.rs` (só a flag `--mic` e a ajuda) e `src/record.rs` (só a exibição da troca).
 - **Exceções:** comentários de `kage_ffi.h`, `examples/live_probe.rs` e `record_probe.rs`, se o padrão deles mudar. A ABI não muda.
 - **Ler:** a decisão acima; RFC 01 §3.1.2; `resolveMicDevice`, `autoMicChoice`, `restartMic`, `checkStreams` e `installOutputListener`.
@@ -521,7 +531,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T41: VAD de energia com som contínuo · Marco 1 (qualidade da transcrição)
 
-- **Status:** ⏳ hardware · commit `6e5b725` · **Lote 9** · **Depende de:** nada.
+- **Status:** ✅ concluída (provada em áudio real gravado; não exercitada ao vivo) · commit `6e5b725` · **Lote 9** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-vad/src/lib.rs` (`EnergyVad` e testes).
 - **Exceções:** nenhuma.
 - **Ler:** `EnergyVad::process_frame`, `SpeechSegmenter`; a sessão `479bb2df` na tabela acima.
@@ -534,7 +544,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T42: Aviso de áudio do sistema zerado no meio da sessão · Marco 0 (robustez)
 
-- **Status:** ⏳ hardware · commit `2e74039` · **Lote 9** · **Depende de:** nada.
+- **Status:** ✅ concluída, aviso do sistema validado em hardware 2026-12-28 (o do mic, só por testes) · commit `2e74039` · **Lote 9** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-audio/src/watchdog.rs` e `src/ingest.rs` (só a ligação do watchdog).
 - **Exceções:** nenhuma. O evento continua sendo `AudioSilenceWarning`.
 - **Ler:** `TccSilenceWatchdog`, que se desarma para sempre no primeiro som; o ponto do `ingest.rs` que publica o aviso.

@@ -66,7 +66,7 @@ T44 e T46 tocam `kage-core-cli`: na ficha, `live.rs` fica com a T46 e o módulo 
 | ID | Tarefa | Área | Pronto quando |
 |---|---|---|---|
 | **T49** | Janela principal | `apps/desktop/ui` | lista, busca, player sincronizado com a transcrição, notas com aviso de conflito |
-| **T50** | HUD de legenda ao vivo | HUD em `KageMacStealth` ou na interface, conforme a decisão 1 | mostra parciais e finais por canal e o aviso de silêncio; não rouba o foco |
+| **T50** | HUD de legenda ao vivo | `NSPanel` nativo em `KageMacStealth` (decisão 1) | mostra parciais e finais por canal e o aviso de silêncio; não rouba o foco |
 
 ### Lote 13: empacotar e validar
 
@@ -80,7 +80,7 @@ Depois da T51, o mantenedor roda o aceite da seção 5. Com ele verde, o Marco 1
 
 | # | Decisão | Bloqueia | Recomendação |
 |---|---|---|---|
-| 1 | **Janela da legenda (HUD):** `NSPanel` nativo em Swift ou `tauri-nspanel` | T48 e T50 | **Nativo.** A legenda é só texto; evita uma dependência nova e a troca de classe da janela do Tauri, que a RFC 01 §3.4.1 chama de insegura. Custo: essa janela é desenhada em Swift, não em React |
+| 1 | **Janela da legenda (HUD):** `NSPanel` nativo em Swift ou `tauri-nspanel` | T48 e T50 | ✅ **Decidido em 2026-12-28: nativo em Swift.** A legenda é só texto; evita uma dependência nova e a troca de classe da janela do Tauri, que a RFC 01 §3.4.1 chama de insegura. Custo: essa janela é desenhada em Swift, não em React |
 | 2 | **Identidade das CLIs nas permissões:** identificadores separados ou tudo dentro do app | nada | **Separados, como hoje**, assinados com o mesmo certificado. No uso diário só o app pede permissão; a CLI pede a dela uma vez |
 | 3 | **Dependências novas:** Tauri 2 e o plugin de atalhos globais, um leitor de TOML, e no `ui` React, Vite, TypeScript, Tiptap e os pacotes do Tauri | T46, T47 e T49 | Aprovar a lista com versões exatas na abertura de cada lote |
 | 4 | **Reconstruir o tap ocioso:** desligar por padrão | nada | Decidir depois de algumas semanas de uso |
