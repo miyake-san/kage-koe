@@ -223,6 +223,33 @@ pub enum CoreEvent {
         engine: String,
         ready: bool,
     },
+    // === Ator de sessão (T44) ===
+    /// Legenda da fala em andamento num canal. Substitui a anterior do mesmo canal, some quando
+    /// chega o `TranscriptSegmentReady` dele e não é gravada.
+    TranscriptPartial {
+        session_id: SessionId,
+        channel: AudioChannelSource,
+        text: String,
+    },
+    /// Problema que não interrompe a sessão (transcrição desligada, erro do provedor, mic perdido).
+    SessionWarning {
+        session_id: SessionId,
+        message: String,
+    },
+    /// A sessão parou de gravar e não pôde ser finalizada (não há `SessionCompleted`). O áudio
+    /// gravado até ali está em disco e é recuperado por `recover_on_startup`/`doctor`.
+    SessionFailed {
+        session_id: SessionId,
+        reason: String,
+    },
+    /// Um comando enviado pelo [`CommandBus`], que não tem resposta, foi recusado ou falhou.
+    /// Não diz nada sobre a sessão em andamento.
+    CommandRejected {
+        /// O `command_id` do `StartSession`; os outros comandos não têm.
+        command_id: Option<Uuid>,
+        session_id: Option<SessionId>,
+        reason: String,
+    },
 }
 
 /// Barramento Pub/Sub em memória baseado em `tokio::sync::broadcast`.
@@ -428,6 +455,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(event["type"], "bookmark_added");
+
+        let partial = serde_json::to_value(CoreEvent::TranscriptPartial {
+            session_id: id,
+            channel: AudioChannelSource::LocalMic,
+            text: "bom d".into(),
+        })
+        .unwrap();
+        assert_eq!(partial["type"], "transcript_partial");
+        assert_eq!(partial["channel"], "LocalMic");
 
         let cmd = serde_json::to_value(CoreCommand::StopSession {
             session_id: id,

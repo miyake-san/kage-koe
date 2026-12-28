@@ -40,23 +40,49 @@ impl VoiceActivityDetector for AnyVad {
 
 static SILERO_WARNING: std::sync::Once = std::sync::Once::new();
 
+/// Detector aberto por [`open_vad`].
+pub struct OpenedVad {
+    pub detector: AnyVad,
+    pub name: &'static str,
+    /// Por que o Silero configurado não abriu (o detector é o de energia).
+    pub warning: Option<String>,
+}
+
 /// Silero v5 com os caminhos de [`crate::config::CoreConfig::vad_paths`]; sem eles, ou se o Silero
-/// não abrir, energia.
-pub fn make_vad(config: &VadConfig, paths: Option<&VadPaths>) -> (AnyVad, &'static str) {
+/// não abrir, energia. Não imprime nada: o aviso vai no resultado.
+pub fn open_vad(config: &VadConfig, paths: Option<&VadPaths>) -> OpenedVad {
+    let mut warning = None;
     if let Some(paths) = paths {
         match init_runtime(&paths.onnxruntime_dylib)
             .and_then(|_| SileroOnnxVad::open(&paths.silero_model, config.speech_threshold))
         {
-            Ok(v) => return (AnyVad::Silero(Box::new(v)), "Silero v5"),
-            // Um detector por canal: avisa uma vez só.
-            Err(e) => SILERO_WARNING
-                .call_once(|| eprintln!("⚠ Silero indisponível ({e}); usando VAD de energia")),
+            Ok(v) => {
+                return OpenedVad {
+                    detector: AnyVad::Silero(Box::new(v)),
+                    name: "Silero v5",
+                    warning: None,
+                }
+            }
+            Err(e) => {
+                warning = Some(format!("Silero indisponível ({e}); usando VAD de energia"));
+            }
         }
     }
-    (
-        AnyVad::Energy(EnergyVad::new(config.window_samples)),
-        "energia",
-    )
+    OpenedVad {
+        detector: AnyVad::Energy(EnergyVad::new(config.window_samples)),
+        name: "energia",
+        warning,
+    }
+}
+
+/// [`open_vad`] para os comandos de terminal: o aviso vai para o stderr, uma vez por processo
+/// (há um detector por canal).
+pub fn make_vad(config: &VadConfig, paths: Option<&VadPaths>) -> (AnyVad, &'static str) {
+    let vad = open_vad(config, paths);
+    if let Some(warning) = vad.warning {
+        SILERO_WARNING.call_once(|| eprintln!("⚠ {warning}"));
+    }
+    (vad.detector, vad.name)
 }
 
 /// Aviso mostrado logo antes do pedido de permissão (o prompt do macOS aparece em seguida).

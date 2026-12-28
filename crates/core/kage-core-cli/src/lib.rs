@@ -4,8 +4,11 @@ pub mod bleed;
 pub mod config;
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
 pub mod live;
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+pub mod live_session;
 pub mod logging;
 pub mod recording;
+pub mod session_actor;
 pub mod speech_text;
 pub mod stream_notice;
 pub mod tcc;
