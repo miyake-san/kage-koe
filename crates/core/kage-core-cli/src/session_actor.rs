@@ -841,7 +841,8 @@ async fn finish(
     stt_drain_timeout: Duration,
 ) -> Result<RecordingOutcome, SessionError> {
     let ended_at = Utc::now();
-    let stopping = rec.stop_within(Some(stt_drain_timeout), |p| relay.pumped(p));
+    let mut warnings = Vec::new();
+    let stopping = rec.stop_within(Some(stt_drain_timeout), &mut warnings, |p| relay.pumped(p));
     let cause = match catch_panic(stopping).await {
         Ok(Ok(outcome)) => return Ok(outcome),
         // Só o `recover_on_startup` repara o `.part`.
@@ -856,6 +857,7 @@ async fn finish(
         .map_err(|e| SessionError::FinalizeFailed(format!("{cause}; {e}")))?;
     let warning = format!("o encerramento falhou e foi refeito: {cause}");
     relay.warn(warning.clone());
+    warnings.push(warning);
     job.bus.publish(CoreEvent::SessionCompleted {
         session_id: job.id,
         completed_at: ended_at,
@@ -872,7 +874,7 @@ async fn finish(
         stt: None,
         utterances: Vec::new(),
         bleed_discarded: None,
-        warnings: vec![warning],
+        warnings,
     })
 }
 
@@ -892,7 +894,7 @@ async fn rescue(job: &SessionJob, ended_at: DateTime<Utc>) -> Result<FinalizedSe
     while part.exists() {
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "o áudio está em {} (rode `kage-core doctor`)",
+                "o áudio está em {} (sem outra gravação em andamento, rode `kage-core doctor`)",
                 part.display()
             ));
         }
@@ -903,7 +905,7 @@ async fn rescue(job: &SessionJob, ended_at: DateTime<Utc>) -> Result<FinalizedSe
         .await
         .map_err(|e| {
             format!(
-                "{e}; a sessão está em {} (rode `kage-core doctor`)",
+                "{e}; a sessão está em {} (sem outra gravação em andamento, rode `kage-core doctor`)",
                 summary.dir_path.display()
             )
         })
@@ -2302,6 +2304,37 @@ mod tests {
             }
         ));
         stopped(&handle, next).await;
+    }
+
+    /// O fim refeito não esconde que faltam frases.
+    #[tokio::test]
+    async fn a_redone_ending_keeps_the_warnings_of_the_first_try() {
+        let silent = HashMap::from([(AudioChannelSource::LocalMic, NoStt)]);
+        let (_stt, factory) = transcription_with(silent, 50);
+        let mut late = plan(mic(), Some(factory));
+        late.stt_drain_timeout = Duration::from_millis(200);
+        let mut fx = Fixture::new(plans(vec![late]));
+        let id = fx.start().await;
+        fx.store.finalize_failures.store(1, Ordering::SeqCst);
+
+        let outcome = stopped(&fx.handle(), id).await;
+        let events = fx
+            .events_until(|e| matches!(e, CoreEvent::SessionCompleted { .. }))
+            .await;
+        let published: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                CoreEvent::SessionWarning { message, .. } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        for part in ["a transcrição não terminou", "foi refeito"] {
+            let times = |all: &[&str]| all.iter().filter(|w| w.contains(part)).count();
+            let returned: Vec<_> = outcome.warnings.iter().map(String::as_str).collect();
+            assert_eq!(times(&returned), 1, "{returned:?}");
+            assert_eq!(times(&published), 1, "{published:?}");
+        }
+        fx.assert_saved(id).await;
     }
 
     #[tokio::test]

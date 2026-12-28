@@ -115,7 +115,7 @@ pub enum RecordError {
     /// `recording` no storage, para o `recover_on_startup` reparar o áudio.
     #[error(
         "a gravação do áudio falhou: {reason}. O que foi gravado até ali está em {}; depois de 30 s, \
-         recupere com `kage-core doctor`",
+         sem outra gravação em andamento, recupere com `kage-core doctor`",
         .part.display()
     )]
     AudioIncomplete { reason: String, part: PathBuf },
@@ -572,19 +572,21 @@ impl ActiveRecording {
         self,
         on_progress: impl FnMut(&Pumped),
     ) -> Result<RecordingOutcome, RecordError> {
-        self.stop_within(None, on_progress).await
+        self.stop_within(None, &mut Vec::new(), on_progress).await
     }
 
     /// Como [`Self::stop`], com um prazo total para as últimas frases, contado depois de o áudio
     /// estar fechado. Estourado, a sessão termina com as que houver, e o reconhecedor é abandonado
     /// (acompanhe-o com `SequentialRecognizer::monitor`). A parada do backend não tem prazo.
+    ///
+    /// `warnings` recebe os avisos conforme aparecem: sobrevivem a um erro ou pânico no meio.
     pub async fn stop_within(
         mut self,
         stt_timeout: Option<Duration>,
+        warnings: &mut Vec<String>,
         mut on_progress: impl FnMut(&Pumped),
     ) -> Result<RecordingOutcome, RecordError> {
         let ended_at = Utc::now();
-        let mut warnings = Vec::new();
         let mut audio_error = None;
 
         // 1. Captura e ingestão: o Drop do sink fecha as falas abertas e as enfileira.
@@ -598,7 +600,7 @@ impl ActiveRecording {
         .await
         .map_err(|e| RecordError::Join(e.to_string()))?;
         if let Some(Err(e)) = backend_result {
-            warnings.push(format!("captura: {e}"));
+            self.warn(warnings, format!("captura: {e}"));
         }
         let ingest = match ingest_result {
             Some(Ok(report)) => Some(report),
@@ -616,14 +618,18 @@ impl ActiveRecording {
                 let monitor = recognizer.monitor();
                 let deadline = stt_timeout.map(|t| tokio::time::Instant::now() + t);
                 let mut finishing = tokio::task::spawn_blocking(move || {
+                    // Falha se a análise abandonada pela ingestão ainda o segura.
                     Arc::try_unwrap(recognizer)
+                        .ok()
                         .map(SequentialRecognizer::finish)
-                        .unwrap_or_default()
                 });
-                loop {
+                let drained = loop {
                     tokio::select! {
                         res = &mut finishing => {
-                            break Some(res.map_err(|e| RecordError::Join(e.to_string()))?);
+                            match res.map_err(|e| RecordError::Join(e.to_string()))? {
+                                Some(stats) => break Ok(stats),
+                                None => break Err("a análise do áudio não terminou".to_string()),
+                            }
                         }
                         _ = tokio::time::sleep(Duration::from_millis(150)) => {
                             let p = self.pump().await;
@@ -631,15 +637,25 @@ impl ActiveRecording {
                         }
                     }
                     if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-                        monitor.abandon();
-                        warnings.push(format!(
-                            "a transcrição não terminou em {} s depois do fim da gravação; as \
-                             últimas frases podem faltar (o áudio está completo: retranscreva com \
-                             `kage-core transcribe --session {}`)",
-                            stt_timeout.unwrap_or_default().as_secs_f32(),
-                            self.session_id
+                        break Err(format!(
+                            "a transcrição não terminou em {} s depois do fim da gravação",
+                            stt_timeout.unwrap_or_default().as_secs_f32()
                         ));
-                        break None;
+                    }
+                };
+                match drained {
+                    Ok(stats) => Some(stats),
+                    Err(reason) => {
+                        monitor.abandon();
+                        self.warn(
+                            warnings,
+                            format!(
+                                "{reason}; as últimas frases podem faltar (para refazê-las a partir \
+                                 do áudio: `kage-core transcribe --session {}`)",
+                                self.session_id
+                            ),
+                        );
+                        None
                     }
                 }
             }
@@ -648,20 +664,24 @@ impl ActiveRecording {
         let last = self.pump().await;
         on_progress(&last);
         if let Some(e) = last.storage_error {
-            warnings.push(format!(
-                "índice: {e}; {} frases não gravadas",
-                self.unsaved.len()
-            ));
+            self.warn(
+                warnings,
+                format!("índice: {e}; {} frases não gravadas", self.unsaved.len()),
+            );
         }
 
         // As frases já estão no índice: a recuperação do áudio as reaproveita.
         if let Some(reason) = audio_error {
             let part = part_path(&self.session_dir);
             if part.exists() {
-                self.publish_warnings(&warnings);
                 return Err(RecordError::AudioIncomplete { reason, part });
             }
-            warnings.push(format!("gravação: {reason} (rode `kage-core doctor`)"));
+            self.warn(
+                warnings,
+                format!(
+                    "gravação: {reason} (sem outra gravação em andamento, rode `kage-core doctor`)"
+                ),
+            );
         }
 
         // 3. Finalização: transcript.*, metadata.json, FLAC verificado e índice.
@@ -670,9 +690,8 @@ impl ActiveRecording {
             .finalize_session(self.session_id, ended_at)
             .await?;
         if let Some(e) = &finalized.audio_conversion_error {
-            warnings.push(format!("FLAC: {e} (o WAV foi mantido)"));
+            self.warn(warnings, format!("FLAC: {e} (o WAV foi mantido)"));
         }
-        self.publish_warnings(&warnings);
         self.bus.publish(CoreEvent::SessionCompleted {
             session_id: self.session_id,
             completed_at: ended_at,
@@ -697,17 +716,16 @@ impl ActiveRecording {
             utterances,
             bleed_discarded: self.bleed_gate.then(|| self.activity.bleed_discarded()),
             segments_saved: self.segments_saved,
-            warnings,
+            warnings: warnings.clone(),
         })
     }
 
-    fn publish_warnings(&self, warnings: &[String]) {
-        for message in warnings {
-            self.bus.publish(CoreEvent::SessionWarning {
-                session_id: self.session_id,
-                message: message.clone(),
-            });
-        }
+    fn warn(&self, warnings: &mut Vec<String>, message: String) {
+        self.bus.publish(CoreEvent::SessionWarning {
+            session_id: self.session_id,
+            message: message.clone(),
+        });
+        warnings.push(message);
     }
 }
 
@@ -1380,6 +1398,87 @@ mod tests {
             }
         }
         assert_eq!(on_bus, 1);
+    }
+
+    /// VAD preso: a análise nunca termina e segura o reconhecedor.
+    struct StuckVad(std::sync::mpsc::Receiver<()>);
+
+    impl VoiceActivityDetector for StuckVad {
+        fn process_frame(
+            &mut self,
+            pcm: &[f32],
+        ) -> Result<kage_core_vad::VadDecision, kage_core_vad::VadError> {
+            let _ = self.0.recv();
+            EnergyVad::new(pcm.len()).process_frame(pcm)
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn a_stuck_analysis_abandons_the_recognizer() {
+        let root = tempfile::tempdir().unwrap();
+        let mode = CaptureMode::MicOnly;
+        let backend = FiniteMock(MockAudioBackend::new(
+            Some(sine(48_000, 1)),
+            None,
+            Duration::from_secs(1),
+        ));
+        let (release, gate) = channel();
+        let mut stuck = transcription(mode, Reply::Echo);
+        stuck.detectors = vec![(AudioChannelSource::LocalMic, Box::new(StuckVad(gate)))];
+        let monitor = stuck.recognizer.monitor();
+        let rec = start(
+            store(root.path()),
+            EventBus::new(16),
+            Box::new(backend),
+            request(mode, "Análise presa"),
+            Some(stuck),
+        )
+        .await
+        .unwrap();
+        let outcome = rec.stop(|_| {}).await.unwrap();
+
+        assert!(outcome.stt.is_none());
+        assert!(
+            outcome.warnings[0].contains("a análise do áudio não terminou"),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(outcome.finalized.audio_path.is_some());
+        // Livre para a próxima sessão, mesmo com a análise ainda presa.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while monitor.is_running() {
+            assert!(std::time::Instant::now() < deadline, "continua vivo");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn an_unstarted_session_with_audio_to_repair_is_left_for_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let id = Uuid::new_v4();
+        let mode = CaptureMode::MicOnly;
+        let metadata = SessionMetadata::default();
+        let dir = store
+            .create_session(id, mode, Utc::now(), &metadata)
+            .await
+            .unwrap();
+        std::fs::write(part_path(&dir), b"RIFF").unwrap();
+        close_unstarted(store.as_ref(), id, &dir).await;
+        let status = |sessions: Vec<kage_core_storage::SessionSummary>| sessions[0].status;
+        assert_eq!(
+            status(store.list_sessions(1, 0).await.unwrap()),
+            SessionStatus::Recording
+        );
+
+        std::fs::remove_file(part_path(&dir)).unwrap();
+        close_unstarted(store.as_ref(), id, &dir).await;
+        assert_ne!(
+            status(store.list_sessions(1, 0).await.unwrap()),
+            SessionStatus::Recording
+        );
     }
 
     #[tokio::test]

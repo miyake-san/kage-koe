@@ -442,10 +442,32 @@ impl<S: StreamingSttSession> Worker<S> {
     }
 
     fn check_deadline(&mut self) {
-        if let State::Awaiting { deadline, .. } = self.state {
+        if let State::Awaiting {
+            channel,
+            utterance,
+            deadline,
+            ..
+        } = self.state
+        {
             if Instant::now() >= deadline {
                 self.stats.timeouts += 1;
                 self.state = State::Idle;
+                // Final vazio no lugar do que não veio: só apaga a legenda da fala. Como todo final
+                // sem fala, não vira frase (por isso os tempos não importam).
+                let _ = self.output.send(SttStreamEvent {
+                    channel,
+                    utterance_id: utterance,
+                    start_ms: 0,
+                    end_ms: 0,
+                    text: String::new(),
+                    is_final: true,
+                    confidence: None,
+                    provider: self
+                        .sessions
+                        .get(&channel)
+                        .map_or("", |s| s.provider_id())
+                        .into(),
+                });
             }
         }
     }
@@ -655,7 +677,7 @@ mod tests {
     #[test]
     fn missing_final_times_out_instead_of_blocking_the_queue() {
         let (_res_tx, res_rx) = channel();
-        let (out_tx, _out_rx) = channel();
+        let (out_tx, out_rx) = channel();
         let sessions = HashMap::from([(AudioChannelSource::LocalMic, SilentSession)]);
         let grace = Duration::from_millis(200);
         let recognizer = SequentialRecognizer::spawn_with_grace(sessions, res_rx, out_tx, grace);
@@ -664,9 +686,20 @@ mod tests {
         let started = Instant::now();
         let stats = recognizer.finish();
         assert_eq!(
-            stats.timeouts, 2,
+            stats,
+            SequentialStats {
+                submitted: 2,
+                timeouts: 2,
+                ..SequentialStats::default()
+            },
             "cada fala sem final estoura o prazo e a fila segue"
         );
+        // A legenda de cada uma é apagada por um final vazio.
+        let ends: Vec<_> = out_rx
+            .try_iter()
+            .map(|e| (e.utterance_id, e.is_final, e.text))
+            .collect();
+        assert_eq!(ends, [(0, true, String::new()), (1, true, String::new())]);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
