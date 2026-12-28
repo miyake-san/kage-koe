@@ -2,9 +2,10 @@
 //!
 //! Disponível com a feature `macos-live`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{channel, Sender};
 
+use crate::config::VadPaths;
 use crate::recording::{sessions_by_channel, ChannelLanguages};
 use kage_core_bus::AudioChannelSource;
 use kage_core_router::ProviderFailure;
@@ -39,13 +40,12 @@ impl VoiceActivityDetector for AnyVad {
 
 static SILERO_WARNING: std::sync::Once = std::sync::Once::new();
 
-/// Silero v5 se `KAGE_SILERO_MODEL` e `ORT_DYLIB_PATH` estiverem definidos; senão, energia.
-pub fn make_vad(config: &VadConfig) -> (AnyVad, &'static str) {
-    let model = std::env::var_os("KAGE_SILERO_MODEL").map(PathBuf::from);
-    let dylib = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
-    if let (Some(model), Some(dylib)) = (model, dylib) {
-        match init_runtime(&dylib)
-            .and_then(|_| SileroOnnxVad::open(&model, config.speech_threshold))
+/// Silero v5 com os caminhos de [`crate::config::CoreConfig::vad_paths`]; sem eles, ou se o Silero
+/// não abrir, energia.
+pub fn make_vad(config: &VadConfig, paths: Option<&VadPaths>) -> (AnyVad, &'static str) {
+    if let Some(paths) = paths {
+        match init_runtime(&paths.onnxruntime_dylib)
+            .and_then(|_| SileroOnnxVad::open(&paths.silero_model, config.speech_threshold))
         {
             Ok(v) => return (AnyVad::Silero(Box::new(v)), "Silero v5"),
             // Um detector por canal: avisa uma vez só.

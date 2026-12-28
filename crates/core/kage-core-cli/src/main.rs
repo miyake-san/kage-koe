@@ -7,14 +7,14 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use kage_core_audio::MicDeviceSelection;
 use kage_core_bus::AudioChannelSource;
 use kage_core_cli::bleed::{BleedGateConfig, DEFAULT_RATIO};
+use kage_core_cli::config::{self, CoreConfig, Overrides, VadPaths};
 use kage_core_cli::logging::{self, CommandLog, LogOptions};
-use kage_core_cli::recording::ChannelLanguages;
 use kage_core_cli::transcription::{self, whisper::WhisperOptions, ChannelVads};
 use kage_core_storage::{
     AppRuntimeDirs, OsBaseDirs, SessionStore, SqliteSessionStore, StorageError, WorkspacePaths,
@@ -119,17 +119,8 @@ impl SpeechActionArgs {
 
 /// Idioma BCP-47 de forma simples (`pt-BR`, `zh-Hans-CN`, `en_US`): letras, dígitos, `-` e `_`.
 fn parse_locale(s: &str) -> Result<String, String> {
-    let s = s.trim();
-    let valid = !s.is_empty()
-        && s.len() <= 35
-        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if valid {
-        Ok(s.to_string())
-    } else {
-        Err(format!("`{s}` não é um idioma BCP-47 (ex.: pt-BR, en-US)"))
-    }
+    config::parse_locale(s)
+        .ok_or_else(|| format!("`{}` não é um idioma BCP-47 (ex.: pt-BR, en-US)", s.trim()))
 }
 
 #[derive(Args, Debug)]
@@ -199,9 +190,10 @@ pub struct TranscribeArgs {
     #[arg(long, conflicts_with = "session")]
     pub title: Option<String>,
     /// Idioma do mic, "Você" (vai ao Apple Speech ou ao Whisper). Também o do canal mono `mic`.
-    #[arg(long, default_value = "pt-BR")]
-    pub lang: String,
-    /// Idioma do áudio do sistema, "Remoto". Padrão: o mesmo de `--lang`.
+    /// Padrão: o do `config.toml`, senão pt-BR.
+    #[arg(long, value_name = "LOCALE")]
+    pub lang: Option<String>,
+    /// Idioma do áudio do sistema, "Remoto". Padrão: o do `config.toml`, senão o mesmo do mic.
     #[arg(long, value_name = "LOCALE")]
     pub lang_remote: Option<String>,
     /// Etiquetas da sessão (repetível). Só para arquivo.
@@ -212,8 +204,11 @@ pub struct TranscribeArgs {
     #[arg(long, value_name = "mic|system")]
     pub channel: Option<String>,
     /// Não descarta as falas do mic que são só o alto-falante vazando (arquivos estéreo).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "bleed_gate")]
     pub no_bleed_gate: bool,
+    /// Liga o bleed gate mesmo que o `config.toml` o desligue.
+    #[arg(long)]
+    pub bleed_gate: bool,
     /// Bleed gate: razão `mic_rms / sistema_rms` abaixo da qual a fala do mic é eco.
     #[arg(long, default_value_t = DEFAULT_RATIO, value_name = "RAZÃO", value_parser = parse_bleed_ratio)]
     pub bleed_ratio: f32,
@@ -232,13 +227,13 @@ pub struct RecordArgs {
     pub pids: Vec<u32>,
     /// Microfone: `default` (segue a entrada padrão do sistema, mesmo se ela mudar durante a
     /// gravação; o mic de um fone Bluetooth põe o fone em modo chamada), `auto` (evita
-    /// Bluetooth/virtuais) ou o UID.
-    #[arg(long, default_value = "default", value_name = "default|auto|UID")]
-    pub mic: MicDeviceSelection,
-    /// Idioma do mic, "Você" (Apple Speech on-device).
-    #[arg(long, default_value = "pt-BR")]
-    pub lang: String,
-    /// Idioma do áudio do sistema, "Remoto". Padrão: o mesmo de `--lang`.
+    /// Bluetooth/virtuais) ou o UID. Padrão: o do `config.toml`, senão `default`.
+    #[arg(long, value_name = "default|auto|UID")]
+    pub mic: Option<MicDeviceSelection>,
+    /// Idioma do mic, "Você" (Apple Speech on-device). Padrão: o do `config.toml`, senão pt-BR.
+    #[arg(long, value_name = "LOCALE")]
+    pub lang: Option<String>,
+    /// Idioma do áudio do sistema, "Remoto". Padrão: o do `config.toml`, senão o mesmo do mic.
     #[arg(long, value_name = "LOCALE")]
     pub lang_remote: Option<String>,
     /// Grava só o áudio, sem transcrever.
@@ -246,8 +241,11 @@ pub struct RecordArgs {
     pub no_transcribe: bool,
     /// Não descarta as falas do mic que são só o alto-falante vazando (sem fone). No
     /// `--mic-only` o gate nunca roda.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "bleed_gate")]
     pub no_bleed_gate: bool,
+    /// Liga o bleed gate mesmo que o `config.toml` o desligue.
+    #[arg(long)]
+    pub bleed_gate: bool,
     /// Bleed gate: razão `mic_rms / sistema_rms` abaixo da qual a fala do mic é eco.
     #[arg(long, default_value_t = DEFAULT_RATIO, value_name = "RAZÃO", value_parser = parse_bleed_ratio)]
     pub bleed_ratio: f32,
@@ -257,6 +255,35 @@ pub struct RecordArgs {
     /// Etiquetas da sessão (repetível).
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
+}
+
+/// `--bleed-gate`/`--no-bleed-gate`; sem nenhum, decide o `config.toml`.
+fn bleed_gate_flag(on: bool, off: bool) -> Option<bool> {
+    (on || off).then_some(on)
+}
+
+impl RecordArgs {
+    // Sem `macos-live`, o `record` só devolve erro.
+    #[cfg(any(test, all(target_os = "macos", feature = "macos-live")))]
+    fn overrides(&self) -> Overrides {
+        Overrides {
+            language: self.lang.clone(),
+            language_remote: self.lang_remote.clone(),
+            mic_device: self.mic.clone(),
+            bleed_gate: bleed_gate_flag(self.bleed_gate, self.no_bleed_gate),
+        }
+    }
+}
+
+impl TranscribeArgs {
+    fn overrides(&self) -> Overrides {
+        Overrides {
+            language: self.lang.clone(),
+            language_remote: self.lang_remote.clone(),
+            mic_device: None,
+            bleed_gate: bleed_gate_flag(self.bleed_gate, self.no_bleed_gate),
+        }
+    }
 }
 
 impl Command {
@@ -294,6 +321,15 @@ fn resolve_paths() -> WorkspacePaths {
     logging::workspace_paths_from_env()
 }
 
+/// Lê o `config.toml` e mostra os avisos no stderr (o `--json` do stdout fica limpo).
+fn load_config(paths: &WorkspacePaths, overrides: &Overrides) -> CoreConfig {
+    let config = config::load(paths, overrides);
+    for warning in &config.warnings {
+        eprintln!("⚠ {warning}");
+    }
+    config
+}
+
 fn fmt_duration(ms: u64) -> String {
     let s = ms / 1000;
     format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
@@ -312,7 +348,10 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
 
     match cli.command {
         #[cfg(all(target_os = "macos", feature = "macos-live"))]
-        Command::Record(args) => record::run(store, args, cli.json).await?,
+        Command::Record(args) => {
+            let config = load_config(&paths, &args.overrides());
+            record::run(store, args, config, cli.json).await?
+        }
         #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
         Command::Record(_) => {
             return Err(
@@ -322,7 +361,9 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
             )
         }
         Command::Transcribe { path, args } => {
-            run_transcribe(Arc::new(store), &paths.models_dir, path, args, cli.json).await?
+            let config = load_config(&paths, &args.overrides());
+            let store = Arc::new(store);
+            run_transcribe(store, &paths.models_dir, path, args, config, cli.json).await?
         }
         Command::Models(args) => {
             let action = match args.action {
@@ -348,12 +389,14 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
             let stats = store.stats().await?;
             let runtime =
                 OsBaseDirs::detect().map(|os| AppRuntimeDirs::from_workspace(&paths, &os));
+            let config = config::load(&paths, &Overrides::default());
             if cli.json {
                 return print_json(&serde_json::json!({
                     "mode": format!("{:?}", paths.mode),
                     "root_dir": paths.root_dir,
                     "sqlite_path": paths.sqlite_path,
                     "config_file": runtime.as_ref().map(AppRuntimeDirs::config_file),
+                    "config": config.status_json(),
                     "logs_dir": runtime.as_ref().map(|r| r.logs_dir.clone()),
                     "stats": stats,
                 }));
@@ -362,8 +405,10 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
             println!("Modo:      {:?}", paths.mode);
             println!("Workspace: {}", paths.root_dir.display());
             println!("Índice:    {}", paths.sqlite_path.display());
+            for line in config.status_lines() {
+                println!("{line}");
+            }
             if let Some(rt) = runtime {
-                println!("Config:    {}", rt.config_file().display());
                 println!("Logs:      {}", rt.logs_dir.display());
             }
             println!(
@@ -481,12 +526,17 @@ fn whisper_options(
     }
 }
 
-/// VAD do `transcribe`: Silero (se configurado) ou energia com `macos-live`; energia nos outros
+/// Caminhos do Silero para o [`transcribe_vads`], que vai ao Whisper como `fn` (sem captura).
+/// Definido uma vez, no início do `transcribe`.
+static TRANSCRIBE_VAD_PATHS: OnceLock<Option<VadPaths>> = OnceLock::new();
+
+/// VAD do `transcribe`: Silero (se encontrado) ou energia com `macos-live`; energia nos outros
 /// builds.
 fn transcribe_vads(sources: &[AudioChannelSource]) -> ChannelVads {
     #[cfg(all(target_os = "macos", feature = "macos-live"))]
     {
-        kage_core_cli::transcribe::make_vads(sources)
+        let paths = TRANSCRIBE_VAD_PATHS.get().and_then(Option::as_ref);
+        kage_core_cli::transcribe::make_vads(sources, paths)
     }
     #[cfg(not(all(target_os = "macos", feature = "macos-live")))]
     {
@@ -500,12 +550,16 @@ async fn run_transcribe(
     models_dir: &Path,
     path: Option<PathBuf>,
     args: TranscribeArgs,
+    config: CoreConfig,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let vad_paths = TRANSCRIBE_VAD_PATHS
+        .get_or_init(|| config.vad_paths())
+        .as_ref();
     let mono = parse_channel(args.channel.as_deref())?;
     let whisper = whisper_options(&args, models_dir)?;
-    let languages = ChannelLanguages::new(args.lang, args.lang_remote);
-    let bleed_gate = BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?;
+    let languages = config.languages();
+    let bleed_gate = BleedGateConfig::from_flags(!config.bleed_gate.value, args.bleed_ratio)?;
     match (path, args.session) {
         (Some(input), None) => {
             let ta = transcription::TranscribeArgs {
@@ -521,7 +575,7 @@ async fn run_transcribe(
                     transcription::whisper::run_file(store, ta, options, transcribe_vads, json)
                         .await?;
                 }
-                None => apple_file(store, ta, json).await?,
+                None => apple_file(store, ta, vad_paths, json).await?,
             }
         }
         (None, Some(session)) => {
@@ -536,7 +590,7 @@ async fn run_transcribe(
                     transcription::whisper::run_session(store, ra, options, transcribe_vads, json)
                         .await?;
                 }
-                None => apple_session(store, ra, json).await?,
+                None => apple_session(store, ra, vad_paths, json).await?,
             }
         }
         // O `clap` já recusa os dois juntos e a falta dos dois; isto é só defesa.
@@ -549,9 +603,10 @@ async fn run_transcribe(
 async fn apple_file(
     store: Arc<dyn SessionStore>,
     args: transcription::TranscribeArgs,
+    vad_paths: Option<&VadPaths>,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
-    kage_core_cli::transcribe::run(store, args, json).await?;
+    kage_core_cli::transcribe::run(store, args, vad_paths, json).await?;
     Ok(())
 }
 
@@ -559,9 +614,10 @@ async fn apple_file(
 async fn apple_session(
     store: Arc<dyn SessionStore>,
     args: transcription::RetranscribeArgs,
+    vad_paths: Option<&VadPaths>,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
-    kage_core_cli::transcribe::run_session(store, args, json).await?;
+    kage_core_cli::transcribe::run_session(store, args, vad_paths, json).await?;
     Ok(())
 }
 
@@ -575,6 +631,7 @@ const NO_APPLE_SPEECH: &str = "este kage-core foi compilado sem Apple Speech; us
 async fn apple_file(
     _: Arc<dyn SessionStore>,
     _: transcription::TranscribeArgs,
+    _: Option<&VadPaths>,
     _: bool,
 ) -> Result<(), Box<dyn Error>> {
     Err(NO_APPLE_SPEECH.into())
@@ -584,6 +641,7 @@ async fn apple_file(
 async fn apple_session(
     _: Arc<dyn SessionStore>,
     _: transcription::RetranscribeArgs,
+    _: Option<&VadPaths>,
     _: bool,
 ) -> Result<(), Box<dyn Error>> {
     Err(NO_APPLE_SPEECH.into())
@@ -718,6 +776,15 @@ mod tests {
 
     use super::*;
 
+    /// Configuração sem `config.toml` nem variáveis de ambiente.
+    fn without_file(overrides: Overrides) -> CoreConfig {
+        let paths = WorkspacePaths::from_root(
+            kage_core_storage::RuntimeMode::Portable,
+            PathBuf::from("/kage-workspace-inexistente"),
+        );
+        config::load_with(&paths, None, &|_| None, &overrides)
+    }
+
     fn record(args: &[&str]) -> RecordArgs {
         let argv = ["kage-core", "record"].iter().chain(args);
         match Cli::try_parse_from(argv).unwrap().command {
@@ -736,27 +803,29 @@ mod tests {
 
     #[test]
     fn record_mic_follows_the_system_default_unless_told_otherwise() {
-        assert_eq!(record(&[]).mic, MicDeviceSelection::SystemDefault);
+        let mic = |args: &[&str]| without_file(record(args).overrides()).mic_device.value;
+        assert_eq!(mic(&[]), MicDeviceSelection::SystemDefault);
         assert_eq!(
-            record(&["--mic", "default"]).mic,
+            mic(&["--mic", "default"]),
             MicDeviceSelection::SystemDefault
         );
-        assert_eq!(record(&["--mic", "auto"]).mic, MicDeviceSelection::Auto);
+        assert_eq!(mic(&["--mic", "auto"]), MicDeviceSelection::Auto);
         assert_eq!(
-            record(&["--mic", "BuiltInMicrophoneDevice"]).mic,
+            mic(&["--mic", "BuiltInMicrophoneDevice"]),
             MicDeviceSelection::Uid("BuiltInMicrophoneDevice".into())
         );
     }
 
     #[test]
     fn record_lang_remote_defaults_to_lang() {
-        let a = record(&["--lang", "en-US"]);
-        assert_eq!((a.lang.as_str(), a.lang_remote.as_deref()), ("en-US", None));
-        let langs = ChannelLanguages::new(a.lang, a.lang_remote);
-        assert_eq!(langs.for_channel(AudioChannelSource::SystemAudio), "en-US");
+        let languages = |args: &[&str]| without_file(record(args).overrides()).languages();
+        assert_eq!(languages(&[]), ChannelLanguages::uniform("pt-BR"));
+        assert_eq!(
+            languages(&["--lang", "en-US"]),
+            ChannelLanguages::uniform("en-US")
+        );
 
-        let a = record(&["--lang", "pt-BR", "--lang-remote", "en-US"]);
-        let langs = ChannelLanguages::new(a.lang, a.lang_remote);
+        let langs = languages(&["--lang", "pt-BR", "--lang-remote", "en-US"]);
         assert_eq!(langs.for_channel(AudioChannelSource::LocalMic), "pt-BR");
         assert_eq!(langs.for_channel(AudioChannelSource::SystemAudio), "en-US");
     }
@@ -765,27 +834,36 @@ mod tests {
     fn transcribe_accepts_lang_remote() {
         let a = transcribe(&["--lang-remote", "ja-JP"]);
         assert_eq!(
-            (a.lang.as_str(), a.lang_remote.as_deref()),
-            ("pt-BR", Some("ja-JP"))
+            without_file(a.overrides()).languages(),
+            ChannelLanguages::new("pt-BR", Some("ja-JP".into()))
         );
     }
 
     #[test]
     fn bleed_gate_is_on_by_default_and_can_be_turned_off() {
         let a = record(&[]);
-        assert!(!a.no_bleed_gate);
         assert_eq!(a.bleed_ratio, DEFAULT_RATIO);
-        let gate = BleedGateConfig::from_flags(a.no_bleed_gate, a.bleed_ratio).unwrap();
+        assert_eq!(a.overrides().bleed_gate, None, "decide o config.toml");
+        let on = without_file(a.overrides()).bleed_gate.value;
+        let gate = BleedGateConfig::from_flags(!on, a.bleed_ratio).unwrap();
         assert_eq!(gate, Some(BleedGateConfig::default()));
 
         let a = record(&["--no-bleed-gate"]);
-        assert_eq!(
-            BleedGateConfig::from_flags(a.no_bleed_gate, a.bleed_ratio),
-            Ok(None)
-        );
+        let on = without_file(a.overrides()).bleed_gate.value;
+        assert_eq!(BleedGateConfig::from_flags(!on, a.bleed_ratio), Ok(None));
 
-        let a = transcribe(&["--no-bleed-gate"]);
-        assert!(a.no_bleed_gate);
+        let gate = |args: &[&str]| transcribe(args).overrides().bleed_gate;
+        assert_eq!(gate(&["--no-bleed-gate"]), Some(false));
+        assert_eq!(gate(&["--bleed-gate"]), Some(true));
+        assert_eq!(gate(&[]), None);
+        assert_eq!(record(&["--bleed-gate"]).overrides().bleed_gate, Some(true));
+        for command in [&["record"][..], &["transcribe", "a.flac"]] {
+            let argv = ["kage-core"]
+                .iter()
+                .chain(command)
+                .chain(&["--bleed-gate", "--no-bleed-gate"]);
+            assert!(Cli::try_parse_from(argv).is_err(), "{command:?}");
+        }
     }
 
     #[test]
@@ -868,8 +946,8 @@ mod tests {
         assert_eq!(path, None);
         assert_eq!(a.session.as_deref(), Some("1a2b3c4d"));
         assert_eq!(
-            (a.lang.as_str(), a.lang_remote.as_deref()),
-            ("en-US", Some("ja-JP"))
+            (a.lang.as_deref(), a.lang_remote.as_deref()),
+            (Some("en-US"), Some("ja-JP"))
         );
         assert_eq!(a.channel.as_deref(), Some("mic"));
         assert!(a.no_bleed_gate);

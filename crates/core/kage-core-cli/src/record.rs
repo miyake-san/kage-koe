@@ -13,6 +13,7 @@ use kage_core_audio::macos::MacProcessTapBackend;
 use kage_core_audio::{BackendEvent, BackendEventSink, CaptureConfig};
 use kage_core_bus::{AudioChannelSource, CaptureMode, CoreEvent, EventBus, SessionMetadata};
 use kage_core_cli::bleed::BleedGateConfig;
+use kage_core_cli::config::{CoreConfig, VadPaths};
 use kage_core_cli::live;
 use kage_core_cli::recording::{
     self, ActiveRecording, ChannelLanguages, Pumped, RecordingRequest, Transcription,
@@ -37,6 +38,7 @@ fn transcription(
     mode: CaptureMode,
     languages: &ChannelLanguages,
     bleed_gate: Option<BleedGateConfig>,
+    vad_paths: Option<&VadPaths>,
 ) -> Result<LiveStt, String> {
     let channels = recording::channels_for(mode);
     // Cada idioma usado (mic e, no dual-track, o do sistema) precisa de um backend pronto.
@@ -50,7 +52,7 @@ fn transcription(
     let detectors = channels
         .iter()
         .map(|&ch| {
-            let (detector, name) = live::make_vad(&vad);
+            let (detector, name) = live::make_vad(&vad, vad_paths);
             vad_name = name;
             let detector: Box<dyn VoiceActivityDetector> = Box::new(detector);
             (ch, detector)
@@ -230,6 +232,7 @@ fn status_line(rec: &ActiveRecording, elapsed: Duration, caption: &Caption) {
 pub async fn run(
     store: SqliteSessionStore,
     args: RecordArgs,
+    config: CoreConfig,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mode = if args.mic_only {
@@ -237,12 +240,12 @@ pub async fn run(
     } else {
         CaptureMode::MeetingDualTrack
     };
-    let languages = ChannelLanguages::new(args.lang.clone(), args.lang_remote.clone());
-    let bleed_gate = BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?;
+    let languages = config.languages();
+    let bleed_gate = BleedGateConfig::from_flags(!config.bleed_gate.value, args.bleed_ratio)?;
     let stt = if args.no_transcribe {
         None
     } else {
-        match transcription(mode, &languages, bleed_gate) {
+        match transcription(mode, &languages, bleed_gate, config.vad_paths().as_ref()) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("⚠ transcrição desligada: {e}\n  O áudio será gravado mesmo assim.");
@@ -282,7 +285,7 @@ pub async fn run(
         capture: CaptureConfig {
             mode,
             target_process_pids: args.pids.clone(),
-            mic_device: args.mic.clone(),
+            mic_device: config.mic_device.value.clone(),
             ..CaptureConfig::default()
         },
         backend_events: Some(backend_events),

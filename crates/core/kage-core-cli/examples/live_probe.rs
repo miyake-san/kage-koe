@@ -3,6 +3,7 @@
 //! ```bash
 //! cargo run -p kage-core-cli --features macos-live --example live_probe -- 60 [pt-BR] [default|auto|<UID>]
 //! ```
+//! - Sem o idioma ou o mic, valem os do `config.toml`; o idioma informado vale para os dois canais.
 //! - Mostra a legenda parcial (`  Você: …`) enquanto a pessoa fala, quando o reconhecedor está livre,
 //!   e imprime cada frase como `[mm:ss] Você: …` (microfone) ou `[mm:ss] Remoto: …` (sistema) logo
 //!   depois do fim dela.
@@ -21,12 +22,12 @@ use std::time::{Duration, Instant};
 use kage_core_audio::macos::MacProcessTapBackend;
 use kage_core_audio::{
     pcm_ring, AnalysisSink, AudioCaptureBackend, AudioIngestWorker, BackendEvent, BackendEventSink,
-    CaptureConfig, CaptureSinks, IngestConfig, IngestInputs, MicDeviceSelection,
-    DEFAULT_RING_PACKETS,
+    CaptureConfig, CaptureSinks, IngestConfig, IngestInputs, DEFAULT_RING_PACKETS,
 };
 use kage_core_bus::{AudioChannelSource, CaptureMode, SessionId};
+use kage_core_cli::config::{self, Overrides};
 use kage_core_cli::live::{self, AnyVad};
-use kage_core_cli::recording::ChannelLanguages;
+use kage_core_cli::logging;
 use kage_core_cli::stream_notice;
 use kage_core_stt::{SequentialRecognizer, SttStreamEvent};
 use kage_core_vad::{SegmentEvent, SpeechSegmenter, VadConfig};
@@ -148,40 +149,49 @@ fn main() {
     }
     let mut args = std::env::args().skip(1);
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(60);
-    let locale = args.next().unwrap_or_else(|| "pt-BR".to_string());
-    let mic_device: MicDeviceSelection =
-        args.next().map(|s| s.parse().unwrap()).unwrap_or_default();
+    let locale = args.next();
+    let config = config::load(
+        &logging::workspace_paths_from_env(),
+        &Overrides {
+            language: locale.clone(),
+            language_remote: locale,
+            mic_device: args.next().map(|s| s.parse().unwrap()),
+            bleed_gate: None,
+        },
+    );
+    for warning in &config.warnings {
+        eprintln!("⚠ {warning}");
+    }
+    let languages = config.languages();
+    let locale = &languages.mic;
+    let channels = [
+        AudioChannelSource::LocalMic,
+        AudioChannelSource::SystemAudio,
+    ];
 
-    if let Err(e) = live::ensure_speech_ready(&locale) {
+    if let Err(e) = live::ensure_speech_ready_for(&languages, &channels) {
         eprintln!("✗ {e}");
         std::process::exit(1);
     }
 
     // Fila única de reconhecimento + um segmentador (VAD) por canal.
     let session_id = SessionId::from_u128(u128::from(std::process::id()));
-    let config = VadConfig::meeting_default();
+    let vad = VadConfig::meeting_default();
     let (tx, rx) = channel::<SttStreamEvent>();
-    let channels = [
-        AudioChannelSource::LocalMic,
-        AudioChannelSource::SystemAudio,
-    ];
     // O backend (`SpeechAnalyzer` ou `SFSpeechRecognizer`) depende de KAGE_APPLE_SPEECH_BACKEND,
     // do macOS e dos assets instalados; cada canal informa o que realmente abriu.
-    let (recognizer, backends) = live::apple_sequential_with_backends(
-        &ChannelLanguages::uniform(locale.as_str()),
-        &channels,
-        true,
-        tx,
-    )
-    .unwrap_or_else(|e| panic!("Apple Speech: {e}"));
+    let (recognizer, backends) =
+        live::apple_sequential_with_backends(&languages, &channels, true, tx)
+            .unwrap_or_else(|e| panic!("Apple Speech: {e}"));
     let engine = live::describe_backends(&backends);
     let recognizer = Arc::new(recognizer);
-    let (mic_vad, vad_name) = live::make_vad(&config);
-    let (sys_vad, _) = live::make_vad(&config);
+    let vad_paths = config.vad_paths();
+    let (mic_vad, vad_name) = live::make_vad(&vad, vad_paths.as_ref());
+    let (sys_vad, _) = live::make_vad(&vad, vad_paths.as_ref());
     let levels = Arc::new(Mutex::new(Levels::default()));
     let sink = LiveSink {
-        mic: SpeechSegmenter::new(mic_vad, config, session_id, AudioChannelSource::LocalMic),
-        system: SpeechSegmenter::new(sys_vad, config, session_id, AudioChannelSource::SystemAudio),
+        mic: SpeechSegmenter::new(mic_vad, vad, session_id, AudioChannelSource::LocalMic),
+        system: SpeechSegmenter::new(sys_vad, vad, session_id, AudioChannelSource::SystemAudio),
         recognizer: Arc::clone(&recognizer),
         levels: Arc::clone(&levels),
     };
@@ -230,7 +240,7 @@ fn main() {
     backend
         .start(
             &CaptureConfig {
-                mic_device,
+                mic_device: config.mic_device.value.clone(),
                 ..CaptureConfig::default()
             },
             CaptureSinks {
@@ -241,7 +251,7 @@ fn main() {
         )
         .expect("falha ao iniciar a captura");
 
-    println!("Transcrevendo ao vivo por {secs}s ({locale}, {engine}, VAD: {vad_name}, ao vivo quando livre). Fale e toque algum áudio…\n");
+    println!("Transcrevendo ao vivo por {secs}s ({}/{}, {engine}, VAD: {vad_name}, ao vivo quando livre). Fale e toque algum áudio…\n", languages.mic, languages.remote);
     let (mut finals, mut errors) = (Vec::new(), 0u64);
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {

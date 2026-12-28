@@ -1,4 +1,22 @@
-# Exemplo de configuração do KageKoe (copie para config/kage-koe.local.toml ou seu diretório de dados)
+# Exemplo de configuração do KageKoe. O `kage-core status` mostra onde o `config.toml` é lido, os
+# valores em uso e os avisos. Hoje o Core lê só [recording], [vad] e [calendars].default_language_hint.
+
+[recording]
+# Opções da linha de comando (`--lang`, `--lang-remote`, `--mic`, `--no-bleed-gate`) valem mais.
+# Idioma do mic ("Você"). Sem ele, vale [calendars].default_language_hint e depois pt-BR.
+language = "pt-BR"
+# Idioma do áudio do sistema ("Remoto"). Sem ele, o mesmo do mic.
+# language_remote = "en-US"
+mic_device = "default" # default (segue a entrada do sistema) | auto (evita Bluetooth/virtuais) | UID
+# Descarta as falas do mic que são só o alto-falante vazando.
+bleed_gate = true
+
+[vad]
+# Caminhos absolutos ou com `~/`. Sem eles, o Silero é procurado no workspace (onde o
+# `scripts/fetch-vad-assets.sh` e o `kage-core models download` o deixam); sem Silero, vale o VAD de
+# energia. As variáveis KAGE_SILERO_MODEL e ORT_DYLIB_PATH valem mais.
+# silero_model = "~/kage-teste/_system/models/silero-vad/silero_vad.onnx"
+# onnxruntime_dylib = "~/kage-teste/_system/runtimes/onnxruntime/libonnxruntime.dylib"
 
 [storage]
 # Caminho legível para o usuário (sobrescrito se portable.mode ou KAGE_KOE_DATA_DIR estiver ativo)
