@@ -26,10 +26,14 @@ pub struct SessionDetail {
     /// [`SessionDetail::audio_path`].
     pub metadata: SessionMetadataFile,
     pub segments: Vec<TranscriptSegment>,
-    /// `None` quando `notes.md` não existe **ou não pôde ser lido** (nesse caso há um aviso com
-    /// `file = "notes.md"`; salvar por cima apagaria o que está lá).
+    /// `None` quando `notes.md` não existe **ou não pôde ser lido**, inclusive por não ser UTF-8
+    /// (nesse caso há um aviso com `file = "notes.md"`).
+    ///
+    /// Para salvar a partir de um `None`, passe `expected_sha256 = Some("")` a
+    /// [`crate::SessionStore::save_manual_notes`]: se houver um arquivo ali, ilegível ou criado
+    /// depois desta leitura, o resultado é um conflito. `None` não verifica nada e o apagaria.
     pub notes: Option<SessionNotes>,
-    /// Conteúdo de `summary.md`.
+    /// Conteúdo de `summary.md`; `None` também quando não pôde ser lido (com aviso).
     pub summary: Option<String>,
     /// Em ordem de tempo.
     pub bookmarks: Vec<Bookmark>,
@@ -37,7 +41,7 @@ pub struct SessionDetail {
     /// Arquivo regular (nunca um link) diretamente dentro de `session_dir`. `None` durante a
     /// gravação e quando não há áudio final.
     pub audio_path: Option<PathBuf>,
-    /// Arquivos da sessão que não puderam ser lidos por inteiro; o resto do detalhe é válido.
+    /// Arquivos da sessão que não puderam ser usados; o resto do detalhe é válido.
     pub warnings: Vec<DetailWarning>,
 }
 
@@ -72,6 +76,9 @@ pub(crate) struct DiskDetail {
 pub(crate) fn read_disk(files: &SessionFiles, dir: &Path, session_id: SessionId) -> DiskDetail {
     let mut warnings = Vec::new();
 
+    // `metadata.json` antes de `transcript.json`: o encerramento grava na ordem inversa. Se o
+    // status lido já é final, o `transcript.json` lido depois também é o final; na ordem contrária,
+    // um transcript velho poderia ser combinado com um status final.
     let metadata =
         read_json(files, dir, METADATA_FILE, &mut warnings).filter(|m: &SessionMetadataFile| {
             same_session(m.session_id, session_id, METADATA_FILE, &mut warnings)
@@ -141,14 +148,15 @@ fn read_markdown(
 ) -> Option<SessionNotes> {
     let bytes = read_or_warn(files, dir, name, warnings)?;
     let sha256 = sha256_hex(&bytes);
-    let markdown = String::from_utf8(bytes).unwrap_or_else(|e| {
-        warnings.push(warning(
-            name,
-            "o arquivo não é UTF-8 válido; os trechos ilegíveis foram trocados por \u{FFFD}",
-        ));
-        String::from_utf8_lossy(e.as_bytes()).into_owned()
-    });
-    Some(SessionNotes { markdown, sha256 })
+    // Nada de conversão com perda: devolvida junto do SHA dos bytes originais, ela permitiria
+    // salvar por cima e destruí-los.
+    match String::from_utf8(bytes) {
+        Ok(markdown) => Some(SessionNotes { markdown, sha256 }),
+        Err(_) => {
+            warnings.push(warning(name, "o arquivo não é UTF-8 válido"));
+            None
+        }
+    }
 }
 
 fn same_session(

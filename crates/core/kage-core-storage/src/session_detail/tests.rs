@@ -228,10 +228,8 @@ async fn corrupted_files_become_warnings_and_the_rest_comes_back() {
     assert_eq!(detail.metadata.tags, ["q4"]);
     assert_eq!(texts(&detail), ["do índice"]);
     assert_eq!(detail.audio_path, Some(dir.join("audio.flac")));
-    // Notas ilegíveis em parte: o SHA é o dos bytes em disco.
-    let notes = detail.notes.as_ref().unwrap();
-    assert_eq!(notes.markdown, "pauta \u{FFFD} fim");
-    assert_eq!(notes.sha256, sha256_hex(b"pauta \xFF fim"));
+    // Notas que não são UTF-8: nem texto com perda, nem um SHA que deixaria salvar por cima.
+    assert_eq!(detail.notes, None);
     assert_eq!(detail.summary, None);
     assert_eq!(detail.bookmarks, []);
     assert_eq!(
@@ -263,6 +261,100 @@ async fn missing_metadata_or_whole_folder_falls_back_to_the_index() {
     // Marcar não recria a pasta apagada.
     assert!(store.add_bookmark(id, 1, None).await.is_err());
     assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn an_empty_expected_sha_only_saves_notes_where_nothing_exists() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let (id, dir) = completed(&store).await;
+    let path = dir.join(NOTES_FILE);
+    let is_conflict = |r: Result<String, StorageError>| matches!(r, Err(StorageError::Conflict(_)));
+
+    // A tela abriu sem notas, e só o primeiro salvamento encontra o caminho vazio.
+    assert_eq!(store.get_session_detail(id).await.unwrap().notes, None);
+    let sha = store
+        .save_manual_notes(id, "primeira", Some(""))
+        .await
+        .unwrap();
+    assert!(is_conflict(
+        store.save_manual_notes(id, "segunda", Some("")).await
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"primeira");
+    store
+        .save_manual_notes(id, "segunda", Some(&sha))
+        .await
+        .unwrap();
+
+    // Notas que não são UTF-8 chegam à tela como `None`: os bytes originais sobrevivem.
+    fs::write(&path, b"pauta \xFF fim").unwrap();
+    let detail = store.get_session_detail(id).await.unwrap();
+    assert_eq!(detail.notes, None);
+    assert_eq!(warned_files(&detail), [NOTES_FILE]);
+    assert!(is_conflict(
+        store.save_manual_notes(id, "por cima", Some("")).await
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"pauta \xFF fim");
+
+    // Um arquivo vazio existe; `None` continua sem verificar nada.
+    fs::write(&path, b"").unwrap();
+    assert!(is_conflict(
+        store.save_manual_notes(id, "x", Some("")).await
+    ));
+    store.save_manual_notes(id, "forçada", None).await.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), "forçada".as_bytes());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn broken_symlinks_are_warned_about_and_not_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let (id, dir) = completed(&store).await;
+    let names = [METADATA_FILE, TRANSCRIPT_JSON, NOTES_FILE, SUMMARY_FILE];
+    for name in names {
+        let _ = fs::remove_file(dir.join(name));
+        std::os::unix::fs::symlink(root.path().join("nao-existe"), dir.join(name)).unwrap();
+    }
+
+    let detail = store.get_session_detail(id).await.unwrap();
+    assert_eq!(detail.notes, None);
+    assert_eq!(detail.summary, None);
+    assert_eq!(detail.metadata.title, "Detalhe");
+    assert_eq!(texts(&detail), ["do índice"]);
+    assert_eq!(warned_files(&detail), names);
+
+    assert!(matches!(
+        store.save_manual_notes(id, "x", Some("")).await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(dir.join(NOTES_FILE).is_symlink());
+}
+
+#[tokio::test]
+async fn missing_recordings_folder_falls_back_to_the_index() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let (id, dir) = completed(&store).await;
+    let recordings = root.path().join("recordings");
+    fs::rename(&recordings, root.path().join("desmontado")).unwrap();
+
+    let detail = store.get_session_detail(id).await.unwrap();
+    assert_eq!(detail.metadata.title, "Detalhe");
+    assert_eq!(texts(&detail), ["do índice"]);
+    assert_eq!(detail.audio_path, None);
+    assert_eq!(warned_files(&detail), [METADATA_FILE]);
+    assert!(store.add_bookmark(id, 1, None).await.is_err());
+    assert!(!dir.exists());
+
+    // O mesmo com `recordings` ligada a um disco que não está montado.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.path().join("nao-montado"), &recordings).unwrap();
+        let detail = store.get_session_detail(id).await.unwrap();
+        assert_eq!(texts(&detail), ["do índice"]);
+        assert_eq!(warned_files(&detail), [METADATA_FILE]);
+    }
 }
 
 #[tokio::test]

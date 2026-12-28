@@ -6,6 +6,10 @@
 //! Acrescentar um marcador é ler, inserir e regravar. A trava de arquivo `_system/bookmarks.lock`
 //! cobre os três passos e vale entre chamadas, entre `SqliteSessionStore` do mesmo processo e
 //! entre processos (app e CLI). O sistema a solta se o processo morrer.
+//!
+//! **Todo campo novo exige subir [`BOOKMARKS_SCHEMA_VERSION`]**, mesmo opcional. Como cada
+//! acréscimo regrava o arquivo inteiro, um binário antigo apagaria em silêncio um campo que não
+//! conhece; com a versão nova, ele recusa o arquivo e não mexe nele.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
@@ -22,6 +26,7 @@ use crate::paths::WorkspacePaths;
 use crate::session_files::{SessionFiles, MAX_SESSION_FILE_BYTES};
 use crate::StorageError;
 
+/// Versão de `bookmarks.json`. Suba a cada campo novo: versões antigas regravam o arquivo sem ele.
 pub const BOOKMARKS_SCHEMA_VERSION: u32 = 1;
 
 pub(crate) const BOOKMARKS_FILE: &str = "bookmarks.json";
@@ -148,10 +153,11 @@ fn add_with_timeout(
     label: Option<String>,
     timeout: Duration,
 ) -> Result<Bookmark, StorageError> {
-    let files = SessionFiles::new(paths)?;
-    // Sem isto, a escrita atômica recriaria a pasta de uma sessão apagada.
-    files.check_session_dir(dir)?;
     let _guard = lock(paths, timeout)?;
+    let files = SessionFiles::new(paths)?;
+    // Sem isto, a escrita atômica recriaria a pasta de uma sessão apagada. Depois da trava, porque
+    // a pasta pode sumir durante a espera.
+    files.check_session_dir(dir)?;
 
     let mut bookmarks = read(&files, dir, session_id)?;
     let bookmark = Bookmark {
@@ -204,5 +210,28 @@ mod tests {
 
         drop(held);
         add().unwrap();
+    }
+
+    #[test]
+    fn a_session_deleted_while_waiting_for_the_lock_is_not_recreated() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = WorkspacePaths::from_root(RuntimeMode::Portable, root.path().into());
+        paths.ensure_dirs().unwrap();
+        let dir = paths.recordings_dir.join("2026/12/sessao");
+        fs::create_dir_all(&dir).unwrap();
+
+        let held = try_lock(&paths).unwrap().expect("trava livre");
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| add(&paths, &dir, Uuid::new_v4(), 1, None));
+            // Tempo para a outra thread chegar à espera da trava.
+            std::thread::sleep(Duration::from_millis(200));
+            fs::remove_dir(&dir).unwrap();
+            drop(held);
+            assert!(matches!(
+                waiting.join().unwrap(),
+                Err(StorageError::InvalidPath(_))
+            ));
+        });
+        assert!(!dir.exists());
     }
 }

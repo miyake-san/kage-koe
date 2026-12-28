@@ -23,20 +23,28 @@ pub(crate) struct SessionFiles {
 
 impl SessionFiles {
     pub(crate) fn new(paths: &WorkspacePaths) -> Result<Self, StorageError> {
-        Ok(Self {
-            bases: vec![
-                fs::canonicalize(&paths.root_dir)?,
-                fs::canonicalize(&paths.recordings_dir)?,
-            ],
-        })
+        let mut bases = vec![fs::canonicalize(&paths.root_dir)?];
+        // `recordings/` pode faltar (disco externo desmontado): os arquivos das sessões aparecem
+        // como ausentes, e o detalhe ainda sai do índice.
+        bases.extend(fs::canonicalize(&paths.recordings_dir));
+        Ok(Self { bases })
     }
 
     /// `path` existe e, com os links resolvidos, fica dentro do workspace?
-    /// `Ok(None)` quando não existe.
+    /// `Ok(None)` quando não há nada no caminho; um link quebrado é erro, não ausência.
     fn resolve(&self, path: &Path) -> Result<Option<PathBuf>, StorageError> {
         let real = match fs::canonicalize(path) {
             Ok(real) => real,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+                    Err(StorageError::CorruptedFile(format!(
+                        "{} é um link simbólico quebrado",
+                        path.display()
+                    )))
+                } else {
+                    Ok(None)
+                };
+            }
             Err(e) => return Err(e.into()),
         };
         if self.bases.iter().any(|base| real.starts_with(base)) {

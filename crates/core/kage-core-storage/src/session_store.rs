@@ -236,6 +236,15 @@ pub trait SessionStore: Send + Sync {
         session_id: SessionId,
         ended_at: DateTime<Utc>,
     ) -> Result<FinalizedSession, StorageError>;
+    /// Grava `notes.md` por escrita atômica e devolve o SHA-256 do novo conteúdo.
+    ///
+    /// `expected_sha256` diz o que o chamador espera encontrar no disco; se não bater, devolve
+    /// [`StorageError::Conflict`] e não grava:
+    /// - `Some(sha)`: o arquivo existe com esse SHA-256 (o de [`SessionDetail::notes`] ou o
+    ///   devolvido pelo último salvamento);
+    /// - `Some("")`: **não existe nada** no caminho, nem um link quebrado. É o valor certo para
+    ///   quem recebeu `SessionDetail::notes = None`;
+    /// - `None`: não verifica e **sobrescreve** o que houver.
     async fn save_manual_notes(
         &self,
         session_id: SessionId,
@@ -984,7 +993,19 @@ impl SessionStore for SqliteSessionStore {
     ) -> Result<String, StorageError> {
         let dir = self.session_dir_of(session_id).await?;
         let notes_path = dir.join(NOTES_FILE);
-        if let Some(expected) = expected_sha256 {
+        if expected_sha256 == Some("") {
+            // `symlink_metadata`: um link quebrado também é algo no caminho.
+            match fs::symlink_metadata(&notes_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    return Err(StorageError::Conflict(format!(
+                        "{} já existe; recarregue antes de salvar",
+                        notes_path.display()
+                    )));
+                }
+            }
+        } else if let Some(expected) = expected_sha256 {
             let current = notes_path
                 .exists()
                 .then(|| sha256_file(&notes_path))
@@ -1144,7 +1165,6 @@ impl SessionStore for SqliteSessionStore {
         })
         .await?;
         let mut warnings = disk.warnings;
-
         let id = session_id.to_string();
         let metadata = match disk.metadata {
             Some(metadata) => metadata,
@@ -1163,7 +1183,12 @@ impl SessionStore for SqliteSessionStore {
             Some(segments) if metadata.status != SessionStatus::Recording => segments,
             _ => self.db.read(move |c| load_segments(c, &id)).await?,
         };
-        let audio_path = session_detail::resolve_audio(&files, &dir, &metadata, &mut warnings);
+        let audio_dir = dir.clone();
+        let (metadata, audio_path, warnings) = blocking(move || {
+            let audio = session_detail::resolve_audio(&files, &audio_dir, &metadata, &mut warnings);
+            Ok((metadata, audio, warnings))
+        })
+        .await?;
 
         Ok(SessionDetail {
             metadata,
@@ -1775,10 +1800,10 @@ mod tests {
 
     /// Simula a perda do índice: leva `recordings/` para uma raiz nova, sem `_system/`.
     ///
-    /// Apagar o `index.sqlite` no lugar é uma corrida. O ator escritor do `Database` largado fecha
-    /// a conexão em outro thread, e o SQLite, ao fechar a última, apaga o `-wal` e o `-shm` **pelo
-    /// caminho**: se o banco novo já existir ali, perde os dele e o `open` falha com
-    /// "disk I/O error".
+    /// Apagar o `index.sqlite*` no lugar e reabrir logo depois falhou no `open` com "disk I/O
+    /// error" em 15 de 6.400 rodadas de um teste de estresse (16 threads). Esperando 300 ms antes
+    /// de apagar, 0 de 1.600; com a raiz nova, 0 de 4.800. Causa provável, não provada: a corrida
+    /// com o ator escritor do `Database` largado, que fecha a conexão antiga em outro thread.
     fn move_to_root_without_index(old: &Path) -> tempfile::TempDir {
         let new = tempfile::tempdir().unwrap();
         fs::rename(old.join("recordings"), new.path().join("recordings")).unwrap();
