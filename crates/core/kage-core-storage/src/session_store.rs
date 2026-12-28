@@ -19,26 +19,29 @@ use uuid::Uuid;
 
 use crate::atomic::{atomic_write_bytes, sha256_file, sha256_hex, TEMP_MARKER};
 use crate::audio_codec;
+use crate::bookmarks::{self, Bookmark, BOOKMARKS_FILE};
 use crate::db::Database;
 use crate::paths::{sanitize_slug, WorkspacePaths};
 use crate::recovery::{repair_ogg_in_place, repair_wav_in_place, RepairedAudio};
+use crate::session_detail::{self, SessionDetail};
+use crate::session_files::SessionFiles;
 use crate::StorageError;
 
 pub const METADATA_SCHEMA_VERSION: u32 = 1;
 pub const TRANSCRIPT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_PRIVACY_PROFILE: &str = "HybridWithLocalFallback";
 
-const METADATA_FILE: &str = "metadata.json";
+pub(crate) const METADATA_FILE: &str = "metadata.json";
 const TRANSCRIPT_TXT: &str = "transcript.txt";
-const TRANSCRIPT_JSON: &str = "transcript.json";
+pub(crate) const TRANSCRIPT_JSON: &str = "transcript.json";
 /// Cópia do `transcript.json` trocado pela última [`SessionStore::replace_transcript`].
 const TRANSCRIPT_PREV_JSON: &str = "transcript.prev.json";
-const NOTES_FILE: &str = "notes.md";
-const SUMMARY_FILE: &str = "summary.md";
+pub(crate) const NOTES_FILE: &str = "notes.md";
+pub(crate) const SUMMARY_FILE: &str = "summary.md";
 const WAV_FILE: &str = "audio.wav";
 const FLAC_FILE: &str = "audio.flac";
 /// Ordem de preferência ao detectar o áudio final de uma sessão (FLAC é o padrão, RFC 07 §6.1.2).
-const AUDIO_CANDIDATES: &[(&str, &str)] = &[
+pub(crate) const AUDIO_CANDIDATES: &[(&str, &str)] = &[
     ("audio.flac", "flac"),
     ("audio.wav", "wav"),
     ("audio.opus", "opus"),
@@ -281,6 +284,28 @@ pub trait SessionStore: Send + Sync {
         session_id: SessionId,
         segments: &[TranscriptSegment],
     ) -> Result<ReplacedTranscript, StorageError>;
+    /// Metadados, segmentos, notas, resumo, marcadores e áudio de uma sessão.
+    ///
+    /// O disco é a fonte da verdade. Os segmentos vêm do índice durante a gravação e quando não há
+    /// `transcript.json` legível. Arquivo ausente vira `None` ou lista vazia; arquivo ilegível
+    /// também, com um aviso em [`SessionDetail::warnings`].
+    async fn get_session_detail(
+        &self,
+        session_id: SessionId,
+    ) -> Result<SessionDetail, StorageError>;
+    /// Grava um marcador em `bookmarks.json`, durante a gravação ou depois, e o devolve com o
+    /// `label` normalizado (sem espaços nas pontas; vazio vira `None`).
+    ///
+    /// Chamadas simultâneas, inclusive de outros processos, não perdem marcador. Se o
+    /// `bookmarks.json` existente estiver ilegível, devolve [`StorageError::CorruptedFile`] e não
+    /// mexe nele. Se o chamador desistir da espera, a gravação já iniciada termina mesmo assim.
+    /// Não publica evento.
+    async fn add_bookmark(
+        &self,
+        session_id: SessionId,
+        timestamp_ms: u64,
+        label: Option<String>,
+    ) -> Result<Bookmark, StorageError>;
 }
 
 /// Pontos de falha injetada de `replace_transcript` (só os testes usam um valor diferente de `None`).
@@ -800,7 +825,12 @@ impl SessionStore for SqliteSessionStore {
         for dir in session_dirs(&self.paths.recordings_dir)? {
             // Captura antes de limpar/reparar para não perder o mtime real do último flush pré-crash.
             let pre_recovery_activity = last_activity(&dir);
-            report.temp_files_cleaned += clean_temp_files(&dir)?;
+            {
+                // Outro processo pode estar gravando um marcador agora: sem a trava, o temporário
+                // dele fica para a próxima vez.
+                let guard = bookmarks::try_lock(&self.paths).ok().flatten();
+                report.temp_files_cleaned += clean_temp_files(&dir, guard.is_some())?;
+            }
 
             let Ok(mut meta) = read_metadata(&dir) else {
                 continue;
@@ -1100,6 +1130,72 @@ impl SessionStore for SqliteSessionStore {
         self.replace_transcript_inner(session_id, segments, None)
             .await
     }
+
+    async fn get_session_detail(
+        &self,
+        session_id: SessionId,
+    ) -> Result<SessionDetail, StorageError> {
+        let dir = self.session_dir_of(session_id).await?;
+        let (paths, disk_dir) = (self.paths.clone(), dir.clone());
+        let (files, disk) = blocking(move || {
+            let files = SessionFiles::new(&paths)?;
+            let disk = session_detail::read_disk(&files, &disk_dir, session_id);
+            Ok((files, disk))
+        })
+        .await?;
+        let mut warnings = disk.warnings;
+
+        let id = session_id.to_string();
+        let metadata = match disk.metadata {
+            Some(metadata) => metadata,
+            None => {
+                if !warnings.iter().any(|w| w.file == METADATA_FILE) {
+                    warnings.push(session_detail::warning(
+                        METADATA_FILE,
+                        "o arquivo não existe; os dados vieram do índice",
+                    ));
+                }
+                let id = id.clone();
+                self.db.read(move |c| load_indexed_metadata(c, &id)).await?
+            }
+        };
+        let segments = match disk.segments {
+            Some(segments) if metadata.status != SessionStatus::Recording => segments,
+            _ => self.db.read(move |c| load_segments(c, &id)).await?,
+        };
+        let audio_path = session_detail::resolve_audio(&files, &dir, &metadata, &mut warnings);
+
+        Ok(SessionDetail {
+            metadata,
+            segments,
+            notes: disk.notes,
+            summary: disk.summary,
+            bookmarks: disk.bookmarks,
+            session_dir: dir,
+            audio_path,
+            warnings,
+        })
+    }
+
+    async fn add_bookmark(
+        &self,
+        session_id: SessionId,
+        timestamp_ms: u64,
+        label: Option<String>,
+    ) -> Result<Bookmark, StorageError> {
+        let dir = self.session_dir_of(session_id).await?;
+        let paths = self.paths.clone();
+        blocking(move || bookmarks::add(&paths, &dir, session_id, timestamp_ms, label)).await
+    }
+}
+
+/// Roda E/S de disco fora das threads do runtime async.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, StorageError> + Send + 'static,
+) -> Result<T, StorageError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| StorageError::Io(std::io::Error::other(e)))?
 }
 
 /// `SessionSummary` das linhas de `sessions s` que passam por `tail` (`WHERE`/`ORDER BY`/`LIMIT`).
@@ -1240,10 +1336,14 @@ fn session_dirs(recordings: &Path) -> Result<Vec<PathBuf>, StorageError> {
     Ok(out)
 }
 
-fn clean_temp_files(dir: &Path) -> Result<usize, StorageError> {
+fn clean_temp_files(dir: &Path, bookmarks_locked: bool) -> Result<usize, StorageError> {
     let mut cleaned = 0;
+    let bookmarks_temp = format!(".{BOOKMARKS_FILE}{TEMP_MARKER}");
     for entry in fs::read_dir(dir)?.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if !bookmarks_locked && name.starts_with(&bookmarks_temp) {
+            continue;
+        }
         if name.starts_with('.') && name.contains(TEMP_MARKER) && entry.path().is_file() {
             fs::remove_file(entry.path())?;
             cleaned += 1;
@@ -1464,6 +1564,60 @@ fn insert_segments(c: &Connection, segments: &[TranscriptSegment]) -> Result<usi
     Ok(segments.len())
 }
 
+/// Os metadados que o índice guarda, para quando o `metadata.json` está ausente ou ilegível. Os
+/// nomes em `speakers` só existem no arquivo.
+fn load_indexed_metadata(
+    c: &Connection,
+    session_id: &str,
+) -> Result<SessionMetadataFile, StorageError> {
+    let id = parse_uuid(session_id)?;
+    let mut stmt = c.prepare(
+        "SELECT slug, title, started_at, ended_at, duration_ms, capture_mode, audio_rel_path,
+                audio_format, audio_sha256, calendar_event_id, attendees_json, tags_json,
+                language_hint, privacy_profile, status
+         FROM sessions WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query(params![session_id])?;
+    let r = rows.next()?.ok_or(StorageError::SessionNotFound(id))?;
+    let status = SessionStatus::parse(&r.get::<_, String>("status")?);
+    let audio = match r.get::<_, Option<String>>("audio_rel_path")? {
+        Some(filename) => Some(AudioFileInfo {
+            filename,
+            format: r.get("audio_format")?,
+            sample_rate_hz: None,
+            channels: None,
+            sha256: r.get("audio_sha256")?,
+            recovered_from_crash: status == SessionStatus::Recovered,
+        }),
+        None => None,
+    };
+    Ok(SessionMetadataFile {
+        schema_version: METADATA_SCHEMA_VERSION,
+        session_id: id,
+        slug: r.get("slug")?,
+        title: r.get("title")?,
+        started_at: parse_ts(&r.get::<_, String>("started_at")?)?,
+        ended_at: r
+            .get::<_, Option<String>>("ended_at")?
+            .as_deref()
+            .map(parse_ts)
+            .transpose()?,
+        duration_ms: r.get::<_, i64>("duration_ms")?.max(0) as u64,
+        capture_mode: match r.get::<_, String>("capture_mode")?.as_str() {
+            "MicOnly" => CaptureMode::MicOnly,
+            _ => CaptureMode::MeetingDualTrack,
+        },
+        audio,
+        calendar_event_id: r.get("calendar_event_id")?,
+        attendees: serde_json::from_str(&r.get::<_, String>("attendees_json")?)?,
+        tags: serde_json::from_str(&r.get::<_, String>("tags_json")?)?,
+        language_hint: r.get("language_hint")?,
+        speakers: BTreeMap::new(),
+        privacy_profile: r.get("privacy_profile")?,
+        status,
+    })
+}
+
 fn load_segments(c: &Connection, session_id: &str) -> Result<Vec<TranscriptSegment>, StorageError> {
     let mut stmt = c.prepare(
         "SELECT session_id, start_ms, end_ms, channel, speaker_id, text, is_final, provider, confidence, language
@@ -1619,6 +1773,18 @@ mod tests {
         }
     }
 
+    /// Simula a perda do índice: leva `recordings/` para uma raiz nova, sem `_system/`.
+    ///
+    /// Apagar o `index.sqlite` no lugar é uma corrida. O ator escritor do `Database` largado fecha
+    /// a conexão em outro thread, e o SQLite, ao fechar a última, apaga o `-wal` e o `-shm` **pelo
+    /// caminho**: se o banco novo já existir ali, perde os dele e o `open` falha com
+    /// "disk I/O error".
+    fn move_to_root_without_index(old: &Path) -> tempfile::TempDir {
+        let new = tempfile::tempdir().unwrap();
+        fs::rename(old.join("recordings"), new.path().join("recordings")).unwrap();
+        new
+    }
+
     /// Os segmentos de uma sessão como estão no índice.
     async fn indexed_segments(store: &SqliteSessionStore, id: SessionId) -> Vec<TranscriptSegment> {
         let id_text = id.to_string();
@@ -1742,9 +1908,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
-        }
+        let root = move_to_root_without_index(root.path());
 
         let store = store(root.path());
         let report = store.recover_on_startup().await.unwrap();
@@ -1794,9 +1958,7 @@ mod tests {
 }}"#
         );
         std::fs::write(dir.join("transcript.json"), old).unwrap();
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
-        }
+        let root = move_to_root_without_index(root.path());
 
         let store = store(root.path());
         store.recover_on_startup().await.unwrap();
@@ -2507,9 +2669,7 @@ mod tests {
             )
             .unwrap();
         }
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(root.path().join(format!("_system/index.sqlite{suffix}")));
-        }
+        let root = move_to_root_without_index(root.path());
 
         let store = store(root.path());
         let report = store.recover_on_startup().await.unwrap();

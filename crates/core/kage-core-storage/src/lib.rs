@@ -6,6 +6,7 @@
 //!   - `audio.opus` (ou `.wav`; `.part` durante a gravação, recuperável após crash)
 //!   - `transcript.txt` / `transcript.json` (e `transcript.prev.json` depois de uma retranscrição)
 //!   - `notes.md` (nunca sobrescrito sem ação explícita)
+//!   - `bookmarks.json` (marcadores; criado no primeiro, `schema_version = 1`)
 //!   - `summary.md`, `exports/`
 //!
 //! Este crate é o **único** do workspace que fala SQLite diretamente (RFC 07 §1.2.1). Todas as
@@ -26,12 +27,15 @@
 pub mod artifact_hashes;
 mod atomic;
 pub mod audio_codec;
+mod bookmarks;
 mod db;
 pub mod migrations;
 mod paths;
 pub mod pipeline_jobs;
 pub mod recovery;
 pub mod router_jobs;
+mod session_detail;
+mod session_files;
 mod session_store;
 pub mod vault;
 
@@ -42,6 +46,7 @@ use thiserror::Error;
 
 pub use artifact_hashes::SqliteArtifactHashStore;
 pub use atomic::{atomic_write_bytes, sha256_file, sha256_hex};
+pub use bookmarks::{Bookmark, BookmarksFile, BOOKMARKS_SCHEMA_VERSION};
 pub use db::Database;
 pub use migrations::Migration;
 pub use paths::{
@@ -50,6 +55,7 @@ pub use paths::{
 };
 pub use pipeline_jobs::{JobStatus, PipelineJob, PipelineJobQueue, SqlitePipelineJobQueue};
 pub use router_jobs::SqliteRouterJobQueue;
+pub use session_detail::{DetailWarning, SessionDetail, SessionNotes};
 pub use session_store::{
     AudioFileInfo, FinalAudioFormat, FinalizedSession, IndexStats, RecoveryReport,
     ReplacedTranscript, SearchHit, SessionMetadataFile, SessionStatus, SessionStore,
@@ -70,6 +76,8 @@ pub enum StorageError {
     Conflict(String),
     #[error("caminho inválido: {0}")]
     InvalidPath(PathBuf),
+    #[error("arquivo da sessão inválido: {0}")]
+    CorruptedFile(String),
     #[error("falha ao recuperar áudio parcial: {0}")]
     Recovery(String),
 }
