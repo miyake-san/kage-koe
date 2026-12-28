@@ -16,7 +16,7 @@ use kage_core_cli::bleed::BleedGateConfig;
 use kage_core_cli::config::CoreConfig;
 use kage_core_cli::live;
 use kage_core_cli::live_session::live_transcription;
-use kage_core_cli::recording::{self, ActiveRecording, Pumped, RecordingRequest};
+use kage_core_cli::recording::{self, ActiveRecording, Pumped, RecordError, RecordingRequest};
 use kage_core_cli::stream_notice;
 use kage_core_storage::{SessionStore, SqliteSessionStore};
 use tokio::signal::unix::{signal, SignalKind};
@@ -305,6 +305,13 @@ pub async fn run(
                 let p = rec.pump().await;
                 show(&p, json, &mut caption);
                 show_bus(&mut events, json);
+                if let Some(reason) = rec.audio_failure() {
+                    if !json {
+                        clear_line();
+                    }
+                    eprintln!("⚠ o áudio parou de ser gravado: {reason}\n  Encerrando a sessão.");
+                    break;
+                }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
                 }
@@ -326,7 +333,13 @@ pub async fn run(
         print!("  … encerrando: fechando o áudio e terminando as últimas frases");
         let _ = std::io::stdout().flush();
     }
-    let outcome = rec.stop(|p| show(p, json, &mut caption)).await?;
+    let outcome = match rec.stop(|p| show(p, json, &mut caption)).await {
+        Err(e @ RecordError::AudioIncomplete { .. }) if !json => {
+            clear_line();
+            return Err(e.into());
+        }
+        other => other?,
+    };
     show_bus(&mut events, json);
 
     let f = &outcome.finalized;

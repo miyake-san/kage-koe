@@ -16,7 +16,7 @@
 //! O áudio em disco não muda: o gate só filtra o que vai para a transcrição.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -111,6 +111,27 @@ pub enum RecordError {
     Audio(#[from] AudioError),
     #[error("tarefa interna abortada: {0}")]
     Join(String),
+    /// A gravação em disco morreu e o `audio.wav.part` ficou aberto. A sessão continua como
+    /// `recording` no storage, para o `recover_on_startup` reparar o áudio.
+    #[error(
+        "a gravação do áudio falhou: {reason}. O que foi gravado até ali está em {}; depois de 30 s, \
+         recupere com `kage-core doctor`",
+        .part.display()
+    )]
+    AudioIncomplete { reason: String, part: PathBuf },
+}
+
+/// O áudio ainda sendo gravado (ou que não pôde ser fechado) de uma sessão.
+pub(crate) fn part_path(session_dir: &Path) -> PathBuf {
+    session_dir.join("audio.wav.part")
+}
+
+/// Tira do estado "gravando" uma sessão que não chegou a começar; com o `.part` por reparar, isso
+/// fica para o `recover_on_startup`.
+async fn close_unstarted(store: &dyn SessionStore, session_id: SessionId, session_dir: &Path) {
+    if !part_path(session_dir).exists() {
+        let _ = store.finalize_session(session_id, Utc::now()).await;
+    }
 }
 
 /// Canais físicos gravados (e transcritos) em cada modo.
@@ -293,6 +314,9 @@ pub struct Pumped {
     pub segments: Vec<TranscriptSegment>,
     /// Legendas parciais (hipóteses da fala em andamento), na ordem de chegada; não são gravadas.
     pub partials: Vec<(AudioChannelSource, String)>,
+    /// Canais cuja última fala terminou sem texto (erro do provedor ou final sem fala): a legenda
+    /// parcial dela, se estiver na tela, não será substituída por uma frase.
+    pub ended_without_text: Vec<AudioChannelSource>,
     /// Erros devolvidos pelo provedor (`[erro …]`), por canal.
     pub provider_errors: Vec<(AudioChannelSource, String)>,
     /// Falha ao gravar no índice; os segmentos ficam pendentes e são tentados de novo.
@@ -305,6 +329,7 @@ pub struct RecordingOutcome {
     pub finalized: FinalizedSession,
     pub ended_at: DateTime<Utc>,
     pub ingest: Option<IngestReport>,
+    /// `None` sem transcrição, ou quando o prazo do [`ActiveRecording::stop_within`] estourou.
     pub stt: Option<SequentialStats>,
     /// Falas detectadas pelo VAD, por canal (vazio sem transcrição).
     pub utterances: Vec<(AudioChannelSource, u64)>,
@@ -422,8 +447,7 @@ async fn start_inner(
     ) {
         Ok(w) => w,
         Err(e) => {
-            // Não deixa a sessão "gravando" no índice.
-            let _ = store.finalize_session(session_id, Utc::now()).await;
+            close_unstarted(store.as_ref(), session_id, &session_dir).await;
             return Err(e.into());
         }
     };
@@ -449,7 +473,7 @@ async fn start_inner(
             worker.stop()
         })
         .await;
-        let _ = store.finalize_session(session_id, Utc::now()).await;
+        close_unstarted(store.as_ref(), session_id, &session_dir).await;
         return Err(e.into());
     }
 
@@ -492,6 +516,12 @@ impl ActiveRecording {
         self.stt_events.is_some()
     }
 
+    /// Por que o áudio parou de ir para o disco (disco cheio, pânico), se parou. Consulte junto com
+    /// o [`Self::pump`]: a partir daí nada mais é gravado, e a sessão deve ser encerrada.
+    pub fn audio_failure(&self) -> Option<&str> {
+        self.worker.as_ref().and_then(AudioIngestWorker::failure)
+    }
+
     /// Recolhe as frases finais prontas, grava no índice e publica `TranscriptSegmentReady`.
     /// Chame periodicamente (ex.: a cada 100–200 ms).
     pub async fn pump(&mut self) -> Pumped {
@@ -500,9 +530,13 @@ impl ActiveRecording {
             while let Ok(ev) = rx.try_recv() {
                 if !ev.is_final {
                     if has_speech(&ev.text) {
+                        out.ended_without_text.retain(|c| *c != ev.channel);
                         out.partials.push((ev.channel, ev.text));
                     }
                     continue;
+                }
+                if ev.is_error() || !has_speech(&ev.text) {
+                    out.ended_without_text.push(ev.channel);
                 }
                 if ev.is_error() {
                     out.provider_errors.push((ev.channel, ev.text));
@@ -531,12 +565,27 @@ impl ActiveRecording {
 
     /// Para a captura, fecha o áudio, espera as últimas frases e finaliza a sessão (FLAC +
     /// `transcript.*`). `on_progress` recebe as frases que chegam durante o encerramento.
+    ///
+    /// Os avisos do resultado também saem como `SessionWarning`, antes do `SessionCompleted`.
+    /// Se o áudio não pôde ser fechado, devolve [`RecordError::AudioIncomplete`] e não finaliza.
     pub async fn stop(
+        self,
+        on_progress: impl FnMut(&Pumped),
+    ) -> Result<RecordingOutcome, RecordError> {
+        self.stop_within(None, on_progress).await
+    }
+
+    /// Como [`Self::stop`], com um prazo total para as últimas frases, contado depois de o áudio
+    /// estar fechado. Estourado, a sessão termina com as que houver, e o reconhecedor é abandonado
+    /// (acompanhe-o com `SequentialRecognizer::monitor`). A parada do backend não tem prazo.
+    pub async fn stop_within(
         mut self,
+        stt_timeout: Option<Duration>,
         mut on_progress: impl FnMut(&Pumped),
     ) -> Result<RecordingOutcome, RecordError> {
         let ended_at = Utc::now();
         let mut warnings = Vec::new();
+        let mut audio_error = None;
 
         // 1. Captura e ingestão: o Drop do sink fecha as falas abertas e as enfileira.
         let backend = self.backend.take();
@@ -554,32 +603,45 @@ impl ActiveRecording {
         let ingest = match ingest_result {
             Some(Ok(report)) => Some(report),
             Some(Err(e)) => {
-                warnings.push(format!("gravação: {e} (rode `kage-core doctor`)"));
+                audio_error = Some(e.to_string());
                 None
             }
             None => None,
         };
 
         // 2. Fila de STT: termina as falas pendentes enquanto as frases vão sendo gravadas.
+        let transcribed = self.recognizer.is_some();
         let stt = match self.recognizer.take() {
             Some(recognizer) => {
+                let monitor = recognizer.monitor();
+                let deadline = stt_timeout.map(|t| tokio::time::Instant::now() + t);
                 let mut finishing = tokio::task::spawn_blocking(move || {
                     Arc::try_unwrap(recognizer)
                         .map(SequentialRecognizer::finish)
                         .unwrap_or_default()
                 });
-                let stats = loop {
+                loop {
                     tokio::select! {
                         res = &mut finishing => {
-                            break res.map_err(|e| RecordError::Join(e.to_string()))?;
+                            break Some(res.map_err(|e| RecordError::Join(e.to_string()))?);
                         }
                         _ = tokio::time::sleep(Duration::from_millis(150)) => {
                             let p = self.pump().await;
                             on_progress(&p);
                         }
                     }
-                };
-                Some(stats)
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        monitor.abandon();
+                        warnings.push(format!(
+                            "a transcrição não terminou em {} s depois do fim da gravação; as \
+                             últimas frases podem faltar (o áudio está completo: retranscreva com \
+                             `kage-core transcribe --session {}`)",
+                            stt_timeout.unwrap_or_default().as_secs_f32(),
+                            self.session_id
+                        ));
+                        break None;
+                    }
+                }
             }
             None => None,
         };
@@ -592,6 +654,16 @@ impl ActiveRecording {
             ));
         }
 
+        // As frases já estão no índice: a recuperação do áudio as reaproveita.
+        if let Some(reason) = audio_error {
+            let part = part_path(&self.session_dir);
+            if part.exists() {
+                self.publish_warnings(&warnings);
+                return Err(RecordError::AudioIncomplete { reason, part });
+            }
+            warnings.push(format!("gravação: {reason} (rode `kage-core doctor`)"));
+        }
+
         // 3. Finalização: transcript.*, metadata.json, FLAC verificado e índice.
         let finalized = self
             .store
@@ -600,6 +672,7 @@ impl ActiveRecording {
         if let Some(e) = &finalized.audio_conversion_error {
             warnings.push(format!("FLAC: {e} (o WAV foi mantido)"));
         }
+        self.publish_warnings(&warnings);
         self.bus.publish(CoreEvent::SessionCompleted {
             session_id: self.session_id,
             completed_at: ended_at,
@@ -608,7 +681,7 @@ impl ActiveRecording {
             transcript_txt_path: finalized.transcript_txt_path.clone(),
             transcript_json_path: finalized.transcript_json_path.clone(),
         });
-        let utterances = if stt.is_some() {
+        let utterances = if transcribed {
             channels_for(self.mode)
                 .iter()
                 .map(|&c| (c, self.activity.utterances(c)))
@@ -626,6 +699,15 @@ impl ActiveRecording {
             segments_saved: self.segments_saved,
             warnings,
         })
+    }
+
+    fn publish_warnings(&self, warnings: &[String]) {
+        for message in warnings {
+            self.bus.publish(CoreEvent::SessionWarning {
+                session_id: self.session_id,
+                message: message.clone(),
+            });
+        }
     }
 }
 

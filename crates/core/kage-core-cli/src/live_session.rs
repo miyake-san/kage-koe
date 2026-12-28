@@ -12,11 +12,12 @@ use kage_core_storage::WorkspacePaths;
 use kage_core_vad::{VadConfig, VoiceActivityDetector};
 
 use crate::bleed::{BleedGateConfig, DEFAULT_RATIO};
-use crate::config::{self, Overrides, VadPaths};
+use crate::config::{self, VadPaths};
 use crate::live;
 use crate::recording::{channels_for, ChannelLanguages, Transcription};
 use crate::session_actor::{
-    PreparedTranscription, SessionPlan, SessionPlanner, DEFAULT_TRANSCRIPTION_TIMEOUT,
+    language_overrides, PreparedTranscription, SessionPlan, SessionPlanner,
+    DEFAULT_STT_DRAIN_TIMEOUT, DEFAULT_TRANSCRIPTION_TIMEOUT,
 };
 
 /// Transcrição ao vivo montada: o VAD em uso e o backend do Apple Speech de cada canal.
@@ -75,30 +76,12 @@ pub fn live_transcription(
 
 /// O que o app passa ao [`crate::session_actor::spawn`]. O `config.toml` é relido a cada sessão.
 ///
-/// O `language_hint` da sessão (o idioma do calendário, ADR-0008) vale para os dois canais e vence
-/// a configuração.
+/// O `language_hint` da sessão vence a configuração nos dois canais ([`language_overrides`]).
 pub fn mac_session_planner(paths: WorkspacePaths) -> SessionPlanner {
     Arc::new(move |mode, metadata| {
-        let mut warnings = Vec::new();
-        let hint = metadata.language_hint.as_deref().and_then(|raw| {
-            let locale = config::parse_locale(raw);
-            if locale.is_none() {
-                warnings.push(
-                    "o idioma pedido para a sessão não é BCP-47 (ex.: pt-BR); usando o da \
-                     configuração"
-                        .to_string(),
-                );
-            }
-            locale
-        });
-        let config = config::load(
-            &paths,
-            &Overrides {
-                language: hint.clone(),
-                language_remote: hint,
-                ..Overrides::default()
-            },
-        );
+        let (overrides, warning) = language_overrides(metadata.language_hint.as_deref());
+        let config = config::load(&paths, &overrides);
+        let mut warnings: Vec<String> = warning.into_iter().collect();
         warnings.extend(config.warnings.iter().cloned());
 
         let languages = config.languages();
@@ -121,6 +104,7 @@ pub fn mac_session_planner(paths: WorkspacePaths) -> SessionPlanner {
                 )
             })),
             transcription_timeout: DEFAULT_TRANSCRIPTION_TIMEOUT,
+            stt_drain_timeout: DEFAULT_STT_DRAIN_TIMEOUT,
             warnings,
         })
     })

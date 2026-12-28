@@ -224,8 +224,9 @@ pub enum CoreEvent {
         ready: bool,
     },
     // === Ator de sessão (T44) ===
-    /// Legenda da fala em andamento num canal. Substitui a anterior do mesmo canal, some quando
-    /// chega o `TranscriptSegmentReady` dele e não é gravada.
+    /// Legenda da fala em andamento num canal; não é gravada. Substitui a anterior do mesmo canal
+    /// e some quando chega o `TranscriptSegmentReady` dele ou a sessão termina. `text` vazio =
+    /// apague a legenda: a fala terminou em erro ou sem texto.
     TranscriptPartial {
         session_id: SessionId,
         channel: AudioChannelSource,

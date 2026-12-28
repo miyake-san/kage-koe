@@ -94,7 +94,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -246,6 +246,8 @@ fn pending_samples(tracks: &[Track], disk: &DiskPath) -> u64 {
 
 pub struct AudioIngestWorker {
     stop: Arc<AtomicBool>,
+    /// Por que a ingestão parou sem fechar o `audio.wav` (disco cheio, pânico).
+    failure: Arc<OnceLock<String>>,
     handle: JoinHandle<Result<IngestReport, AudioError>>,
 }
 
@@ -281,10 +283,36 @@ impl AudioIngestWorker {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let failure = Arc::new(OnceLock::new());
+        let thread_failure = Arc::clone(&failure);
         let handle = std::thread::Builder::new()
             .name("kage-audio-ingest".into())
-            .spawn(move || run(config, tracks, recorder, analysis, bus, stop_flag))?;
-        Ok(Self { stop, handle })
+            .spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    run(config, tracks, recorder, analysis, bus, stop_flag)
+                }))
+                .unwrap_or_else(|payload| {
+                    Err(AudioError::PermissionOrSilence(format!(
+                        "thread de ingestão entrou em pânico: {}",
+                        panic_message(payload.as_ref())
+                    )))
+                });
+                if let Err(e) = &result {
+                    let _ = thread_failure.set(e.to_string());
+                }
+                result
+            })?;
+        Ok(Self {
+            stop,
+            failure,
+            handle,
+        })
+    }
+
+    /// Por que a ingestão morreu, se morreu: nada mais é gravado, e o que já estava em disco fica
+    /// no `audio.wav.part`. Não espera; consulte durante a gravação.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
     }
 
     /// Sinaliza parada, drena o que restou nos anéis e finaliza `audio.wav`.
@@ -1466,6 +1494,36 @@ mod tests {
         backend.wait_finished();
         backend.stop().unwrap();
         worker.stop().unwrap()
+    }
+
+    #[test]
+    fn a_dead_ingestion_says_why_without_waiting_for_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let inputs = IngestInputs {
+            mic: Some(mic_c),
+            system: None,
+        };
+        let worker = AudioIngestWorker::spawn(
+            config(dir.path(), CaptureMode::MicOnly),
+            inputs,
+            Box::new(NullAnalysisSink),
+            None,
+        )
+        .unwrap();
+        mic_p.push_interleaved(48_000, 1, &[0.5; 480], 0);
+        assert_eq!(worker.failure(), None);
+
+        // O `audio.wav` não pode ser criado: a ingestão termina com erro.
+        std::fs::create_dir(dir.path().join(FINAL_FILE)).unwrap();
+        drop(mic_p);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.failure().is_none() {
+            assert!(Instant::now() < deadline, "a falha não apareceu");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dir.path().join(PART_FILE).exists());
+        assert!(matches!(worker.stop(), Err(AudioError::Io(_))));
     }
 
     /// Uma entrega ao sink: frames de análise do canal até o fim do bloco e frames que o

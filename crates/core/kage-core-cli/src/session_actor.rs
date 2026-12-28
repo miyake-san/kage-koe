@@ -16,18 +16,30 @@
 //! **A gravação não se perde.** A sessão é finalizada quando alguém manda parar, chama
 //! [`SessionHandle::shutdown`], fecha o [`kage_core_bus::CommandBus`] ou larga todos os
 //! [`SessionHandle`], e também se o ator morrer: para a thread da sessão, o fim do canal vale como
-//! um pedido de parar. Um pedido que chega durante o início fica guardado e é atendido assim que o
-//! início termina. O processo, porém, precisa continuar vivo até lá: antes de sair, espere o
-//! `shutdown`. Se ele morrer antes, o áudio em disco é recuperado por `recover_on_startup`.
+//! um pedido de parar. Um pedido que chega durante a montagem cancela o início
+//! ([`SessionError::Canceled`]), sem abrir o mic nem criar a sessão; com a captura já abrindo, ele é
+//! atendido assim que ela abre. O processo, porém, precisa continuar vivo até lá: antes de sair,
+//! espere o `shutdown`. Se ele morrer antes, o áudio em disco é recuperado por `recover_on_startup`.
+//!
+//! **Prazos.** As últimas frases têm [`SessionPlan::stt_drain_timeout`]. `start` e `stop` do backend
+//! não têm prazo: se o CoreAudio travar, a sessão fica em `Starting` ou `Stopping`. Por isso o app
+//! deve pôr o próprio prazo no `shutdown` ao sair, com folga sobre o das frases (um encerramento que
+//! falha é refeito e pode levar mais 10 s); estourado, o áudio já está em disco.
+//!
+//! **Áudio interrompido.** Se a gravação em disco morrer (disco cheio), a sessão avisa, encerra e
+//! termina em `SessionFailed`. Ela continua como `recording` no storage, com o `audio.wav.part`, para
+//! o `recover_on_startup` reparar.
 //!
 //! **Eventos.** Tudo sai pelo [`EventBus`], que nunca espera assinante: um lento perde eventos
 //! (`Lagged`), mas não atrasa a gravação. Quem perder eventos relê a sessão no storage; o estado
-//! atual está sempre em [`SessionHandle::state`].
+//! atual está sempre em [`SessionHandle::state`]. O `SessionCompleted` sai um pouco **antes** de o
+//! ator ficar livre: para iniciar outra sessão, espere `Idle` em [`SessionHandle::watch_state`] ou a
+//! resposta do `StopSession`.
 
 use std::any::Any;
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -38,6 +50,7 @@ use kage_core_bus::{
     StopReason,
 };
 use kage_core_storage::{Bookmark, FinalizedSession, SessionStore};
+use kage_core_stt::RecognizerMonitor;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
@@ -46,16 +59,26 @@ use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
+use crate::config::{parse_locale, Overrides};
 use crate::recording::{
-    self, channels_for, ActiveRecording, ChannelLanguages, Pumped, RecordingOutcome,
-    RecordingRequest, Transcription,
+    self, channels_for, part_path, ActiveRecording, ChannelLanguages, Pumped, RecordError,
+    RecordingOutcome, RecordingRequest, Transcription,
 };
 
 /// Espera padrão pela montagem da transcrição; depois dela, a sessão grava só o áudio.
 pub const DEFAULT_TRANSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Prazo padrão das últimas frases, contado do fim da gravação. Cobre o pior caso normal do
+/// dual-track: uma fala ao vivo sem resposta (10 s de margem do `SequentialRecognizer`) e a do outro
+/// canal, que esperava a vez (até 10 s de fala mais 10 s de margem). Mais que isso é fila atrasada ou
+/// provedor travado.
+pub const DEFAULT_STT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Espera pela saída do reconhecedor da sessão anterior antes de gravar só o áudio. Um saudável sai
+/// em milissegundos.
+const RECOGNIZER_EXIT_GRACE: Duration = Duration::from_secs(1);
 const PUMP_INTERVAL: Duration = Duration::from_millis(100);
-/// Espera pelo fechamento do `audio.wav.part` ao salvar uma sessão que falhou.
-const RESCUE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Espera pelo fechamento do `audio.wav.part` ao salvar uma sessão que falhou. Nos testes há folga:
+/// dezenas deles disputando o disco passam dos 10 s.
+const RESCUE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 
 /// Transcrição montada pelo [`SessionPlan::transcription`].
 pub struct PreparedTranscription {
@@ -76,7 +99,26 @@ pub struct SessionPlan {
     /// `transcription_timeout` gravam só o áudio, com aviso. `None` = só áudio.
     pub transcription: Option<TranscriptionFactory>,
     pub transcription_timeout: Duration,
+    /// Prazo das últimas frases ([`DEFAULT_STT_DRAIN_TIMEOUT`]). Estourado, a sessão termina com as
+    /// que houver, com aviso; enquanto o reconhecedor não sair, as próximas gravam só o áudio.
+    pub stt_drain_timeout: Duration,
     pub warnings: Vec<String>,
+}
+
+/// Idioma da sessão pedido em `language_hint` (o do calendário, ADR-0008): vale para os dois canais
+/// e vence a configuração. Inválido, é ignorado, com o aviso devolvido.
+pub fn language_overrides(hint: Option<&str>) -> (Overrides, Option<String>) {
+    let language = hint.and_then(parse_locale);
+    let warning = (hint.is_some() && language.is_none()).then(|| {
+        "o idioma pedido para a sessão não é BCP-47 (ex.: pt-BR); usando o da configuração"
+            .to_string()
+    });
+    let overrides = Overrides {
+        language: language.clone(),
+        language_remote: language,
+        ..Overrides::default()
+    };
+    (overrides, warning)
 }
 
 /// Monta o [`SessionPlan`] de cada sessão, na thread dela. Deve ser rápido: atrasa o início.
@@ -125,6 +167,8 @@ pub enum SessionError {
     Unsupported(&'static str),
     #[error("a gravação não começou: {0}")]
     StartFailed(String),
+    #[error("a gravação foi cancelada antes de começar")]
+    Canceled,
     #[error("a sessão não pôde ser finalizada: {0}")]
     FinalizeFailed(String),
     #[error("o marcador não foi gravado: {0}")]
@@ -204,11 +248,24 @@ pub fn spawn(
         closing: false,
         last_outcome: None,
         shutdown_waiters: Vec::new(),
+        last_recognizer: Arc::default(),
     };
-    let runtime = new_runtime()?;
+    // O runtime nasce na thread: largá-lo aqui, se ela não abrisse, seria um pânico em contexto async.
+    let (ready_tx, ready) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("kage-session-actor".into())
-        .spawn(move || runtime.block_on(actor.run(requests, commands, messages)))?;
+        .spawn(move || match new_runtime() {
+            Ok(runtime) => {
+                let _ = ready_tx.send(Ok(()));
+                runtime.block_on(actor.run(requests, commands, messages));
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+            }
+        })?;
+    ready
+        .recv()
+        .unwrap_or_else(|_| Err(std::io::Error::other("a thread do ator não iniciou")))?;
     Ok(SessionHandle {
         requests: requests_tx,
         state,
@@ -270,6 +327,8 @@ impl Reply {
 
 /// O que a thread da sessão conta ao ator.
 enum Message {
+    /// O áudio parou de ir para o disco: a sessão está encerrando sozinha.
+    AudioFailed,
     Started {
         started_at: DateTime<Utc>,
         transcribing: bool,
@@ -300,7 +359,12 @@ struct Actor {
     /// Como terminou a sessão finalizada pelo encerramento.
     last_outcome: Option<Outcome>,
     shutdown_waiters: Vec<oneshot::Sender<ShutdownResult>>,
+    last_recognizer: LastRecognizer,
 }
+
+/// O reconhecedor da sessão mais recente. O Apple Speech só aceita uma tarefa por processo: um que
+/// ficou preso faria a sessão seguinte perder falas (erro 301).
+type LastRecognizer = Arc<Mutex<Option<RecognizerMonitor>>>;
 
 impl Actor {
     async fn run(
@@ -447,13 +511,12 @@ impl Actor {
             planner: Arc::clone(&self.planner),
             messages: self.messages_tx.clone(),
             stop: stop_rx,
+            last_recognizer: Arc::clone(&self.last_recognizer),
         };
-        let failed = |e: std::io::Error| SessionError::StartFailed(e.to_string());
-        let runtime = new_runtime().map_err(failed)?;
         std::thread::Builder::new()
             .name("kage-session".into())
-            .spawn(move || run_session(runtime, job))
-            .map_err(failed)?;
+            .spawn(move || run_session(job))
+            .map_err(|e| SessionError::StartFailed(e.to_string()))?;
         Ok(ActiveSession {
             id,
             stop,
@@ -513,6 +576,7 @@ impl Actor {
 
     fn on_message(&mut self, message: Message) {
         match message {
+            Message::AudioFailed => self.request_stop(),
             Message::Started {
                 started_at,
                 transcribing,
@@ -538,7 +602,8 @@ impl Actor {
                 };
                 // Livre antes de responder: quem recebe a resposta já pode iniciar outra.
                 self.state.send_replace(SessionState::Idle);
-                if self.closing {
+                let canceled = matches!(outcome, Err(SessionError::Canceled));
+                if self.closing && !canceled {
                     self.last_outcome = Some(outcome.clone());
                 }
                 match (active.start_reply, &outcome) {
@@ -552,6 +617,10 @@ impl Actor {
                     (_, Ok(_)) => {}
                 }
                 for reply in active.stop_replies {
+                    // Cancelar era o que o `StopSession` queria: no barramento, não é uma falha.
+                    if canceled && matches!(reply, Reply::Bus { .. }) {
+                        continue;
+                    }
                     reply.send(outcome.clone().map(CommandOutput::Stopped), &self.bus);
                 }
             }
@@ -571,10 +640,19 @@ struct SessionJob {
     planner: SessionPlanner,
     messages: mpsc::UnboundedSender<Message>,
     stop: watch::Receiver<bool>,
+    last_recognizer: LastRecognizer,
 }
 
-fn run_session(runtime: Runtime, job: SessionJob) {
+fn run_session(job: SessionJob) {
     let messages = job.messages.clone();
+    let runtime = match new_runtime() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            let error = SessionError::StartFailed(e.to_string());
+            let _ = messages.send(Message::Ended(Err(error)));
+            return;
+        }
+    };
     let result = catch_unwind(AssertUnwindSafe(|| runtime.block_on(session(job))))
         .unwrap_or_else(|p| Err(SessionError::FinalizeFailed(panic_text(p.as_ref()))));
     let _ = messages.send(Message::Ended(result.map(Arc::new)));
@@ -582,7 +660,7 @@ fn run_session(runtime: Runtime, job: SessionJob) {
 }
 
 async fn session(mut job: SessionJob) -> Result<RecordingOutcome, SessionError> {
-    let mut rec = start(&mut job).await?;
+    let (mut rec, stt_drain_timeout) = start(&mut job).await?;
     let _ = job.messages.send(Message::Started {
         started_at: rec.started_at,
         transcribing: rec.is_transcribing(),
@@ -591,6 +669,7 @@ async fn session(mut job: SessionJob) -> Result<RecordingOutcome, SessionError> 
         bus: job.bus.clone(),
         session_id: job.id,
         last_storage_error: None,
+        captions: Vec::new(),
     };
     for warning in std::mem::take(&mut job.warnings) {
         relay.warn(warning);
@@ -598,28 +677,39 @@ async fn session(mut job: SessionJob) -> Result<RecordingOutcome, SessionError> 
 
     let mut tick = tokio::time::interval(PUMP_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut pumping = true;
+    let mut warned_panic = false;
     loop {
         tokio::select! {
             biased;
             () = stop_requested(&mut job.stop) => break,
-            _ = tick.tick(), if pumping => match catch_panic(rec.pump()).await {
-                Ok(pumped) => relay.pumped(&pumped),
-                // O áudio não depende daqui: a gravação segue, e o fim tenta gravar as frases.
-                Err(e) => {
-                    pumping = false;
-                    relay.warn(format!(
-                        "as frases ao vivo pararam ({e}); o áudio continua gravando"
-                    ));
-                }
+            _ = tick.tick() => {}
+        }
+        if let Some(reason) = rec.audio_failure() {
+            relay.warn(format!(
+                "o áudio parou de ser gravado, encerrando a sessão: {reason}"
+            ));
+            let _ = job.messages.send(Message::AudioFailed);
+            break;
+        }
+        match catch_panic(rec.pump()).await {
+            Ok(pumped) => relay.pumped(&pumped),
+            // O áudio não depende daqui, e as frases pendentes são tentadas de novo no próximo tique.
+            Err(e) if !warned_panic => {
+                warned_panic = true;
+                relay.warn(format!(
+                    "falha ao gravar as frases ({e}); o áudio continua gravando, e elas serão \
+                     tentadas de novo"
+                ));
             }
+            Err(_) => {}
         }
     }
-    finish(&job, rec, relay).await
+    finish(&job, rec, relay, stt_drain_timeout).await
 }
 
-/// Monta e inicia a gravação. Um pânico aqui também fecha a sessão no storage.
-async fn start(job: &mut SessionJob) -> Result<ActiveRecording, SessionError> {
+/// Monta e inicia a gravação; devolve também o prazo das últimas frases. Um pânico aqui também
+/// fecha a sessão no storage.
+async fn start(job: &mut SessionJob) -> Result<(ActiveRecording, Duration), SessionError> {
     let mut plan = catch_unwind(AssertUnwindSafe(|| (job.planner)(job.mode, &job.metadata)))
         .unwrap_or_else(|p| Err(panic_text(p.as_ref())))
         .map_err(SessionError::StartFailed)?;
@@ -637,19 +727,32 @@ async fn start(job: &mut SessionJob) -> Result<ActiveRecording, SessionError> {
 
     job.warnings.append(&mut plan.warnings);
     let transcription = match plan.transcription.take() {
-        Some(factory) => match prepare(factory, plan.transcription_timeout, &mut job.stop).await {
-            Ok(prepared) => {
-                job.warnings.extend(prepared.warnings);
-                Some(prepared.transcription)
+        Some(factory) => {
+            let prepared = if previous_recognizer_exited(job).await {
+                prepare(factory, plan.transcription_timeout, &mut job.stop).await
+            } else {
+                Err("o reconhecedor da sessão anterior ainda não terminou".into())
+            };
+            match prepared {
+                Ok(prepared) => {
+                    job.warnings.extend(prepared.warnings);
+                    *last_recognizer(job) = Some(prepared.transcription.recognizer.monitor());
+                    Some(prepared.transcription)
+                }
+                Err(e) => {
+                    job.warnings
+                        .push(format!("transcrição desligada, só o áudio é gravado: {e}"));
+                    None
+                }
             }
-            Err(e) => {
-                job.warnings
-                    .push(format!("transcrição desligada, só o áudio é gravado: {e}"));
-                None
-            }
-        },
+        }
         None => None,
     };
+
+    // Nada foi aberto nem criado ainda: o mic não pode ligar depois de alguém mandar parar.
+    if *job.stop.borrow() || job.stop.has_changed().is_err() {
+        return Err(SessionError::Canceled);
+    }
 
     let mut metadata = job.metadata.clone();
     metadata.language_hint = Some(plan.languages.session_hint(channels_for(job.mode)));
@@ -673,12 +776,34 @@ async fn start(job: &mut SessionJob) -> Result<ActiveRecording, SessionError> {
     ))
     .await;
     match started {
-        Ok(result) => result.map_err(|e| failed(e.to_string())),
+        Ok(Ok(rec)) => Ok((rec, plan.stt_drain_timeout)),
+        Ok(Err(e)) => Err(failed(e.to_string())),
         Err(panic) => {
-            let _ = rescue(job).await;
+            let _ = rescue(job, Utc::now()).await;
             Err(failed(panic))
         }
     }
+}
+
+fn last_recognizer(job: &SessionJob) -> std::sync::MutexGuard<'_, Option<RecognizerMonitor>> {
+    job.last_recognizer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `false` = o reconhecedor da sessão anterior continua preso no provedor.
+async fn previous_recognizer_exited(job: &SessionJob) -> bool {
+    let Some(monitor) = last_recognizer(job).clone() else {
+        return true;
+    };
+    let deadline = tokio::time::Instant::now() + RECOGNIZER_EXIT_GRACE;
+    while monitor.is_running() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
 }
 
 /// Roda a montagem da transcrição numa thread própria. Quem demora demais é largado: a thread
@@ -713,19 +838,20 @@ async fn finish(
     job: &SessionJob,
     rec: ActiveRecording,
     mut relay: Relay,
+    stt_drain_timeout: Duration,
 ) -> Result<RecordingOutcome, SessionError> {
     let ended_at = Utc::now();
-    let cause = match catch_panic(rec.stop(|p| relay.pumped(p))).await {
-        Ok(Ok(outcome)) => {
-            for warning in &outcome.warnings {
-                relay.warn(warning.clone());
-            }
-            return Ok(outcome);
+    let stopping = rec.stop_within(Some(stt_drain_timeout), |p| relay.pumped(p));
+    let cause = match catch_panic(stopping).await {
+        Ok(Ok(outcome)) => return Ok(outcome),
+        // Só o `recover_on_startup` repara o `.part`.
+        Ok(Err(e @ RecordError::AudioIncomplete { .. })) => {
+            return Err(SessionError::FinalizeFailed(e.to_string()));
         }
         Ok(Err(e)) => e.to_string(),
         Err(panic) => panic,
     };
-    let finalized = rescue(job)
+    let finalized = rescue(job, ended_at)
         .await
         .map_err(|e| SessionError::FinalizeFailed(format!("{cause}; {e}")))?;
     let warning = format!("o encerramento falhou e foi refeito: {cause}");
@@ -752,7 +878,7 @@ async fn finish(
 
 /// Finaliza no storage uma sessão cujo caminho normal falhou. Com o `audio.wav.part` ainda aberto,
 /// não mexe nela: finalizada assim, o `recover_on_startup` não a trataria mais como interrompida.
-async fn rescue(job: &SessionJob) -> Result<FinalizedSession, String> {
+async fn rescue(job: &SessionJob, ended_at: DateTime<Utc>) -> Result<FinalizedSession, String> {
     let summary = job
         .store
         .find_sessions_by_id_prefix(&job.id.to_string(), 1)
@@ -761,7 +887,7 @@ async fn rescue(job: &SessionJob) -> Result<FinalizedSession, String> {
         .into_iter()
         .next()
         .ok_or("a sessão não chegou a ser criada")?;
-    let part = summary.dir_path.join("audio.wav.part");
+    let part = part_path(&summary.dir_path);
     let deadline = tokio::time::Instant::now() + RESCUE_TIMEOUT;
     while part.exists() {
         if tokio::time::Instant::now() >= deadline {
@@ -773,7 +899,7 @@ async fn rescue(job: &SessionJob) -> Result<FinalizedSession, String> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     job.store
-        .finalize_session(job.id, Utc::now())
+        .finalize_session(job.id, ended_at)
         .await
         .map_err(|e| {
             format!(
@@ -789,6 +915,8 @@ struct Relay {
     session_id: SessionId,
     /// O índice é tentado a cada `pump`: o mesmo erro sai uma vez só.
     last_storage_error: Option<String>,
+    /// Canais com uma legenda na tela.
+    captions: Vec<AudioChannelSource>,
 }
 
 impl Relay {
@@ -804,13 +932,29 @@ impl Relay {
             // Só a legenda mais nova; e nenhuma se a frase final já saiu, ou ela ficaria na tela.
             let finished = pumped.segments.iter().any(|s| s.channel == channel);
             let last = pumped.partials.iter().rev().find(|(c, _)| *c == channel);
-            if let (false, Some((_, text))) = (finished, last) {
-                self.bus.publish(CoreEvent::TranscriptPartial {
-                    session_id: self.session_id,
-                    channel,
-                    text: text.clone(),
-                });
-            }
+            let text = if finished {
+                self.captions.retain(|c| *c != channel);
+                continue;
+            } else if pumped.ended_without_text.contains(&channel) {
+                // Apaga a legenda, se houver uma.
+                if !self.captions.contains(&channel) {
+                    continue;
+                }
+                self.captions.retain(|c| *c != channel);
+                String::new()
+            } else if let Some((_, text)) = last {
+                if !self.captions.contains(&channel) {
+                    self.captions.push(channel);
+                }
+                text.clone()
+            } else {
+                continue;
+            };
+            self.bus.publish(CoreEvent::TranscriptPartial {
+                session_id: self.session_id,
+                channel,
+                text,
+            });
         }
         for (channel, error) in &pumped.provider_errors {
             self.warn(format!("transcrição ({}): {error}", channel.as_str()));
@@ -901,12 +1045,13 @@ mod tests {
         SessionSummary, SqliteSessionStore, StorageError, WorkspacePaths,
     };
     use kage_core_stt::{SequentialRecognizer, StreamingSttSession, SttStreamEvent};
-    use kage_core_vad::VadConfig;
+    use kage_core_vad::{VadConfig, VadSpeechChunk};
     use tokio::sync::broadcast;
 
     use super::*;
 
-    const LIMIT: Duration = Duration::from_secs(20);
+    /// Folga para a máquina carregada; nenhum teste chega perto disso quando passa.
+    const LIMIT: Duration = Duration::from_secs(120);
 
     // === Peças falsas ===
 
@@ -915,6 +1060,8 @@ mod tests {
         inner: SqliteSessionStore,
         append_panics: AtomicBool,
         finalize_failures: AtomicU32,
+        /// Quem segura esta trava faz os marcadores esperarem.
+        bookmark_gate: tokio::sync::Mutex<()>,
     }
 
     #[async_trait::async_trait]
@@ -1012,6 +1159,7 @@ mod tests {
             timestamp_ms: u64,
             label: Option<String>,
         ) -> Result<Bookmark, StorageError> {
+            let _open = self.bookmark_gate.lock().await;
             self.inner
                 .add_bookmark(session_id, timestamp_ms, label)
                 .await
@@ -1037,7 +1185,7 @@ mod tests {
     struct Misbehaving {
         mic: MockAudioBackend,
         on_start: Box<dyn FnMut() -> Result<(), AudioError> + Send>,
-        panic_on_stop: bool,
+        on_stop: Box<dyn FnMut() -> Result<(), AudioError> + Send>,
     }
 
     impl Misbehaving {
@@ -1045,7 +1193,14 @@ mod tests {
             Self {
                 mic: mic(),
                 on_start: Box::new(f),
-                panic_on_stop: false,
+                on_stop: Box::new(|| Ok(())),
+            }
+        }
+
+        fn on_stop(f: impl FnMut() -> Result<(), AudioError> + Send + 'static) -> Self {
+            Self {
+                on_stop: Box::new(f),
+                ..Self::on_start(|| Ok(()))
             }
         }
     }
@@ -1060,7 +1215,58 @@ mod tests {
         }
         fn stop(&mut self) -> Result<(), AudioError> {
             self.mic.stop()?;
-            assert!(!self.panic_on_stop, "o backend quebrou ao parar");
+            (self.on_stop)()
+        }
+    }
+
+    /// O que o [`Held`] recebeu. O áudio só acaba quando o teste chama `release`.
+    #[derive(Default)]
+    struct Capture {
+        config: Mutex<Option<CaptureConfig>>,
+        sinks: Mutex<Option<CaptureSinks>>,
+    }
+
+    impl Capture {
+        fn release(&self) {
+            drop(self.sinks.lock().unwrap().take());
+        }
+    }
+
+    /// Backend que entrega 10 ms por canal e deixa as pontas do áudio com o teste.
+    struct Held {
+        capture: Arc<Capture>,
+        on_stop: Box<dyn FnMut() + Send>,
+    }
+
+    impl Held {
+        fn new(on_stop: impl FnMut() + Send + 'static) -> (Arc<Capture>, Self) {
+            let capture = Arc::new(Capture::default());
+            let backend = Self {
+                capture: Arc::clone(&capture),
+                on_stop: Box::new(on_stop),
+            };
+            (capture, backend)
+        }
+    }
+
+    impl AudioCaptureBackend for Held {
+        fn backend_name(&self) -> &'static str {
+            "held"
+        }
+        fn start(
+            &mut self,
+            config: &CaptureConfig,
+            mut sinks: CaptureSinks,
+        ) -> Result<(), AudioError> {
+            for lane in [&mut sinks.mic, &mut sinks.system].into_iter().flatten() {
+                lane.push_interleaved(48_000, 1, &[0.5; 480], 0);
+            }
+            *self.capture.config.lock().unwrap() = Some(config.clone());
+            *self.capture.sinks.lock().unwrap() = Some(sinks);
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), AudioError> {
+            (self.on_stop)();
             Ok(())
         }
     }
@@ -1083,19 +1289,61 @@ mod tests {
         }
     }
 
+    /// Sessão de STT cujo encerramento só termina quando o teste larga o `Sender`.
+    struct StuckStt(Receiver<()>);
+
+    impl Drop for StuckStt {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+
+    impl StreamingSttSession for StuckStt {
+        fn provider_id(&self) -> &'static str {
+            "stuck"
+        }
+        fn begin_utterance(&mut self, _: u64, _: u64) -> Result<(), ProviderFailure> {
+            Ok(())
+        }
+        fn push_audio(&mut self, _: &[f32]) -> Result<(), ProviderFailure> {
+            Ok(())
+        }
+        fn end_utterance(&mut self) -> Result<(), ProviderFailure> {
+            Ok(())
+        }
+    }
+
     /// Transcrição cujos eventos saem do `Sender` devolvido.
     fn transcription() -> (Sender<SttStreamEvent>, TranscriptionFactory) {
+        transcription_with(HashMap::<_, NoStt>::new(), 0)
+    }
+
+    /// Como [`transcription`], com estas sessões e `backlog` falas já na fila do mic.
+    fn transcription_with<S: StreamingSttSession + 'static>(
+        sessions: HashMap<AudioChannelSource, S>,
+        backlog: u64,
+    ) -> (Sender<SttStreamEvent>, TranscriptionFactory) {
         let (tx, events) = channel();
+        // Vivo até o fim do processo: o provedor não fechou, só não responde.
+        let (results_tx, results) = channel();
+        std::mem::forget(results_tx);
         let factory: TranscriptionFactory = Box::new(move || {
-            let (_, results) = channel();
             let (output, _) = channel();
+            let recognizer = SequentialRecognizer::spawn(sessions, results, output);
+            for i in 0..backlog {
+                recognizer.submit(VadSpeechChunk {
+                    session_id: Uuid::nil(),
+                    channel: AudioChannelSource::LocalMic,
+                    start_ms: i * 200,
+                    end_ms: i * 200 + 100,
+                    sample_rate_hz: 16_000,
+                    samples_16khz_mono: vec![0.1; 1_600],
+                    max_speech_probability: 0.9,
+                });
+            }
             Ok(PreparedTranscription {
                 transcription: Transcription {
-                    recognizer: SequentialRecognizer::spawn(
-                        HashMap::<AudioChannelSource, NoStt>::new(),
-                        results,
-                        output,
-                    ),
+                    recognizer,
                     events,
                     vad: VadConfig::meeting_default(),
                     detectors: Vec::new(),
@@ -1130,6 +1378,7 @@ mod tests {
             languages: ChannelLanguages::uniform("pt-BR"),
             transcription,
             transcription_timeout: LIMIT,
+            stt_drain_timeout: LIMIT,
             warnings: Vec::new(),
         }
     }
@@ -1160,9 +1409,12 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let paths = WorkspacePaths::from_root(RuntimeMode::Portable, root.path().into());
             let store = Arc::new(TestStore {
-                inner: SqliteSessionStore::open(paths).unwrap(),
+                inner: SqliteSessionStore::open(paths)
+                    .unwrap()
+                    .with_active_part_grace(Duration::ZERO),
                 append_panics: AtomicBool::new(false),
                 finalize_failures: AtomicU32::new(0),
+                bookmark_gate: tokio::sync::Mutex::new(()),
             });
             let events = bus.subscribe();
             let (commands, rx) = CommandBus::channel(8);
@@ -1199,6 +1451,30 @@ mod tests {
             })
             .await
             .expect("o evento não chegou")
+        }
+
+        /// Todos os eventos até o primeiro que `last` aceite, inclusive.
+        async fn events_until(&mut self, last: impl Fn(&CoreEvent) -> bool) -> Vec<CoreEvent> {
+            let mut seen = Vec::new();
+            self.event(|e| {
+                seen.push(e.clone());
+                last(e).then_some(())
+            })
+            .await;
+            seen
+        }
+
+        async fn partial(&mut self) -> String {
+            self.event(|e| match e {
+                CoreEvent::TranscriptPartial { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .await
+        }
+
+        async fn session_dir(&self, id: SessionId) -> std::path::PathBuf {
+            let detail = self.store.get_session_detail(id).await.unwrap();
+            detail.session_dir
         }
 
         async fn warning(&mut self, part: &str) -> String {
@@ -1320,13 +1596,7 @@ mod tests {
         fx.warning("aviso da montagem").await;
 
         stt.send(phrase("bom d", false)).unwrap();
-        let partial = fx
-            .event(|e| match e {
-                CoreEvent::TranscriptPartial { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .await;
-        assert_eq!(partial, "bom d");
+        assert_eq!(fx.partial().await, "bom d");
         stt.send(phrase("bom dia", true)).unwrap();
         let segment = fx
             .event(|e| match e {
@@ -1487,7 +1757,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_during_the_start_is_kept_and_the_state_stays_available() {
-        let (entered, open, backend) = gated_start();
+        let (entered, open, mut backend) = gated_start();
+        let (let_stop, gate) = channel::<()>();
+        backend.on_stop = Box::new(move || {
+            let _ = gate.recv();
+            Ok(())
+        });
         let fx = Fixture::new(plans(vec![plan(backend, None)]));
         let handle = fx.handle();
         let starting = tokio::spawn({
@@ -1514,6 +1789,9 @@ mod tests {
             starting.await.unwrap(),
             Ok(CommandOutput::Started(started)) if started == id
         ));
+        // O `Started` atrasado não desfaz o `Stopping`.
+        assert_eq!(handle.state(), SessionState::Stopping { session_id: id });
+        drop(let_stop);
         assert_eq!(stopping.await.unwrap().finalized.session_id, id);
         assert_eq!(handle.state(), SessionState::Idle);
     }
@@ -1569,10 +1847,7 @@ mod tests {
         let fx = Fixture::new(plans(vec![]));
         let handle = fx.handle();
         let id = fx.start().await;
-        // Outro processo segurando a trava dos marcadores.
-        let lock = std::fs::File::create(fx.store.inner.paths().system_dir.join("bookmarks.lock"))
-            .unwrap();
-        lock.lock().unwrap();
+        let lock = fx.store.bookmark_gate.lock().await;
 
         let waiting = tokio::spawn({
             let handle = handle.clone();
@@ -1632,13 +1907,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_does_not_wait_for_a_hanging_transcription() {
+    async fn a_stop_while_preparing_cancels_without_opening_the_capture() {
         let (_never, forever) = channel::<()>();
         let hanging: TranscriptionFactory = Box::new(move || {
             let _ = forever.recv();
             Err("tarde demais".into())
         });
-        let mut slow = plan(mic(), Some(hanging));
+        let opened = Arc::new(AtomicBool::new(false));
+        let backend = Misbehaving::on_start({
+            let opened = Arc::clone(&opened);
+            move || {
+                opened.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        let mut slow = plan(backend, Some(hanging));
         slow.transcription_timeout = Duration::from_secs(3_600);
         let fx = Fixture::new(plans(vec![slow]));
         let handle = fx.handle();
@@ -1647,11 +1930,13 @@ mod tests {
             async move { execute(&handle, start_command()).await }
         });
         wait_state(&handle, |s| matches!(s, SessionState::Starting { .. })).await;
-        tokio::time::timeout(LIMIT, handle.shutdown())
+        let ended = tokio::time::timeout(LIMIT, handle.shutdown())
             .await
-            .expect("o encerramento ficou preso na transcrição")
-            .unwrap();
-        assert!(starting.await.unwrap().is_ok());
+            .expect("o encerramento ficou preso na transcrição");
+        assert!(ended.unwrap().is_none());
+        assert_eq!(starting.await.unwrap().unwrap_err(), SessionError::Canceled);
+        assert!(!opened.load(Ordering::SeqCst), "o mic foi aberto");
+        assert!(fx.store.list_sessions(10, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1665,9 +1950,28 @@ mod tests {
         fx.warning("o áudio continua gravando").await;
         assert!(matches!(handle.state(), SessionState::Recording { .. }));
 
-        // O índice voltou: o fim grava a frase que tinha ficado para trás.
+        // Vários tiques depois, o aviso continua sendo um só.
+        tokio::time::sleep(PUMP_INTERVAL * 5).await;
+        while let Ok(event) = fx.events.try_recv() {
+            assert!(
+                !matches!(event, CoreEvent::SessionWarning { .. }),
+                "{event:?}"
+            );
+        }
+
+        // O índice voltou: a frase que tinha ficado para trás sai ainda durante a gravação.
         fx.store.append_panics.store(false, Ordering::SeqCst);
         stt.send(phrase("segunda", true)).unwrap();
+        for text in ["primeira", "segunda"] {
+            let saved = fx
+                .event(|e| match e {
+                    CoreEvent::TranscriptSegmentReady { segment } => Some(segment.text.clone()),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(saved, text);
+        }
+        assert!(matches!(handle.state(), SessionState::Recording { .. }));
         let outcome = stopped(&handle, id).await;
         assert_eq!(outcome.segments_saved, 2);
         fx.assert_saved(id).await;
@@ -1676,8 +1980,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_ending_is_retried_with_the_audio_on_disk() {
         // 1ª sessão: o índice falha uma vez. 2ª: pânico ao parar o backend. 3ª: pânico no `pump`.
-        let mut panics_on_stop = Misbehaving::on_start(|| Ok(()));
-        panics_on_stop.panic_on_stop = true;
+        let panics_on_stop = Misbehaving::on_stop(|| panic!("o backend quebrou ao parar"));
         let (stt, factory) = transcription();
         let mut fx = Fixture::new(plans(vec![
             plan(mic(), None),
@@ -1866,5 +2169,327 @@ mod tests {
         let error = execute(&handle, again).await.unwrap_err();
         assert!(error.to_string().contains("já existe"), "{error}");
         fx.assert_saved(id).await;
+    }
+
+    /// Roda um passo que bloqueia fora do runtime do teste.
+    async fn wait_for(signal: Receiver<()>) {
+        tokio::task::spawn_blocking(move || signal.recv_timeout(LIMIT).unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dead_recording_ends_the_session_and_is_left_for_recovery() {
+        // A ingestão morre no meio da gravação ou só ao fechar o arquivo.
+        for dies_while_recording in [true, false] {
+            let (capture, backend) = Held::new(|| {});
+            let mut fx = Fixture::new(plans(vec![plan(backend, None)]));
+            let handle = fx.handle();
+            let id = fx.start().await;
+            let dir = fx.session_dir(id).await;
+            // Um diretório no lugar do `audio.wav`: a ingestão não consegue fechar o arquivo.
+            std::fs::create_dir(dir.join("audio.wav")).unwrap();
+
+            if dies_while_recording {
+                // Ninguém manda parar: a sessão percebe sozinha.
+                capture.release();
+            } else {
+                let error = execute(&handle, stop(id)).await.unwrap_err();
+                assert!(
+                    matches!(&error, SessionError::FinalizeFailed(e) if e.contains("audio.wav.part")),
+                    "{error}"
+                );
+            }
+            let events = fx
+                .events_until(|e| matches!(e, CoreEvent::SessionFailed { .. }))
+                .await;
+            let warned = events.iter().any(|e| {
+                matches!(e, CoreEvent::SessionWarning { message, .. }
+                    if message.contains("o áudio parou de ser gravado"))
+            });
+            assert_eq!(warned, dies_while_recording, "{events:?}");
+            wait_state(&handle, |s| *s == SessionState::Idle).await;
+            while let Ok(event) = fx.events.try_recv() {
+                assert!(!matches!(event, CoreEvent::SessionCompleted { .. }));
+            }
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, CoreEvent::SessionCompleted { .. })));
+
+            let detail = fx.store.get_session_detail(id).await.unwrap();
+            assert_eq!(detail.metadata.status, SessionStatus::Recording);
+            assert!(dir.join("audio.wav.part").exists());
+
+            // O ator segue livre, e o próximo início do app recupera o áudio.
+            std::fs::remove_dir(dir.join("audio.wav")).unwrap();
+            let report = fx.store.recover_on_startup().await.unwrap();
+            assert_eq!(report.audio_headers_repaired, 1);
+            let detail = fx.store.get_session_detail(id).await.unwrap();
+            assert!(detail.audio_path.is_some());
+            let next = fx.start().await;
+            stopped(&handle, next).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stuck_recognizer_ends_by_the_deadline_and_the_next_session_is_audio_only() {
+        let (release, gate) = channel();
+        let stuck = HashMap::from([(AudioChannelSource::LocalMic, StuckStt(gate))]);
+        let (stt, factory) = transcription_with(stuck, 0);
+        let mut first = plan(mic(), Some(factory));
+        first.stt_drain_timeout = Duration::from_millis(200);
+        let mut fx = Fixture::new(plans(vec![
+            first,
+            plan(mic(), Some(transcription().1)),
+            plan(mic(), Some(transcription().1)),
+        ]));
+        let handle = fx.handle();
+        let id = fx.start().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stt.send(phrase("dita antes", true)).unwrap();
+
+        let outcome = stopped(&handle, id).await;
+        assert_eq!(outcome.segments_saved, 1);
+        assert!(outcome.stt.is_none());
+        assert_eq!(handle.state(), SessionState::Idle);
+        let events = fx
+            .events_until(|e| matches!(e, CoreEvent::SessionCompleted { .. }))
+            .await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CoreEvent::SessionWarning { message, .. }
+                    if message.contains("a transcrição não terminou"))),
+            "{events:?}"
+        );
+        fx.assert_saved(id).await;
+
+        let transcribing = |state: SessionState| match state {
+            SessionState::Recording { transcribing, .. } => transcribing,
+            other => panic!("{other:?}"),
+        };
+        let second = fx.start().await;
+        assert!(!transcribing(handle.state()));
+        fx.warning("sessão anterior").await;
+        stopped(&handle, second).await;
+
+        // O reconhecedor saiu: a transcrição volta.
+        drop(release);
+        let third = fx.start().await;
+        assert!(transcribing(handle.state()));
+        stopped(&handle, third).await;
+    }
+
+    /// Um provedor saudável, mas com a fila atrasada, desiste dela e fica livre para a próxima.
+    #[tokio::test]
+    async fn a_backlog_is_dropped_at_the_deadline() {
+        let silent = HashMap::from([(AudioChannelSource::LocalMic, NoStt)]);
+        let (_stt, factory) = transcription_with(silent, 50);
+        let mut late = plan(mic(), Some(factory));
+        late.stt_drain_timeout = Duration::from_millis(200);
+        let mut fx = Fixture::new(plans(vec![late, plan(mic(), Some(transcription().1))]));
+        let handle = fx.handle();
+        let id = fx.start().await;
+        stopped(&handle, id).await;
+        fx.warning("a transcrição não terminou").await;
+
+        let next = fx.start().await;
+        assert!(matches!(
+            handle.state(),
+            SessionState::Recording {
+                transcribing: true,
+                ..
+            }
+        ));
+        stopped(&handle, next).await;
+    }
+
+    #[tokio::test]
+    async fn the_rescue_waits_for_the_audio_and_keeps_the_original_end() {
+        let (entered_tx, entered) = channel();
+        let (capture, backend) = Held::new(move || {
+            let _ = entered_tx.send(());
+            panic!("o backend quebrou ao parar");
+        });
+        let fx = Fixture::new(plans(vec![plan(backend, None)]));
+        let handle = fx.handle();
+        let id = fx.start().await;
+        let stopping = tokio::spawn({
+            let handle = handle.clone();
+            async move { stopped(&handle, id).await }
+        });
+        wait_for(entered).await;
+        // O `.part` continua aberto por mais um tempo.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let released_at = Utc::now();
+        capture.release();
+
+        let outcome = stopping.await.unwrap();
+        assert!(outcome.warnings[0].contains("foi refeito"), "{outcome:?}");
+        fx.assert_saved(id).await;
+        assert!(outcome.ended_at < released_at);
+        let detail = fx.store.get_session_detail(id).await.unwrap();
+        assert!(detail.metadata.ended_at.unwrap() < released_at);
+    }
+
+    #[tokio::test]
+    async fn the_command_decides_the_mode_and_the_processes() {
+        for wanted in [CaptureMode::MicOnly, CaptureMode::MeetingDualTrack] {
+            let (capture, backend) = Held::new(|| {});
+            let mut prepared = plan(backend, None);
+            prepared.languages = ChannelLanguages {
+                mic: "en-US".into(),
+                remote: "ja-JP".into(),
+            };
+            let prepared = Mutex::new(Some(prepared));
+            let asked = Arc::new(Mutex::new(None));
+            let planner: SessionPlanner = Arc::new({
+                let asked = Arc::clone(&asked);
+                move |mode, _| {
+                    *asked.lock().unwrap() = Some(mode);
+                    Ok(prepared.lock().unwrap().take().unwrap())
+                }
+            });
+            let fx = Fixture::new(planner);
+            let mut command = start_command();
+            if let CoreCommand::StartSession {
+                mode,
+                target_process_pids,
+                ..
+            } = &mut command
+            {
+                *mode = wanted;
+                target_process_pids.push(4_242);
+            }
+            let CommandOutput::Started(id) = execute(&fx.handle(), command).await.unwrap() else {
+                panic!("esperava o início");
+            };
+
+            assert_eq!(*asked.lock().unwrap(), Some(wanted));
+            let config = capture.config.lock().unwrap().clone().unwrap();
+            assert_eq!(config.mode, wanted);
+            assert_eq!(config.target_process_pids, [4_242]);
+            let dual = wanted == CaptureMode::MeetingDualTrack;
+            assert_eq!(
+                capture
+                    .sinks
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .system
+                    .is_some(),
+                dual
+            );
+            stopped(&fx.handle(), id).await;
+            let detail = fx.store.get_session_detail(id).await.unwrap();
+            assert_eq!(detail.metadata.capture_mode, wanted);
+            assert_eq!(detail.metadata.language_hint.as_deref(), Some("en-US"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closing_actor_refuses_new_sessions_and_reports_a_failed_ending() {
+        let (let_stop, gate) = channel::<()>();
+        let backend = Misbehaving::on_stop(move || {
+            let _ = gate.recv();
+            Ok(())
+        });
+        let fx = Fixture::new(plans(vec![plan(backend, None)]));
+        let handle = fx.handle();
+        fx.start().await;
+        fx.store.finalize_failures.store(u32::MAX, Ordering::SeqCst);
+        let closing = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.shutdown().await }
+        });
+        wait_state(&handle, |s| matches!(s, SessionState::Stopping { .. })).await;
+        let refused = execute(&handle, start_command()).await;
+        assert_eq!(refused.unwrap_err(), SessionError::Closed);
+
+        drop(let_stop);
+        let error = closing.await.unwrap().unwrap_err();
+        assert!(matches!(error, SessionError::FinalizeFailed(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn warnings_from_the_ending_come_before_the_completed_event() {
+        let backend = Misbehaving::on_stop(|| {
+            Err(AudioError::PermissionOrSilence(
+                "o dispositivo sumiu".into(),
+            ))
+        });
+        let mut fx = Fixture::new(plans(vec![plan(backend, None)]));
+        let id = fx.start().await;
+        stopped(&fx.handle(), id).await;
+        let events = fx
+            .events_until(|e| matches!(e, CoreEvent::SessionCompleted { .. }))
+            .await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CoreEvent::SessionWarning { message, .. }
+                    if message.contains("o dispositivo sumiu"))),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_phrase_that_ends_without_text_clears_its_caption() {
+        let (stt, factory) = transcription();
+        let mut fx = Fixture::new(plans(vec![plan(mic(), Some(factory))]));
+        let id = fx.start().await;
+        fx.warning("aviso da montagem").await;
+
+        // Sem legenda na tela, só o aviso.
+        stt.send(phrase("[erro 301: ocupado]", true)).unwrap();
+        let events = fx
+            .events_until(|e| matches!(e, CoreEvent::SessionWarning { .. }))
+            .await;
+        assert!(
+            matches!(events.last(), Some(CoreEvent::SessionWarning { message, .. })
+                if message.contains("[erro 301: ocupado]")),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, CoreEvent::TranscriptPartial { .. })),
+            "{events:?}"
+        );
+
+        for ending in ["[erro 1110: sem fala]", ""] {
+            stt.send(phrase("bom d", false)).unwrap();
+            assert_eq!(fx.partial().await, "bom d");
+            stt.send(phrase(ending, true)).unwrap();
+            assert_eq!(fx.partial().await, "", "{ending}");
+        }
+        stopped(&fx.handle(), id).await;
+    }
+
+    #[test]
+    fn the_session_language_wins_on_both_channels() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("config.toml");
+        let content = "[recording]\nlanguage = \"en-US\"\nlanguage_remote = \"ja-JP\"\n";
+        std::fs::write(&file, content).unwrap();
+        let paths = WorkspacePaths::from_root(RuntimeMode::Portable, root.path().into());
+        let configured = ChannelLanguages {
+            mic: "en-US".into(),
+            remote: "ja-JP".into(),
+        };
+        for (hint, expected, warns) in [
+            (Some(" fr-FR "), ChannelLanguages::uniform("fr-FR"), false),
+            (Some("português do Brasil"), configured.clone(), true),
+            (None, configured, false),
+        ] {
+            let (overrides, warning) = language_overrides(hint);
+            let config =
+                crate::config::load_with(&paths, Some(file.clone()), &|_| None, &overrides);
+            assert_eq!(config.languages(), expected, "{hint:?}");
+            assert_eq!(warning.is_some(), warns, "{hint:?}");
+            // O aviso não repete o valor recebido.
+            assert!(!warning.unwrap_or_default().contains("português"));
+        }
     }
 }
