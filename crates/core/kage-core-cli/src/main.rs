@@ -230,8 +230,10 @@ pub struct RecordArgs {
     /// Captura o áudio só destes processos (repetível). Padrão: todo o áudio do sistema.
     #[arg(long = "pid", value_name = "PID")]
     pub pids: Vec<u32>,
-    /// Microfone: `auto` (evita Bluetooth/virtuais), `default` (padrão do sistema) ou o UID.
-    #[arg(long, default_value = "auto", value_name = "auto|default|UID")]
+    /// Microfone: `default` (segue a entrada padrão do sistema, mesmo se ela mudar durante a
+    /// gravação; o mic de um fone Bluetooth põe o fone em modo chamada), `auto` (evita
+    /// Bluetooth/virtuais) ou o UID.
+    #[arg(long, default_value = "default", value_name = "default|auto|UID")]
     pub mic: MicDeviceSelection,
     /// Idioma do mic, "Você" (Apple Speech on-device).
     #[arg(long, default_value = "pt-BR")]
@@ -730,6 +732,20 @@ mod tests {
             Command::Transcribe { args, .. } => args,
             _ => unreachable!("subcomando transcribe"),
         }
+    }
+
+    #[test]
+    fn record_mic_follows_the_system_default_unless_told_otherwise() {
+        assert_eq!(record(&[]).mic, MicDeviceSelection::SystemDefault);
+        assert_eq!(
+            record(&["--mic", "default"]).mic,
+            MicDeviceSelection::SystemDefault
+        );
+        assert_eq!(record(&["--mic", "auto"]).mic, MicDeviceSelection::Auto);
+        assert_eq!(
+            record(&["--mic", "BuiltInMicrophoneDevice"]).mic,
+            MicDeviceSelection::Uid("BuiltInMicrophoneDevice".into())
+        );
     }
 
     #[test]

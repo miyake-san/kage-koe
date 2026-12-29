@@ -8,7 +8,14 @@
 
 ---
 
-## Estado atual (2026-12-21)
+## Estado atual (2026-12-28)
+
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md): lotes 10 a 13 (T43–T51). O mantenedor aprovou o **lote 10** e decidiu o **HUD nativo em Swift** (2026-12-28).
+- **Testes de hardware cansam o mantenedor:** junte o que faltar no aceite final do app (T51) e só peça uma rodada antes disso se ela bloquear o trabalho.
+- **Lote 9 integrado** (T40–T42) e validado em hardware em 2026-12-28 (T41 só em áudio gravado); pendências na seção "Lote 9" de [`tarefas.md`](docs/handoff/tarefas.md):
+  - **T40:** o `record` segue a entrada padrão do macOS (`--mic default`), reabre o mic na troca e cai em outro com aviso.
+  - **T41:** o VAD de energia não aprende fala contínua como ruído. Música e vozes ao fundo contam como fala.
+  - **T42:** 10 s de zeros depois de som geram um aviso neutro.
 
 - **Lote 8 integrado** (2026-12-21), checagens verdes na árvore final; detalhes na seção "Lote 8" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T35:** `serde_yml`/`libyml` (Dependabot #1 e #2) trocados por `serde-saphyr =3.1.0`, com teto e orçamento contra YAML hostil. Alertas do `zip` (#3–#12) dispensados (rota D).
@@ -52,7 +59,7 @@
   - **T13** — emissor Typst + DOCX com texto sempre escapado (revisor: sem fuga; 4 ajustes) e o binário **`kage convert`** (`apps/cli`). Benchmark do PDF: mediana 20,6 ms.
   - **T20 ⏳** — CI (`.github/workflows/ci.yml`, jobs linux e macOS) e 3 diagramas Mermaid; o CI só roda depois do push.
 
-- **Branch:** `miyake-san/chore-rust-workspace-setup` · **último commit de código:** `a9b5d24` (T31) · **`origin`:** `d84c5bf` (docs, 2026-12-18); lote 7 no `origin` (`1abb4c1`, 2026-12-21). A `main` do `origin` tem o merge do PR #1 (`6f5082a`, árvore igual à `2db8258`). Push só com nova aprovação explícita.
+- **Branch:** `miyake-san/onda2-lote9` (local, criada da `origin/main` em 2026-12-24). A `main` tem os lotes 6 a 8 pelo merge do PR #3 (`36a0ba0`); a branch `miyake-san/chore-rust-workspace-setup` foi apagada no `origin`. O passo 0 dos subagentes passa a usar `miyake-san/onda2-lote9`. Push só com nova aprovação explícita.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
   - **T04 motor PDF Typst** — `kage-mod-converter/src/pdf/`: `KageTypstWorld` com FS virtual em memória (sem disco real, sem rede), fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1) embutidas, `render_pdf` determinístico, `typst =0.15.1`. Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms. Sandbox auditada por revisor: 37 documentos hostis, nenhum escapa. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de 65.535 `FileId`, cache do `comemo`): rodar em worker com timeout (T21).
   - **T08 scheduler** — `kage-mod-scheduler`: cron (croner + chrono-tz, DST testado), catch-up coalescido, lock `fs2`, plano incremental por SHA-256 (`ArtifactHashStore` em memória), destino `LocalFolder` atômico com nomes sanitizados. Sem loop nem SQLite.
@@ -68,8 +75,8 @@
   - **T05 router** — `RoutedProvider` + `ResilientRouter::execute` (retry/backoff+jitter, `Retry-After`, failover), `AirGappedLocalOnly` estrutural, `DurableJobQueue` + `InMemoryJobQueue`, `select_streaming`.
   - **T12 RFC 08 — Workflows** — `docs/rfcs/08-workflows.md` (gatilhos + passos encadeados via `pipeline_jobs`), lida pela T08 (lote 3).
 - **Marco 0, fatia 4, quase pronta.** (O que já estava validado em hardware: captura dual-track à prova de crash → FLAC, Silero v5, Apple Speech ao vivo 14/14, `record`/`doctor`, `transcribe`, `models download`, Keychain.)
-- **O que falta para fechar o Marco 0** (critérios em [DoD §5](docs/handoff/definition-of-done.md#5-dod-do-marco-0-status)): **só a troca de saída de áudio durante a captura** (§4.0, em hardware, feita pelo mantenedor). `transcribe`, `models` e a busca < 1 ms já estão ✅.
-- **Marco 2 e 3:** blocos de base prontos (ver [handoff §1](docs/handoff/marcos-0-4.md)). A **onda 2** (T13–T22) tem os critérios ainda por detalhar e a divisão em lotes aguarda a aprovação do mantenedor (em [`tarefas.md`](docs/handoff/tarefas.md), "Próximo").
+- **Marco 0 fechado em 2026-12-24** (critérios em [DoD §5](docs/handoff/definition-of-done.md#5-dod-do-marco-0-status)): o último item, a troca de saída durante a captura (§4.0), passou na sessão `5680cb95`.
+- **Marco 2 e 3:** blocos de base prontos (ver [handoff §1](docs/handoff/marcos-0-4.md)). O que falta neles vem depois do app.
 
 ## Por onde começar
 
@@ -83,11 +90,13 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 8 integrado e consolidado (âncora: tag `onda2-lote8-base` = `f0c3630`). Nenhum lote 9 planejado. |
+| (nenhuma) | | | Lote 9 integrado e consolidado (âncora: tag `onda2-lote9-base` = `df6cf36`). O lote 10 (base do app) aguarda o "pode seguir". |
+
+**Branches do lote 9 mantidas** (worktrees já removidos): `worktree-agent-aba9a2627a294e72a` (T41 `2b7ad26`), `worktree-agent-ae2bf78e8534d6c3a` (T42 `cb717e6`), `worktree-agent-a5538e0d4f53f9d4c` (T40 `7be7b63`, `ee71489`). Podem ser apagadas depois do push.
 
 **Branches do lote 8 mantidas** (worktrees já removidos): `worktree-agent-abb7db90e25439113` (T38 `daab45f`, `682af73`), `worktree-agent-a4302eda6c473e2b0` (T37 `ae3a5d4`), `worktree-agent-a2466260073ed1bac` (T39 `7346cf9`), `worktree-agent-a0e2a811a278ed237` (T35 `eb402d4`). Podem ser apagadas depois do push.
 
-**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado no GitHub como `not_used` (rota D: só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saem do lock na T35, mas o alerta só fecha quando o branch chegar à `main`. **Fora do lote:** o `build.rs` (rpath Swift) segue modificado e não commitado na árvore do mantenedor.
+**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado no GitHub como `not_used` (rota D: só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saíram do lock na T35, e os alertas fecharam com o merge do PR #3. O `build.rs` (rpath Swift em bins e examples) foi commitado em `e8e8cb3`.
 
 **Branches do lote 7 mantidas** (worktrees já removidos): `worktree-agent-a8b9b3c9d8a1e5b46` (T31 `e86a280`, `b7e32d0`), `worktree-agent-ad421f4c791590c7f` (T32 `9f93d4d`), `worktree-agent-a268dc92499e83de1` (T33 `8a61052`), `worktree-agent-a1baa94fca0e7bcff` (T34 `85d64d0`). Podem ser apagadas depois do push.
 
@@ -108,13 +117,14 @@
 - **T08:** `CatchUpPolicy.grace` (padrão 5 min) é um desvio da RFC 04 §3.4.2. `ArtifactHashStore` em SQLite e o loop do scheduler ficam para a T14; **atenção à fronteira do core** (ver "Próximo" em `tarefas.md`).
 - **Lote 4 (onda 2):** as pendências estão em [`tarefas.md`](docs/handoff/tarefas.md), "Onda 2". Decididas em 2026-12-15 (delegação do mantenedor): AGENTS.md §2 lista `kage-worker-stt` e o §3 ficou explícito (aplicados); o código do §3 (bloco no disco antes da análise, pânico do sink isolado) fica com a **T24**; contrato de `DurableJobQueue` e `ProviderFailure::Unavailable` com a **T25**; ciclo stt ↔ worker com a **T26**; `RichDoc` → `ir.rs` com a **T27**. A T24 e a T21 foram integradas em 2026-12-16; do §3 só falta o caso do sink lento (T28).
 - **Lote 5 (onda 2):** pendências na seção "Lote 5" de [`tarefas.md`](docs/handoff/tarefas.md): sink lento (T28), CLI sem `analysis_disabled`, `Unavailable` ainda não usado pelo Ollama/404/Apple Speech, `waiter` bloqueante no router, `summaries.provider_used` vazio, idioma por segmento (decisão do mantenedor), código só-Linux da T21 sem compilar, flake de tempo real em `kage-core-audio`.
-- **Agent tool:** cria worktrees a partir da `main`, **não** da branch do lote. Desde o merge do PR #1 (`6f5082a`, 2026-12-18) o `git merge --ff-only miyake-san/chore-rust-workspace-setup` falha (branches divergentes, árvores iguais); o passo 0 do briefing passa a ser `git switch -C <branch-do-worktree> miyake-san/chore-rust-workspace-setup` (autorizado pelo orquestrador; o worktree nasce limpo). O download de arquivos externos (fontes, crates.io API) é negado aos subagentes: quem precisa é o mantenedor.
+- **Agent tool:** cria worktrees a partir da `main`, **não** da branch do lote. Desde o merge do PR #1 (`6f5082a`, 2026-12-18) o `git merge --ff-only miyake-san/chore-rust-workspace-setup` falha (branches divergentes, árvores iguais); o passo 0, agora escrito no [briefing](docs/handoff/prompts/briefing-subagente.md), é `git switch -C <branch-do-worktree> <branch-atual>` (o worktree nasce limpo). O download de arquivos externos (fontes, crates.io API) é negado aos subagentes: quem precisa é o mantenedor.
 - **`opt-level = 3` do Typst no perfil dev:** aplicado em 2026-12-15 para 9 crates (Cargo não aceita curinga em `[profile.dev.package.*]`). `emit_pdf` em debug: de 8,00 s para 0,61 s. Se o Typst trocar de crates numa atualização, revise a lista.
 
 ## Aguardando o mantenedor (agentes não fazem)
 
 - **Testes em hardware/TCC** (mic, áudio do sistema, fala): o mantenedor roda e cola a saída. Pendentes:
-  - **troca de saída de áudio durante a captura (§4.0):** é o que falta para fechar o Marco 0;
+  - ~~troca de saída de áudio durante a captura (§4.0)~~: ✅ validada em 2026-12-24 (sessão `5680cb95`); **Marco 0 fechado**;
+  - ~~lote 9 (§2v)~~: ✅ rodado em 2026-12-28; a B (100 s) cobriu também a gravação longa da T38;
   - **T16, bleed gate** ([`como-testar.md` §2n](docs/handoff/como-testar.md)): sem fone, com vídeo tocando; calibra o `--bleed-ratio`. Melhor depois da T31 (hoje o gate ao vivo compara janelas deslocadas quando o sistema começa atrasado);
   - **T15, LLM real** (opcional, [`como-testar.md` §2o](docs/handoff/como-testar.md)): o 1º teste deu 503 do Gemini; repetir;
   - **T29:** ver um segmento `en-US` no canal remoto (`record --lang-remote en-US` com fala em inglês tocando);
@@ -125,7 +135,7 @@
   - 1–3 da auditoria: `hud`, diarização em processo × worker, G2P do Kokoro (em [`validation-and-improvements.md`](docs/rfcs/validation-and-improvements.md) §5);
   - **onda 2:** decisões de lotes, `ArtifactHashStore`, `kage-mod-llm`, SHA do Whisper, RFC 08 §6 e pendências do lote 4 já tomadas em 2026-12-15 (ver [`tarefas.md`](docs/handoff/tarefas.md)). Para a T17 compilar o Whisper de verdade, o mantenedor precisa de `brew install cmake` (sem ele, a feature `whisper` fica desligada);
   - **lote 7 todo validado em hardware (2026-12-21)**; decisão futura: desligar por padrão a reconstrução do tap ocioso (ele volta sozinho);
-  - **lote 8:** T38 ⏳ hardware (§2u: `record` de 90 s e a troca de saída com fone); decisão pendente sobre o `build.rs` (rpath do Swift: o diff cobre bins e examples, mas o problema registrado é o binário de teste do `macos-live`);
+  - **lote 8:** T38 ⏳ hardware (§2u: falta o `record` de 90 s). O `build.rs` (rpath do Swift) cobre bins e examples; o binário de **teste** do `macos-live` continua sem rpath;
   - **depois:** `kage summarize`, consumidor das filas, motor de workflows (RFC 08). Feitos no lote 8: `actions/cache` com Node 24 (confirma no CI após o push), `stream_notice` no CI Linux.
 - **Push / PR para `main`:** só com aprovação explícita.
 - **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa.
@@ -143,6 +153,9 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-28 | (docs) | **Lote 9 validado em hardware** (três gravações com o WH-1000XM5, 0 frames descartados): mic e saída seguem o dispositivo padrão nos dois sentidos e quando o fone é desligado. Push da branch, lote 10 e HUD nativo aprovados pelo mantenedor. | Claude (orquestrador) |
+| 2026-12-24 | T41 `6e5b725`; T42 `2e74039`; T40 `a48a83b`,`93d1728` (lote 9 integrado e consolidado); plano `411b968` | **Lote 9 da onda 2**, aprovado pelo mantenedor: mic segue a entrada padrão, VAD de energia com som contínuo (conferido na cópia da `479bb2df`: cobertura até o fim) e aviso de sistema zerado. Revisor independente na T42 (sem achados importantes) e na T40 (2 rodadas, 2 importantes corrigidos). **Plano do app** em `plano-app.md` (T43–T51). | Claude (orquestrador) |
+| 2026-12-24 | merge `36a0ba0` (PR #3); (docs) | **Lotes 6 a 8 na `main`**, alertas #1 e #2 do Dependabot fechados, `build.rs` com rpath em bins e examples (`e8e8cb3`). Hardware: VAD de energia para de detectar com som contínuo (T41), sem aviso quando o sistema zera (T42), troca de entrada ignorada (T40). **Decisão do mantenedor:** gravar a entrada e a saída padrão do sistema, headset incluído. **Marco 0 fechado:** §4.0 validado na sessão `5680cb95`. | Claude (orquestrador) |
 | 2026-12-21 | fix `f0c3630`; T38 `6c2bf6a`,`d08af45`; T37 `da62338`; T39 `cec2ebd`; T35 `f50596c` (lote 8 integrado e consolidado) | **Lote 8 da onda 2**, aprovado pelo mantenedor (D para o `zip`, `serde-saphyr` para o YAML). Triagem do Dependabot: 12 alertas em 3 crates; 10 do `zip` dispensados (só leitura/extração, `docx-rs` exige `zip ^8.6.0`), `serde_yml`/`libyml` trocados (T35). Pendências dos lotes 6 e 7 fechadas (T37, T38, T39). Revisor independente na T38 em 2 rodadas (1 importante corrigido). `fix(storage)` do fsync do diretório commitado por pedido do mantenedor. `build.rs` (rpath Swift) segue de fora. | Claude (orquestrador) |
 | 2026-12-21 | push `d84c5bf..1abb4c1`; (docs) | **Push do lote 7 aprovado.** Hardware (§2t): **T31 validada** (horários ao vivo do sistema iguais aos do arquivo; antes 8,96 s de diferença) e **T34 validada**. **T32 validada** (ao vivo e pelo Whisper com o release recompilado). T33 validada nas duas rodadas (o tap ocioso volta sozinho, sem reconstrução); T29 viu `en-US` por segmento no canal remoto. | Claude (orquestrador) |
 | 2026-12-20 | T32 `167d82b`, T34 `b6a9069`, T33 `263609b`, T31 `8f08168`,`a9b5d24` (lote 7 integrado e consolidado) | **Lote 7, correções do hardware de 2026-12-18**, aprovado pelo mantenedor: linha do tempo da análise e do arquivo (T31; silêncio em dobro confirmado pelo teste antigo: WAV 20,5 s para 16 s), finais sem fala (T32), watchdog do tap ocioso (T33), `speech status` pede permissão (T34). Revisor independente na T31: 1 bloqueante + 1 importante, corrigidos pelo subagente. Os worktrees passaram a nascer do merge do PR #1; passo 0 trocado para `git switch -C`. Push do `como-testar.md` aprovado e feito (`d84c5bf`). | Claude (orquestrador) |

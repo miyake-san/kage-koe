@@ -373,6 +373,9 @@ Antes de despachar qualquer tarefa, o orquestrador escreve a ficha dela (área d
 | T37 | Pendências da CLI e do STT: `stream_notice` na lib (testes no CI Linux), comentário de `needs_tcc`, `SequentialStats.finals` sem finais sem fala | T32, T33 |
 | T38 | Core de áudio: escrever no disco entre os pedaços de uma lacuna longa e compensar o atraso do reamostrador da análise | T31 |
 | T39 | Remover as 6 dependências declaradas e não usadas; `actions/cache` com Node 24 | — |
+| T40 | Microfone segue o dispositivo de entrada padrão do macOS, headset incluído, também durante a gravação | — |
+| T41 | VAD de energia não pode parar de detectar fala com som contínuo | — |
+| T42 | Aviso quando o áudio do sistema vira zero absoluto no meio da sessão | — |
 
 ### Divisão em lotes (aprovada pelo mantenedor em 2026-12-15; o lote 4 começa agora)
 
@@ -467,6 +470,90 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **T33:** os 7 testes do `stream_notice` só rodam com `macos-live` (fora do CI Linux); promover o módulo para a lib os levaria ao CI. Com o recuo, o `stalled_ms` das reconstruções ociosas chega a 30.000.
 - **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
 - **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
+
+### Lote 9 (aprovado pelo mantenedor em 2026-12-24): dispositivo padrão e achados do hardware
+
+**Hardware de 2026-12-24** (`record --duration 60`, MacBook Pro + WH-1000XM5):
+
+| Sessão | O que aconteceu |
+|---|---|
+| `479bb2df` (VAD de energia) | Mic gravado sem interrupção por 60,9 s, 0 frames descartados, mas quase nada reconhecido depois de 16 s. O mic ficou perto de −28 dB sem pausas; numa simulação do `EnergyVad` sobre o arquivo, o limiar subiu de −74 para cerca de −22 dB e as janelas com fala caíram de 100% para 0–10% (**T41**). O canal do sistema virou zero exato aos 3,118 s, porque o mantenedor parou o vídeo; nada avisou (**T42**). |
+| `5ebdc446` (Silero v5) | Falas detectadas até 47 s (10 falas, 6 com texto). O mantenedor trocou a **entrada** para o headset durante a gravação e o `record` continuou no mic do MacBook (**T40**). Nenhum áudio do sistema tocando. |
+
+**Terceira sessão, `5680cb95` (Silero v5): §4.0 validado e Marco 0 fechado.** Saída trocada alto-falante ↔ WH-1000XM5 nos dois sentidos com vídeo tocando: 60,0 s, 0 frames descartados, 6 falas do sistema transcritas ao longo das trocas, maior silêncio com o vídeo tocando de 217 ms.
+
+**T41 confirmada por retranscrição:** o áudio da `479bb2df` com Silero e `whisper-tiny` deu 14 segmentos, com fala real do mantenedor até 58 s; o `record` com VAD de energia tinha gravado 4 (o último aos 24 s).
+
+**Decisão do mantenedor (2026-12-24):** capturar a entrada e a saída do dispositivo padrão do sistema; com o headset ativo, é ele. Substitui, como comportamento padrão, a política da RFC 01 §3.1.2 (evitar mic Bluetooth para preservar o A2DP). Custo conhecido: abrir o mic do fone o põe em HFP (som mono, qualidade de chamada).
+
+**Áreas disjuntas:** T40 na ponte Swift e na seleção de mic; T41 em `kage-core-vad`; T42 em `watchdog.rs` e `ingest.rs`. **Ordem de integração:** T41, T42, T40. Revisor independente na T40 e na T42 (core de áudio).
+
+**Lote 9 integrado em 2026-12-24** (âncora `onda2-lote9-base` = `df6cf36`). Checagens verdes na árvore final: fmt, 732 testes (0 falhas), clippy, clippy `macos-live`, fronteira e `swift build`. Roteiro: [`como-testar.md` §2v](como-testar.md).
+
+- **T41 no áudio real:** a cópia da `479bb2df`, com VAD de energia e `whisper-tiny`, ficou coberta de 0,5 s a 60,9 s. O VAD não achou pausas ali e cortou a cada 10 s; o Silero separa melhor as falas.
+- **T40:** revisor em 2 rodadas. A 1ª achou 2 importantes (reinício sem fim com fone instável; todos os mics rejeitados), corrigidos e re-revisados.
+
+**Hardware de 2026-12-28** (§2v, WH-1000XM5, as três com **Silero v5**; níveis conferidos nos arquivos):
+
+| Sessão | Resultado |
+|---|---|
+| A, `t40-headset` (60,0 s) | Mic do fone gravado e transcrito do início ao fim; sistema zerado de 41,5 s a 55,6 s com **um** aviso, e a captura voltou com o vídeo. 0 frames descartados. |
+| B, `t40-trocas` (100,0 s) | Começou no fone, foi para o MacBook aos ~27 s e voltou aos ~58 s, entrada e saída juntas (ordem diferente da do roteiro). Lacunas do mic nas trocas: 0,3 s e 0,8 s. 0 frames descartados, 18 de 21 falas reconhecidas, 2 descartadas pelo bleed gate. O sistema ficou zerado por 5,6 s na ida para o MacBook; o arquivo não diz se o vídeo pausou sozinho. |
+| C, `t40-fone-desligado` (60,0 s) | Ao desligar o fone, o mic passou para o MacBook com ~0,2 s de lacuna e a fala seguiu transcrita até o fim. O sistema zerou aos 14,1 s, antes da troca, e não voltou a tocar. |
+
+**T40 e T42 (sistema) validadas.** Não exercitados: a **T41** ao vivo (as variáveis do Silero estavam ativas; ela segue provada só na cópia da `479bb2df`) e o aviso de zeros no **mic** da T42 (só testes automáticos).
+
+**Pendências do lote 9** (nenhuma impede o uso):
+- Até ~500 ms de áudio com a taxa antiga quando a taxa do mic muda: a trilha pode atrasar até ~1 s ou adiantar até ~0,33 s. Igual à base. Se o hardware mostrar, usar um listener de `kAudioDevicePropertyNominalSampleRate`.
+- `AudioDeviceSwitched` pode levar a taxa anterior do mic; importa quando o app mostrar esse campo.
+- Em `auto`/UID, um mic que oscila reinicia a cada ~3 s, sem teto (a base reiniciava a cada 0,5 s).
+- Entre dois mics rejeitados, um fone que muda de taxa a cada abertura pode não se recuperar.
+- As decisões do mic em Swift são funções puras, mas o `Package.swift` não tem alvo de teste.
+- Falta um teste da T42 com troca de taxa durante os zeros e com estéreo.
+- O comentário de `unsafe` em `kage-core-audio/src/macos.rs` ainda cita o `AVAudioEngine`; o rótulo "alertas TCC" do `record_probe` agora inclui avisos que não são de TCC.
+- **Teste intermitente:** `session_store::tests::old_transcript_json_without_language_is_reindexed_with_null_language` falhou uma vez no `SqliteSessionStore::open` (worktree da T40) e não se repetiu. Causa em aberto.
+
+### T40: Microfone segue a entrada padrão do macOS · Marco 0 (captura)
+
+- **Status:** ✅ concluída, validada em hardware 2026-12-28 · commits `a48a83b`, `93d1728` · **Lote 9** · **Depende de:** nada.
+- **Área:** `native/macos-bridge/Sources/KageMacAudio/ProcessTapCapture.swift` e `InputDevices.swift`; `crates/core/kage-core-audio/src/lib.rs` (`MicDeviceSelection` e o padrão do `CaptureConfig`); `crates/core/kage-core-cli/src/main.rs` (só a flag `--mic` e a ajuda) e `src/record.rs` (só a exibição da troca).
+- **Exceções:** comentários de `kage_ffi.h`, `examples/live_probe.rs` e `record_probe.rs`, se o padrão deles mudar. A ABI não muda.
+- **Ler:** a decisão acima; RFC 01 §3.1.2; `resolveMicDevice`, `autoMicChoice`, `restartMic`, `checkStreams` e `installOutputListener`.
+- **Critérios de aceite:**
+  1. O padrão do `record` e do `CaptureConfig` passa a ser o dispositivo de entrada padrão do sistema, inclusive Bluetooth. `--mic auto` (evita Bluetooth e virtuais) e `--mic <UID>` continuam existindo.
+  2. Em `default`, um listener de `kAudioHardwarePropertyDefaultInputDevice` reabre o mic no novo dispositivo durante a sessão. Trocas repetidas para o mesmo dispositivo não o reabrem. Em `auto` e UID, a troca não tem efeito.
+  3. Se o novo dispositivo falhar ao abrir, volta ao anterior ou ao embutido, com aviso. A gravação nunca para, e o fone desligado no meio da sessão cai no novo padrão do sistema.
+  4. A reconfiguração do fone para HFP (~2–3 s) não provoca laço de reinícios pelo watchdog. A troca de taxa (por exemplo, 48 kHz para 16 ou 24 kHz) mantém a linha do tempo da T31; a lacuna vira silêncio.
+  5. A CLI mostra cada troca com o nome do dispositivo e distingue entrada de saída (`🎙 mic` e `🔁 saída do sistema`).
+  6. A saída continua vindo do tap global, qualquer que seja o dispositivo de saída. A lógica de decisão fica em função pura; o que não tiver alvo de teste Swift é declarado no relatório.
+  7. `swift build` verde e roteiro de hardware: começar com o headset como padrão; trocar entrada e saída no meio, nos dois sentidos, com vídeo tocando; desligar o fone gravando.
+- **Fora do escopo:** gravar dois microfones ao mesmo tempo; a identidade TCC.
+
+### T41: VAD de energia com som contínuo · Marco 1 (qualidade da transcrição)
+
+- **Status:** ✅ concluída (provada em áudio real gravado; não exercitada ao vivo) · commit `6e5b725` · **Lote 9** · **Depende de:** nada.
+- **Área:** `crates/core/kage-core-vad/src/lib.rs` (`EnergyVad` e testes).
+- **Exceções:** nenhuma.
+- **Ler:** `EnergyVad::process_frame`, `SpeechSegmenter`; a sessão `479bb2df` na tabela acima.
+- **Critérios de aceite:**
+  1. Teste sintético com 60 s de fala simulada perto de −28 dB, com variação de nível e sem pausas abaixo de −43 dB: a detecção não cai depois dos primeiros segundos. O teste falha no código atual.
+  2. Ruído estacionário (ventilador) a −45 dB ainda deixa de ser fala depois da adaptação, e fala 15 dB acima dele é detectada.
+  3. Silêncio digital nunca é fala, e a volta do silêncio para a fala é detectada em até 200 ms. Os testes atuais passam sem enfraquecer.
+  4. O relatório diz os limites que restam (por exemplo, música alta conta como fala).
+- **Fora do escopo:** mudar o Silero ou ativá-lo por padrão.
+
+### T42: Aviso de áudio do sistema zerado no meio da sessão · Marco 0 (robustez)
+
+- **Status:** ✅ concluída, aviso do sistema validado em hardware 2026-12-28 (o do mic, só por testes) · commit `2e74039` · **Lote 9** · **Depende de:** nada.
+- **Área:** `crates/core/kage-core-audio/src/watchdog.rs` e `src/ingest.rs` (só a ligação do watchdog).
+- **Exceções:** nenhuma. O evento continua sendo `AudioSilenceWarning`.
+- **Ler:** `TccSilenceWatchdog`, que se desarma para sempre no primeiro som; o ponto do `ingest.rs` que publica o aviso.
+- **Critérios de aceite:**
+  1. Depois de já ter havido som, 10 s seguidos de zeros absolutos no sistema geram **um** aviso; ele só rearma quando o som volta.
+  2. O texto é neutro: pode ser só um vídeo pausado, e a gravação continua. O aviso de permissão da janela inicial não muda.
+  3. No mic, a mesma regra, com texto que cite mudo ou dispositivo.
+  4. Testes: um aviso por sequência, rearme, silêncio não absoluto não dispara, lacuna preenchida por nós não conta. Disco antes da análise intacto.
+- **Fora do escopo:** reconstruir o tap por causa de zeros.
 
 ### Lote 8 (aprovado pelo mantenedor em 2026-12-21): segurança de dependências e pendências dos lotes 6 e 7
 

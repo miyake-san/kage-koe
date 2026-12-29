@@ -1,6 +1,6 @@
 # Prompts da onda 1: 3 lotes de 4 subagentes
 
-> **Como usar:** rode **um lote por vez**, cada um numa sessão nova do Claude Code, na raiz do repositório, na branch `miyake-san/chore-rust-workspace-setup`, com a árvore limpa. Copie **só** o bloco do lote (entre os `text`) e cole como uma única mensagem.
+> **Como usar:** rode **um lote por vez**, cada um numa sessão nova do Claude Code, na raiz do repositório, na branch atual registrada em [`MEMORY.md`](../../MEMORY.md), com a árvore limpa. Copie **só** o bloco do lote (entre os `text`) e cole como uma única mensagem.
 >
 > **Entre um lote e o outro:**
 > 1. Espere o orquestrador terminar e trazer o roteiro de hardware.

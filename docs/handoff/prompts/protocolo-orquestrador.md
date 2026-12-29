@@ -23,7 +23,7 @@
 ## 2. Preparação do lote
 
 1. `git status --short`: a árvore precisa estar **limpa**. Se não estiver, pare e avise o mantenedor.
-2. `git branch --show-current`: deve ser `miyake-san/chore-rust-workspace-setup`.
+2. `git branch --show-current`: deve ser a branch atual registrada em `MEMORY.md` ("Branch"), hoje `miyake-san/onda2-lote9`. Se ela mudar, atualize também o passo 0 do briefing.
 3. **Pré-condição de ordem:** confira em `docs/handoff/tarefas.md` que as tarefas dos lotes anteriores estão ✅ ou ⏳ (integradas). Se o lote anterior não foi integrado, pare: este lote parte do resultado dele.
 4. Espaço em disco: `df -h .`. Precisa de ~30 GB livres para 4 worktrees (~40 GB no lote 3, por causa do `typst`). Se faltar, pare e avise.
 5. **Âncora de segurança:** `git rev-parse HEAD` e depois `git tag onda1-lote<N>-base` (N = número do lote). Anote o hash.

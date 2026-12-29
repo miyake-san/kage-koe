@@ -42,11 +42,13 @@ typedef enum KageMacAudioEventKind {
 } KageMacAudioEventKind;
 
 /// Qual microfone capturar. Abrir o mic de um fone Bluetooth força o perfil HFP (16 kHz, modo
-/// chamada): a saída do fone se reconfigura, derrubando o Aggregate Device do tap e o AVAudioEngine.
+/// chamada): o fone se reconfigura por ~2–3 s, e a lacuna do mic vira silêncio na ingestão.
 typedef enum KageMicSelection {
     /// Padrão do sistema, exceto quando ele é Bluetooth: aí usa o mic embutido (mantém A2DP).
     KAGE_MIC_AUTO = 0,
-    /// Sempre o microfone padrão do sistema (aceita o HFP se for Bluetooth).
+    /// Segue a entrada padrão do sistema, também durante a sessão (aceita o HFP se for Bluetooth).
+    /// Se ela falhar, usa o dispositivo anterior ou o embutido e emite
+    /// `KAGE_EVENT_DEVICE_DISCONNECTED` com o motivo. É o padrão do lado Rust.
     KAGE_MIC_SYSTEM_DEFAULT = 1,
     /// O dispositivo com o UID em `mic_device_uid`.
     KAGE_MIC_DEVICE_UID = 2

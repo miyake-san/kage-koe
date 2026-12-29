@@ -3,7 +3,7 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-11 · **Branch:** `miyake-san/chore-rust-workspace-setup` (último commit de código `6880c3a`; HEAD de consolidação `a8d15d4`; `origin` em `58405b8`)
+> - **Atualizado em:** 2026-12-24 · **Branch:** `miyake-san/onda2-lote9`, criada da `main` (`36a0ba0`, merge do PR #3, com os lotes 6 a 8)
 > - **Estado vivo e por onde começar:** [`MEMORY.md`](../../MEMORY.md). **Quando está pronto / quando parar:** [`definition-of-done.md`](definition-of-done.md). **Tarefas com critérios de aceite:** [`tarefas.md`](tarefas.md). **Vários agentes em paralelo:** [`prompt-paralelo.md`](prompt-paralelo.md).
 
 ---
@@ -24,9 +24,9 @@
 **Onda 1 concluída (2026-12-11):** as 12 tarefas T01–T12 estão integradas (ver [`tarefas.md`](tarefas.md)). `transcribe` (T01) e `models` (T02) existem e foram validados em hardware, a busca foi medida em 37 µs (T06).
 
 **1º passo (o que falta):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status).
-1. **Troca de saída em hardware (§4.0):** validar em 1 execução de `record` alternando alto-falante ↔ fone durante a captura (`🔁 saída do sistema`). **É o único item que falta para fechar o Marco 0.**
-2. **T10 em hardware:** comparar o `SpeechAnalyzer` com o `SFSpeechRecognizer` no `live_probe` ([`como-testar.md` §2j](como-testar.md)).
-3. **Onda 2 (aberta em 2026-12-15):** os **lotes 4, 5 e 6 estão integrados** (T13–T30). Falta validar em hardware: Whisper real (T17/T23, [`como-testar.md` §2r](como-testar.md)), bleed gate (T16, §2n), Apple Speech e idioma por segmento (T22/T29, §2p) e retranscrição (T18, §2q); e conferir o CI depois do push (§2l, que também é o 1º teste do checkout SHA-256 da T30 e do código só-Linux da T21). Os **lotes 7 (validado em hardware em 2026-12-21) e 8** (segurança de dependências e pendências; T38 ⏳ hardware, [`como-testar.md` §2u](como-testar.md)) também estão integrados. Não há lote 9 planejado: o próximo passo é escolher entre `kage summarize`, consumidor das filas e o motor de workflows (RFC 08).
+1. **Troca de saída em hardware (§4.0):** ✅ validada em 2026-12-24 (sessão `5680cb95`). **O Marco 0 está fechado.**
+2. **Onda 2:** os lotes 4 a 8 estão na `main` (PR #3) e o **lote 9** (T40–T42) está integrado na branch local; ver [`tarefas.md`](tarefas.md). O lote 9 foi validado em hardware em 2026-12-28. Falta em hardware o bleed gate (T16, §2n).
+3. **Próximo: finalizar o app.** O que existe, o que falta, a ordem dos lotes e as decisões necessárias estão em [`plano-app.md`](plano-app.md). `kage summarize`, o consumidor das filas e o motor de workflows (RFC 08) vêm depois.
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
 - **Como o `record` foi montado** (para reaproveitar no `transcribe` e no app do Marco 1):
@@ -59,8 +59,7 @@
 
 Automáticos, sem prompt de permissão. Todos devem ficar verdes; o `verify-boundaries` termina em `verify-boundaries: OK`, e o teste de áudio lista os microfones:
 ```bash
-git switch miyake-san/chore-rust-workspace-setup
-git pull
+git switch miyake-san/onda2-lote9
 cargo test --workspace
 ./scripts/verify-boundaries.sh
 swift build --package-path native/macos-bridge
@@ -90,8 +89,8 @@ Leitura mínima, nesta ordem:
 
 | Marco | Status | Observação |
 |---|---|---|
-| **0** — Core headless | 🟡 **fatia 4 quase pronta** | `transcribe` (T01) validado em hardware, busca medida (37 µs) e `models` (T02) integrado; **só falta a troca de saída de áudio (§4.0)** para fechar o Marco 0 |
-| **1** — App stealth macOS | ⚪ Não iniciado | Depende do Marco 0 completo |
+| **0** — Core headless | ✅ **fechado em 2026-12-24** | Último item: troca de saída durante a captura (§4.0), alto-falante ↔ fone, sessão `5680cb95` |
+| **1** — App stealth macOS | 🟡 **planejado** | A fatia 3 (Speech e worker do Whisper) já existe pela CLI; faltam assinatura, casca e interface. Plano: [`plano-app.md`](plano-app.md) |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | 🟡 **blocos de base prontos** | Onda 1 integrou: router resiliente (T05), storage v2 + filas (T06), cofre (T11), summarizer (T07), conversor HTML/TXT/SRT/VTT/PDF (T03/T04), scheduler (T08). Onda 2 (lotes 4 e 5) ligou: emissor IR → Typst, DOCX, `kage convert` com PDF isolado, filas em SQLite com fencing, clientes LLM BYOK e resumo persistido. Faltam o consumidor das filas, `kage summarize` e o motor de workflows |
 | **3** — Calendários + Windows/Linux + Diarização | 🟡 **fatia 1 parcial** | T09 trouxe RRULE/fusos/links/dedup/`.ics` local; faltam OAuth, CalDAV, EventKit, cache SQLite e `MeetingAutomationEngine` |
 | **4** — Voice Studio + Ditado + MCP + Criptografia | ⚪ Não iniciado | Depende dos Marcos 2–3 |
@@ -108,6 +107,7 @@ Leitura mínima, nesta ordem:
 | **Lote 4 (onda 2)** | **T14** `02171ad`+`2141556` → `0e156b9`,`a264fa1` (`SqliteRouterJobQueue`, `SqliteArtifactHashStore`, trait no bus); **T17** `19fffbd`+`b8a6a2d` → `4a57e1e`,`9bff4df` (`kage-worker-stt` e `WhisperWorkerProvider`; ⏳ hardware); **T13** `fbe6e49` → `3130b37` (emissor Typst, DOCX, binário `kage convert`); **T20** `d971857` → `3b31d09` (CI e diagramas; ⏳ primeiro run no GitHub) |
 | **Lote 5 (onda 2)** | **T25** `895718c`+`9719b5a` → `02a248e`,`47b8a81` (contrato da `DurableJobQueue` com fencing, `ProviderFailure::Unavailable`); **T24** `860d124`+`6b7bebc` → `7429b0d`,`e726186` (disco antes da análise, pânico do sink isolado); **T16** `f82888e` → `825d7dd` (idioma por canal e bleed gate; ⏳ hardware); **T21** `6baea7e`+`446c5bb` → `09d4f0d`,`c477116` (PDF num worker com timeout e limite de memória; ⏳ CI Linux); **T15** `7dc3931`+`d832799` → `ec6e820`,`8808428` (`kage-mod-llm` e resumo persistido) |
 | **Lote 6 (onda 2)** | **6a:** T30 `d4e877b` → `7795dde` (checkout SHA-256 no CI; ⏳ GitHub); T29 `156ca0a`+`6be4fd7` → `c9d9785`,`d4a4ce9` (`TranscriptSegment.language`, storage v4); T27 `c37e2fc` → `96e38b9` (`DocumentIr` estruturado); T19 `37e2f85`+`59733bb` → `db4e9ec`,`3dff339` (logs com redação). **6b:** T26 `9eaff67` → `7981475` (`kage-worker-protocol`); T18 `e3caf64` → `0e4c45b` (`transcribe --session`; ⏳ hardware); T22 `9e26c2f` → `a0aa7e5` (`speech status/install`, ABI do Speech v3; ⏳ hardware). **6c:** T28 `08ac3d2` → `675acd6` (análise num thread próprio); T23 `1413ec1` → `3dcb5e0` (`transcribe --engine whisper`; ⏳ hardware) |
+| **Lote 9 (onda 2)** | **T41** `2b7ad26` → `6e5b725` (VAD de energia não aprende fala contínua como ruído); **T42** `cb717e6` → `2e74039` (aviso de zeros no meio da sessão); **T40** `7be7b63`+`ee71489` → `a48a83b`,`93d1728` (mic segue a entrada padrão). Hardware ✅ 2026-12-28 (T41 só em áudio gravado) |
 | `0684a8f` | RFCs 01–07, as 4 decisões aceitas, os desvios, ADRs 0004–0008 e a config de exemplo |
 | `232df7c` | Fatia 1: `kage-core-bus`, `kage-core-storage` e CLI `kage-core` (`status`/`doctor`/`sessions`/`search`), mais `verify-boundaries` |
 | `d178f57` | Fatia 2: SwiftPM dividido em 5 alvos, Process Tap em `KageMacAudio` e feature `macos-process-tap` |
@@ -228,7 +228,7 @@ Leia antes de mexer na captura: cada rodada revelou um problema que nenhum teste
 | Armadilha | Detalhe | Onde está documentado |
 |---|---|---|
 | **FTS5 de conteúdo externo** | As colunas da tabela FTS precisam ter o **mesmo nome** das colunas da tabela de conteúdo. O DDL original da RFC tinha `session_id` em `sessions_fts`, mas `sessions` usa `id`. Vale também para `transcript_chunks`/`transcript_vec` no Marco 3. | RFC 07 §6.1.1 |
-| **Mic de fone Bluetooth (HFP)** | Abrir o microfone de um fone Bluetooth (WH-1000XM5, AirPods) força o perfil **HFP**: a saída cai de A2DP para 16 kHz "modo chamada" e o dispositivo se reconfigura por ~2–3 s. Isso para o IOProc do Aggregate Device (ancorado na saída) e o `AVAudioEngine`. Sintoma real (2026-12-06): mic com 0 frames e o sistema parando em ~2,6 s. **Correção:** `MicDeviceSelection::Auto` (padrão) usa o mic embutido quando o padrão do sistema é Bluetooth; `default` ou um UID forçam outra escolha. | RFC 07 §6.1.1, RFC 01 §3.1.2 |
+| **Mic de fone Bluetooth (HFP)** | Abrir o microfone de um fone Bluetooth (WH-1000XM5, AirPods) força o perfil **HFP**: a saída cai de A2DP para 16 kHz "modo chamada" e o dispositivo se reconfigura por ~2–3 s. Isso para o IOProc do Aggregate Device (ancorado na saída) e o `AVAudioEngine`. Sintoma real (2026-12-06): mic com 0 frames e o sistema parando em ~2,6 s. **Correção original:** `MicDeviceSelection::Auto` usa o mic embutido quando o padrão do sistema é Bluetooth. **Desde a T40 (2026-12-24) o padrão é `default`**, que segue a entrada do sistema, headset incluído: tolera 5 s de reconfiguração, limita os reinícios e cai em outro mic com aviso. | RFC 07 §6.1.1, RFC 01 §3.1.2 |
 | **Não use `AVAudioEngine` para o mic** | Só acessar `engine.inputNode` já abre o mic **padrão** (o HFP do fone) antes de qualquer troca de dispositivo. Além disso, cada engine novo dispara `AVAudioEngineConfigurationChange`; reiniciar nessa notificação gerou um loop de ~7 reinícios/s e 0 frames. O mic agora é um IOProc HAL direto no dispositivo escolhido, o mesmo caminho do tap. | `b33a27e` → correção seguinte |
 | **Relógio do Aggregate Device** | Ancorar o aggregate na saída **padrão** faz a taxa cair para 16 kHz quando o fone entra em HFP (o áudio era rotulado como 48 kHz) e força uma reconstrução, com quebra audível, a cada troca de saída. O aggregate agora é ancorado nos **alto-falantes embutidos** (relógio estável), a taxa é lida do próprio aggregate e o watchdog reconstrói quando a taxa muda. | idem |
 | **TCC não roda em agente** | Executar captura de áudio, Speech, Calendar ou Accessibility dispara prompts na tela do usuário. Agentes devem escrever testes que **não toquem o hardware** e deixar um probe manual (veja `tap_probe.rs`). | — |
@@ -260,7 +260,7 @@ Sistema       246272 frames  48000 Hz x2  pico 0.8018  ✓ OK
 Microfone     240000 frames  48000 Hz x1  pico 0.7396  ✓ OK
 ```
 O tap entrega frames continuamente (inclusive em silêncio) e o mic está a 48 kHz mono no MacBook Pro.
-**Ainda não testado:** a troca de saída durante a captura (alto-falante ↔ AirPods), que deve gerar `evento kind=1`. Repita o probe trocando a saída antes de fechar o Marco 0.
+**Troca de saída durante a captura:** ✅ validada em 2026-12-24 (sessão `5680cb95`), alto-falante ↔ WH-1000XM5 nos dois sentidos.
 Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOProc, −6 microfone negado. Se o sistema vier só com silêncio, libere em *Ajustes › Privacidade e Segurança › Gravação de Áudio do Sistema*.
 
 ### 4.1 Fatia 3: pipeline lock-free + gravador + VAD (✅ concluída e validada em hardware)
@@ -269,12 +269,12 @@ Códigos de erro, para diagnóstico futuro: −3 tap, −4 aggregate, −5 IOPro
 | Anel SPSC | ✅ | `kage-core-audio/src/ring.rs` | `PcmPacket` de 1024 amostras com formato em banda, drop counter atômico e `push_interleaved` RT-safe. |
 | Wrapper macOS | ✅ | `src/macos.rs` | `MacProcessTapBackend: AudioCaptureBackend`; `BackendEvent::to_core_event` converte para `AudioDeviceSwitched`. |
 | Ingestão | ✅ | `src/ingest.rs` | `AudioIngestWorker` (thread dedicada): disco primeiro, depois `AnalysisSink` 16 kHz mono por canal. **O VAD/STT pluga aqui**, implementando `AnalysisSink`. |
-| `TccSilenceWatchdog` | ✅ | `src/watchdog.rs` | 2000 ms de zeros absolutos geram `AudioSilenceWarning` no barramento; a gravação continua. |
+| `TccSilenceWatchdog` | ✅ | `src/watchdog.rs` | 2000 ms de zeros absolutos no início geram `AudioSilenceWarning` (permissão); desde a T42, 10 s de zeros depois de já ter havido som geram um aviso neutro por sequência. A gravação continua. |
 | Gravador anti-crash | ✅ | `src/recorder.rs` | WAV próprio, sem `hound`: `audio.wav.part`, cabeçalho reescrito a cada 1 s, `sync_data` a cada 5 s, rename atômico. Teste de caos: ≥ 9 s recuperados de 10 s via `repair_wav_in_place`. |
 | DSP | ✅ | `src/dsp.rs` | Downmix, `StreamResampler` (`rubato` FFT, recriado quando a taxa muda) e `DualTrackAligner` (`[mic, sistema]`, preenche com silêncio quando uma trilha atrasa mais de 500 ms). |
 | Backend mock | ✅ | `src/mock.rs` | `MockAudioBackend` (seno/silêncio, sem perdas no modo rápido). Testes end-to-end com 48 kHz + 44,1 kHz. |
 | Probe do pipeline real | ✅ validado (2026-12-06) | `examples/record_probe.rs` | `cargo run -p kage-core-audio --features macos-process-tap --example record_probe -- <seg> [auto\|default\|<UID>]`; ouça o WAV (esquerda = mic, direita = sistema). **Validado em hardware** com o fone Sony WH-1000XM5 conectado, depois de 3 rodadas de correção (`7085c41`, `b33a27e`, `bb793cc`): mic HAL direto, sem HFP, relógio nos alto-falantes embutidos. Os UIDs aparecem na lista do início. |
-| Política do mic `auto` | ✅ | `KageMacAudio/InputDevices.swift` | Usa o padrão do sistema, exceto Bluetooth (HFP) ou **virtual** (ex.: *Perssua*, que é só um "meio de campo" de captação do app Perssua; BlackHole, Loopback): nesses casos usa o mic embutido. Virtuais continuam disponíveis via UID. |
+| Política do mic `auto` | ✅ | `KageMacAudio/InputDevices.swift` | Opcional desde a T40 (`--mic auto`; o padrão é `default`). Usa o padrão do sistema, exceto Bluetooth (HFP) ou **virtual** (ex.: *Perssua*, que é só um "meio de campo" de captação do app Perssua; BlackHole, Loopback): nesses casos usa o mic embutido. Virtuais continuam disponíveis via UID. |
 | Auto-recuperação dos streams | ✅ | `KageMacAudio` + `src/ingest.rs` | Watchdog a cada 500 ms: um stream mais de 1,5 s sem frames é reconstruído, com evento `StreamRestarted` (ABI v2). Saltos de mais de 100 ms no relógio do host viram silêncio (`IngestReport.gap_filled_ms`). |
 | Conversão para FLAC | ✅ (`4afe27c`) | `kage-core-storage/src/audio_codec.rs` + `session_store.rs` (`ensure_flac`) | Ao finalizar (e na recuperação, depois do reparo do `.wav.part`): `audio.wav` → `audio.flac` em streaming (`flacenc`), verificado amostra a amostra com `claxon`, e só então o WAV é apagado. É seguro contra crash em qualquer ponto (os dois arquivos presentes, FLAC que não confere). Falha na conversão não é fatal: mantém o WAV e preenche `FinalizedSession.audio_conversion_error`. Ficou no storage, e não no audio: ver RFC 07 §6.1.1. **Validado em hardware (2026-12-07):** gravação real de 31 s, verificada amostra a amostra, com o FLAC em 42% do tamanho do WAV. Desempenho: 0,14 s em release (cerca de 16 s por hora de reunião); em debug, as crates de codec/DSP são compiladas com `opt-level = 3` (`[profile.dev.package.*]` no `Cargo.toml`), o que reduziu de 8,3 s para 0,48 s. |
 | VAD + segmentador | ✅ (2026-12-07) | `crates/core/kage-core-vad` | `SpeechSegmenter` (pré-roll, fala mínima, hangover, corte em `max_segment_ms` sem perder áudio, `push_events` com `Started`/`Continued`/`Ended`), presets da RFC 07 §1.2.3, `EnergyVad` (sem modelo) e `SileroOnnxVad` (feature `silero`, `ort = "=2.0.0-rc.15"` com `load-dynamic` e API 17: qualquer ONNX Runtime ≥ 1.17). |
@@ -314,6 +314,8 @@ cargo run -p kage-core-cli --bin kage-core -- --help
 ---
 
 ## 5. Marco 1 — App Stealth macOS + Apple Speech + Whisper Worker + TCC
+
+> **Plano de execução:** [`plano-app.md`](plano-app.md) (tarefas T43–T51, decisões e riscos). A tabela abaixo é o recorte da RFC; a fatia 3 já foi quase toda entregue nos lotes 3 a 6.
 
 **Objetivo:** `KageKoe.app` stealth com assinatura persistente (TCC preservado entre builds), Apple Speech completo e `kage-worker-stt` isolado para Whisper.
 **RFCs:** [01 §3.4, §3.5.4.B](../rfcs/01-audio-stealth.md) · [02 §3–§4](../rfcs/02-stt-diarization-router.md) · [06 §3, §4](../rfcs/06-build-packaging-security.md) · **ADRs:** 0002, 0003, 0006
@@ -416,11 +418,11 @@ launchctl print "gui/$(id -u)/dev.miyake.kagekoe.exporter"
 - [ ] **RFC 07 → `Accepted`:** só falta `docs/architecture/diagrams/` (diagramas editáveis do DAG, do ER e do fluxo de captura).
 - [x] ~~Errata da RFC 07~~ (mantenedor, `dd95e5a`) e itens automáticos da auditoria (`4afe27c`, `b4ce32f` + docs). O que resta está na **§6 de [`validation-and-improvements.md`](../rfcs/validation-and-improvements.md)**: checagem de `Float32` no tap (precisa de hardware), `ResilientRouter::execute` + streaming, scripts de codesign/instalação (precisam ser executados pelo mantenedor) e diagramas.
 - [ ] **Decisões em aberto da auditoria (§5):** 1) janela `hud` (`tauri-nspanel` × `NSPanel` nativo, Marco 1); 2) diarização em processo × worker (Marco 3); 3) G2P do Kokoro sem GPLv3 (Marco 4); **4) identidade TCC das CLIs (bloqueia o `__info_plist` da fatia 4)**; 5) banner nas RFCs 01–06 × reescrita (banner aplicado como interino).
-- [ ] **PR para `main`:** a branch está publicada e a captura foi validada em hardware; o PR pode ser aberto agora ou ao final do Marco 0.
+- [x] ~~PR para `main`~~: PRs #1 e #3 integrados.
 - [x] ~~Remover `tracing`/`authors`/`repository` do workspace~~ (feito em `d308d34`). Ainda restam dependências não usadas nos stubs `kage-mod-*` (avisos do cargo).
-- [ ] `brew install just` na máquina (os scripts também funcionam direto).
-- [ ] CI mínimo antecipado (Linux: `cargo test --workspace` + `verify-boundaries` sem Swift); não precisa esperar o Marco 3.
-- [ ] Logs estruturados (`tracing`) com redação de segredos em `AppRuntimeDirs.logs_dir`, antes do Marco 1.
+- [x] ~~`brew install just` na máquina~~ (instalado).
+- [x] ~~CI mínimo antecipado~~ (T20 e T30: jobs Linux e macOS).
+- [x] ~~Logs estruturados com redação de segredos~~ (T19).
 
 ## 10. Ao terminar uma fatia
 
