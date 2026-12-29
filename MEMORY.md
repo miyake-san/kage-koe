@@ -8,9 +8,14 @@
 
 ---
 
-## Estado atual (2026-12-28)
+## Estado atual (2026-12-29)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md): lotes 10 a 13 (T43–T51). O mantenedor aprovou o **lote 10** e decidiu o **HUD nativo em Swift** (2026-12-28).
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11** (T52, T47, T48) aguarda o "pode seguir" e a aprovação das dependências do Tauri. HUD decidido: **nativo em Swift**.
+- **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
+  - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
+  - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
+  - **T45:** detalhe da sessão, marcadores e recuperação que reconcilia disco e índice. **T46:** `config.toml` e Silero sem variáveis de ambiente.
+  - **T52 (nova), antes de o app chamar `recover_on_startup`:** a recuperação pode fechar uma sessão que outro processo ainda transcreve ou converte.
 - **Testes de hardware cansam o mantenedor:** junte o que faltar no aceite final do app (T51) e só peça uma rodada antes disso se ela bloquear o trabalho.
 - **Lote 9 integrado** (T40–T42) e validado em hardware em 2026-12-28 (T41 só em áudio gravado); pendências na seção "Lote 9" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T40:** o `record` segue a entrada padrão do macOS (`--mic default`), reabre o mic na troca e cai em outro com aviso.
@@ -59,7 +64,7 @@
   - **T13** — emissor Typst + DOCX com texto sempre escapado (revisor: sem fuga; 4 ajustes) e o binário **`kage convert`** (`apps/cli`). Benchmark do PDF: mediana 20,6 ms.
   - **T20 ⏳** — CI (`.github/workflows/ci.yml`, jobs linux e macOS) e 3 diagramas Mermaid; o CI só roda depois do push.
 
-- **Branch:** `miyake-san/onda2-lote9` (local, criada da `origin/main` em 2026-12-24). A `main` tem os lotes 6 a 8 pelo merge do PR #3 (`36a0ba0`); a branch `miyake-san/chore-rust-workspace-setup` foi apagada no `origin`. O passo 0 dos subagentes passa a usar `miyake-san/onda2-lote9`. Push só com nova aprovação explícita.
+- **Branch:** `miyake-san/onda2-lote10` (local, criada em 2026-12-28 sobre a `miyake-san/onda2-lote9`, que está no `origin` sem PR). A `main` tem os lotes 6 a 8 pelo merge do PR #3 (`36a0ba0`); a branch `miyake-san/chore-rust-workspace-setup` foi apagada no `origin`. O passo 0 dos subagentes usa `miyake-san/onda2-lote10`. Push só com nova aprovação explícita.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
   - **T04 motor PDF Typst** — `kage-mod-converter/src/pdf/`: `KageTypstWorld` com FS virtual em memória (sem disco real, sem rede), fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1) embutidas, `render_pdf` determinístico, `typst =0.15.1`. Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms. Sandbox auditada por revisor: 37 documentos hostis, nenhum escapa. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de 65.535 `FileId`, cache do `comemo`): rodar em worker com timeout (T21).
   - **T08 scheduler** — `kage-mod-scheduler`: cron (croner + chrono-tz, DST testado), catch-up coalescido, lock `fs2`, plano incremental por SHA-256 (`ArtifactHashStore` em memória), destino `LocalFolder` atômico com nomes sanitizados. Sem loop nem SQLite.
@@ -90,7 +95,9 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Lote 9 integrado e consolidado (âncora: tag `onda2-lote9-base` = `df6cf36`). O lote 10 (base do app) aguarda o "pode seguir". |
+| (nenhuma) | | | O lote 11 só começa com o pedido do mantenedor. |
+
+**Branches do lote 10 mantidas** (worktrees já removidos; âncora `onda2-lote10-base`): `worktree-agent-ab34d8a1a78aed4d2` (T43 `d46907f`, `efec507`), `worktree-agent-a15200b934f0ba4e2` (T46 `e6dd370`), `worktree-agent-adba64726a56d6d87` (T45 `7ee0c01`, `9e1f71a`), `worktree-agent-ab903a46b02359855` (recuperação `0c4a174`, `be1b2e1`), `worktree-agent-a7ac44efad72935a5` (T44 `e7b0406`, `47cad78`, `7463988`). Podem ser apagadas depois do push.
 
 **Branches do lote 9 mantidas** (worktrees já removidos): `worktree-agent-aba9a2627a294e72a` (T41 `2b7ad26`), `worktree-agent-ae2bf78e8534d6c3a` (T42 `cb717e6`), `worktree-agent-a5538e0d4f53f9d4c` (T40 `7be7b63`, `ee71489`). Podem ser apagadas depois do push.
 
@@ -138,7 +145,7 @@
   - **lote 8:** T38 ⏳ hardware (§2u: falta o `record` de 90 s). O `build.rs` (rpath do Swift) cobre bins e examples; o binário de **teste** do `macos-live` continua sem rpath;
   - **depois:** `kage summarize`, consumidor das filas, motor de workflows (RFC 08). Feitos no lote 8: `actions/cache` com Node 24 (confirma no CI após o push), `stream_notice` no CI Linux.
 - **Push / PR para `main`:** só com aprovação explícita.
-- **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa.
+- **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa, pelo §2w; necessário só na T51.
 
 ## Armadilhas que já pegaram agentes
 
@@ -147,12 +154,14 @@
 - **Apple Speech on-device:** só uma tarefa de reconhecimento por processo; uma segunda cancela a primeira (`erro 301`). Use `SequentialRecognizer`.
 - **Arquivos sensíveis** (`.env*`, `*.pem`, `*.key`, `*.p12`, `secrets.*`, `credentials.json`…): nunca ler nem mostrar.
 - **Fronteira do core:** `crates/core/*` nunca depende de `crates/modules/*`, Tauri ou UI. Só `kage-core-storage` usa `rusqlite`. Confira com `./scripts/verify-boundaries.sh`.
+- **Índice SQLite:** não apague `index.sqlite*` para "reindexar". Frases de uma sessão ainda não finalizada existem só nele.
 - **`git stash`** é compartilhado entre worktrees. Prefira um commit WIP temporário.
 
 ## Diário de iterações (mais novo no topo; mantenha as ~15 últimas)
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-29 | T43 `805002e`,`5febf05`; T46 `b7ffc97`; T45 `e3ff19a`,`9ffdcde`,`bf3e426`,`afc506d`; T44 `7098781`,`c181900`,`7a5bbe3` (lote 10 integrado e consolidado) | **Lote 10 da onda 2: base do app.** Assinatura e instalação, configuração, detalhe e marcadores, ator de sessão. As revisões expuseram defeitos antigos, corrigidos: disco cheio sem aviso, transcrição travada prendendo o encerramento, índice desatualizado depois de uma falha. Tarefa nova T52. | Claude (orquestrador) |
 | 2026-12-28 | (docs) | **Lote 9 validado em hardware** (três gravações com o WH-1000XM5, 0 frames descartados): mic e saída seguem o dispositivo padrão nos dois sentidos e quando o fone é desligado. Push da branch, lote 10 e HUD nativo aprovados pelo mantenedor. | Claude (orquestrador) |
 | 2026-12-24 | T41 `6e5b725`; T42 `2e74039`; T40 `a48a83b`,`93d1728` (lote 9 integrado e consolidado); plano `411b968` | **Lote 9 da onda 2**, aprovado pelo mantenedor: mic segue a entrada padrão, VAD de energia com som contínuo (conferido na cópia da `479bb2df`: cobertura até o fim) e aviso de sistema zerado. Revisor independente na T42 (sem achados importantes) e na T40 (2 rodadas, 2 importantes corrigidos). **Plano do app** em `plano-app.md` (T43–T51). | Claude (orquestrador) |
 | 2026-12-24 | merge `36a0ba0` (PR #3); (docs) | **Lotes 6 a 8 na `main`**, alertas #1 e #2 do Dependabot fechados, `build.rs` com rpath em bins e examples (`e8e8cb3`). Hardware: VAD de energia para de detectar com som contínuo (T41), sem aviso quando o sistema zera (T42), troca de entrada ignorada (T40). **Decisão do mantenedor:** gravar a entrada e a saída padrão do sistema, headset incluído. **Marco 0 fechado:** §4.0 validado na sessão `5680cb95`. | Claude (orquestrador) |

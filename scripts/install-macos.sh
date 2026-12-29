@@ -1,27 +1,143 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Instala (ou atualiza) KageKoe.app em /Applications com assinatura local persistente.
-# Uso: ./scripts/install-macos.sh /caminho/para/KageKoe.app
+# Instala ou atualiza o KageKoe.app em /Applications, assinado com o certificado local.
+# Uso: ./scripts/install-macos.sh [caminho/para/KageKoe.app]
+# Ordem: assinar e verificar uma cópia temporária, encerrar o app em uso, trocar, verificar no
+# lugar. Se algo falhar, a versão anterior volta. Não monta o bundle: assina o que estiver nele.
 
-APP_SRC="${1:-apps/desktop/src-tauri/target/release/bundle/macos/KageKoe.app}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(dirname "${SCRIPT_DIR}")"
+# shellcheck source=scripts/lib/macos-codesign.sh
+source "${SCRIPT_DIR}/lib/macos-codesign.sh"
+# shellcheck source=scripts/lib/macos-install.sh
+source "${SCRIPT_DIR}/lib/macos-install.sh"
+
+TAURI_DIR="${REPO_DIR}/apps/desktop/src-tauri"
+APP_SRC="${1:-${TAURI_DIR}/target/release/bundle/macos/KageKoe.app}"
 APP_DST="/Applications/KageKoe.app"
+ENTITLEMENTS_APP="${TAURI_DIR}/entitlements.plist"
+ENTITLEMENTS_CLI="${TAURI_DIR}/entitlements-cli.plist"
 CERT_NAME="${KAGE_KOE_CERT_NAME:-KageKoe Local Dev}"
+LOGIN_KEYCHAIN="${HOME}/Library/Keychains/login.keychain-db"
+BIN_DIR="/usr/local/bin"
+STOP_TIMEOUT_SECONDS=10
 
-if [[ ! -d "${APP_SRC}" ]]; then
-  echo "[erro] Bundle não encontrado em: ${APP_SRC}" >&2
-  echo "Compile o app antes ou informe o caminho do .app como argumento." >&2
+die() {
+  echo "[erro] $*" >&2
   exit 1
+}
+
+kk_as_admin() { sudo "$@"; }
+
+[[ $# -le 1 ]] || die "Uso: $0 [caminho/para/KageKoe.app]"
+[[ "$(uname -s)" == "Darwin" ]] || die "Este script só funciona no macOS."
+[[ "${EUID}" -ne 0 ]] || die "Rode sem sudo: a assinatura usa o Keychain do seu usuário. O script pede a senha quando precisar."
+[[ -d "${APP_SRC}" ]] || die "Bundle não encontrado em '${APP_SRC}'. Compile o app antes ou informe o caminho."
+for file in "${ENTITLEMENTS_APP}" "${ENTITLEMENTS_CLI}"; do
+  [[ -f "${file}" ]] || die "Entitlements ausentes: ${file}"
+done
+[[ "$(kk_plist_value "${APP_SRC}/Contents/Info.plist" CFBundleIdentifier)" == "${KK_APP_ID}" ]] \
+  || die "'${APP_SRC}' não é o KageKoe (CFBundleIdentifier diferente de ${KK_APP_ID})."
+MAIN_EXECUTABLE="$(kk_plist_value "${APP_SRC}/Contents/Info.plist" CFBundleExecutable)" \
+  || die "O Info.plist do bundle não tem CFBundleExecutable."
+[[ -f "${APP_SRC}/Contents/MacOS/${MAIN_EXECUTABLE}" ]] \
+  || die "O executável principal '${MAIN_EXECUTABLE}' não está no bundle."
+
+kk_check_leftovers "${APP_DST}" || exit 1
+
+all_identities="$(security find-identity -p codesigning "${LOGIN_KEYCHAIN}")" \
+  || die "Não consegui ler o Keychain de login."
+trusted_identities="$(security find-identity -v -p codesigning "${LOGIN_KEYCHAIN}")" \
+  || die "Não consegui ler o Keychain de login."
+ALL_HASHES="$(printf '%s\n%s\n' "${all_identities}" "${trusted_identities}" | kk_identity_hashes "${CERT_NAME}")"
+IDENTITY="$(printf '%s\n' "${trusted_identities}" | kk_identity_hashes "${CERT_NAME}")"
+[[ "$(kk_cert_decision "${ALL_HASHES}" "${IDENTITY}")" == "ready" ]] \
+  || die "O certificado '${CERT_NAME}' não está pronto. Rode antes: ./scripts/setup-macos-codesign.sh"
+
+RUN_ID="$(date +%Y%m%d%H%M%S)-$$"
+APP_NEW="${APP_DST}.new.${RUN_ID}"
+APP_BACKUP="${APP_DST}.backup.${RUN_ID}"
+STAGE_DIR=""
+HAD_PREVIOUS=0
+SWAP_STARTED=0
+COMMITTED=0
+
+kk_trap_exit kk_finish_install
+
+# Assina o item $2 do bundle $1 com o perfil dele e confere o resultado.
+sign_item() {
+  local app="$1" item="$2" profile entitlement identifier
+  local args
+  profile="$(kk_signing_profile "${app}" "${item}")" || return 1
+  entitlement="${profile%%$'\t'*}"
+  identifier="${profile#*$'\t'}"
+  args=(--force --options runtime --timestamp=none --keychain "${LOGIN_KEYCHAIN}" --sign "${IDENTITY}")
+  case "${entitlement}" in
+    app) args+=(--entitlements "${ENTITLEMENTS_APP}") ;;
+    cli) args+=(--entitlements "${ENTITLEMENTS_CLI}") ;;
+  esac
+  if [[ "${identifier}" != "-" ]]; then
+    args+=(--identifier "${identifier}")
+  fi
+  echo "      ${item#"$(dirname "${app}")/"}"
+  codesign "${args[@]}" "${item}" || return 1
+  codesign --verify --strict "${item}" || return 1
+}
+
+# Verificação estrita do bundle inteiro, mais o requisito que mantém as permissões do macOS.
+verify_app() {
+  local requirement
+  codesign --verify --deep --strict --verbose=2 "$1" || return 1
+  requirement="$(codesign -d -r- "$1" 2>/dev/null)" || return 1
+  if ! kk_requirement_is_stable "${requirement}" "${KK_APP_ID}"; then
+    echo "[erro] A assinatura não está presa ao certificado: ${requirement}" >&2
+    return 1
+  fi
+}
+
+echo "[1/5] Copiando o bundle para uma área temporária..."
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kagekoe-install.XXXXXX")"
+STAGE_APP="${STAGE_DIR}/KageKoe.app"
+# Sem atributos estendidos: a quarentena bloqueia o app, e os do Finder fazem o codesign falhar.
+ditto --norsrc --noextattr --noqtn --noacl "${APP_SRC}" "${STAGE_APP}"
+chmod -R u+w,a+rX,go-w "${STAGE_APP}"
+
+echo "[2/5] Assinando de dentro para fora com '${CERT_NAME}'..."
+SIGNING_ORDER="$(kk_signing_order "${STAGE_APP}")" || die "Não consegui listar o conteúdo do bundle."
+while IFS= read -r item; do
+  sign_item "${STAGE_APP}" "${item}" || die "Falha ao assinar ${item}. Nada mudou em /Applications."
+done <<<"${SIGNING_ORDER}"
+verify_app "${STAGE_APP}" || die "A cópia assinada não passou na verificação. Nada mudou em /Applications."
+
+echo "[3/5] Copiando para /Applications (pede senha de administrador)..."
+kk_as_admin ditto "${STAGE_APP}" "${APP_NEW}"
+kk_as_admin chown -R root:wheel "${APP_NEW}"
+
+echo "[4/5] Encerrando o KageKoe em uso (até ${STOP_TIMEOUT_SECONDS} s, para uma gravação fechar)..."
+PROCESS_NAMES="$(printf '%s\n' KageKoe kage-core kage kage-worker-stt "${MAIN_EXECUTABLE}")"
+stop_status=0
+STILL_RUNNING="$(kk_stop_processes "$(id -u)" "${PROCESS_NAMES}" "${STOP_TIMEOUT_SECONDS}")" || stop_status=$?
+if [[ "${stop_status}" -eq 1 ]]; then
+  echo "[erro] Ainda em execução; nada foi trocado:" >&2
+  printf '%s\n' "${STILL_RUNNING}" | sed 's/^/  /' >&2
+  echo "Se for uma gravação, espere ela terminar de salvar e rode de novo. Não force o encerramento." >&2
+  exit 1
+elif [[ "${stop_status}" -ne 0 ]]; then
+  die "Não consegui listar os processos; nada foi trocado."
 fi
 
-echo "[1/3] Copiando ${APP_SRC} para ${APP_DST} (requer admin)..."
-sudo rm -rf "${APP_DST}"
-sudo cp -R "${APP_SRC}" "${APP_DST}"
-sudo xattr -rd com.apple.quarantine "${APP_DST}" 2>/dev/null || true
+echo "[5/5] Trocando a versão instalada e verificando no lugar..."
+if kk_exists "${APP_DST}"; then
+  HAD_PREVIOUS=1
+fi
+SWAP_STARTED=1
+kk_swap_app "${APP_NEW}" "${APP_DST}" "${APP_BACKUP}" || die "A troca em /Applications falhou."
+verify_app "${APP_DST}" || die "O app instalado não passou na verificação."
+kk_sync_links "${BIN_DIR}" "${APP_DST}" || die "Falha ao ajustar os links em ${BIN_DIR}."
+COMMITTED=1
 
-echo "[2/3] Assinando bundle com '${CERT_NAME}' para preservar permissões TCC..."
-codesign --force --deep --options runtime --sign "${CERT_NAME}" "${APP_DST}"
-
-echo "[3/3] Validando assinatura..."
-codesign -dv --verbose=4 "${APP_DST}" 2>&1 | grep -E "Authority|Identifier" || true
-echo "[ok] KageKoe instalado em ${APP_DST}."
+if [[ "${HAD_PREVIOUS}" -eq 1 ]]; then
+  kk_remove_app_copy "${APP_BACKUP}" || echo "[aviso] Não apaguei o backup '${APP_BACKUP}'." >&2
+fi
+echo "[ok] KageKoe instalado e verificado em ${APP_DST}."

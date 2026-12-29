@@ -17,7 +17,9 @@
 //! Provedores que aceitam sessões paralelas (nuvem) podem continuar usando o `LiveTranscriber`.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -66,9 +68,32 @@ enum Job {
 }
 
 /// Fila única de reconhecimento sobre uma sessão por canal.
+///
+/// Largar sem [`Self::finish`] abandona a fila (ver [`RecognizerMonitor::abandon`]) e não espera.
 pub struct SequentialRecognizer {
     jobs: Sender<Job>,
     worker: Option<JoinHandle<SequentialStats>>,
+    monitor: RecognizerMonitor,
+}
+
+/// Acompanha a thread do reconhecedor por fora, mesmo depois de ele ser largado.
+#[derive(Debug, Clone)]
+pub struct RecognizerMonitor {
+    abandoned: Arc<AtomicBool>,
+    alive: Weak<()>,
+}
+
+impl RecognizerMonitor {
+    /// A thread ainda existe, com as sessões do provedor abertas.
+    pub fn is_running(&self) -> bool {
+        self.alive.strong_count() > 0
+    }
+
+    /// Desiste das falas pendentes: a thread termina assim que o provedor devolver o controle.
+    /// Não espera.
+    pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
 }
 
 impl SequentialRecognizer {
@@ -90,14 +115,29 @@ impl SequentialRecognizer {
         final_grace: Duration,
     ) -> Self {
         let (jobs, job_rx) = channel();
+        let alive = Arc::new(());
+        let monitor = RecognizerMonitor {
+            abandoned: Arc::new(AtomicBool::new(false)),
+            alive: Arc::downgrade(&alive),
+        };
+        let abandoned = Arc::clone(&monitor.abandoned);
         let worker = std::thread::Builder::new()
             .name("kage-stt-sequential".into())
-            .spawn(move || Worker::new(sessions, output, final_grace).run(job_rx, results))
+            .spawn(move || {
+                // Largado por último, depois das sessões do provedor (que o `run` consome).
+                let _alive = alive;
+                Worker::new(sessions, output, final_grace).run(job_rx, results, &abandoned)
+            })
             .expect("falha ao criar a thread de reconhecimento");
         Self {
             jobs,
             worker: Some(worker),
+            monitor,
         }
+    }
+
+    pub fn monitor(&self) -> RecognizerMonitor {
+        self.monitor.clone()
     }
 
     /// Enfileira uma fala completa (lote). Nunca bloqueia.
@@ -136,10 +176,11 @@ impl SequentialRecognizer {
 }
 
 impl Drop for SequentialRecognizer {
+    /// Não espera a thread: o provedor pode estar travado, e ninguém mais lê os resultados.
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
+        if self.worker.is_some() {
+            self.monitor.abandon();
             let _ = self.jobs.send(Job::Shutdown);
-            let _ = worker.join();
         }
     }
 }
@@ -204,9 +245,14 @@ impl<S: StreamingSttSession> Worker<S> {
         }
     }
 
-    fn run(mut self, jobs: Receiver<Job>, results: Receiver<SttStreamEvent>) -> SequentialStats {
+    fn run(
+        mut self,
+        jobs: Receiver<Job>,
+        results: Receiver<SttStreamEvent>,
+        abandoned: &AtomicBool,
+    ) -> SequentialStats {
         let mut shutting_down = false;
-        loop {
+        while !abandoned.load(Ordering::Acquire) {
             while let Ok(ev) = results.try_recv() {
                 self.on_result(ev);
             }
@@ -396,10 +442,32 @@ impl<S: StreamingSttSession> Worker<S> {
     }
 
     fn check_deadline(&mut self) {
-        if let State::Awaiting { deadline, .. } = self.state {
+        if let State::Awaiting {
+            channel,
+            utterance,
+            deadline,
+            ..
+        } = self.state
+        {
             if Instant::now() >= deadline {
                 self.stats.timeouts += 1;
                 self.state = State::Idle;
+                // Final vazio no lugar do que não veio: só apaga a legenda da fala. Como todo final
+                // sem fala, não vira frase (por isso os tempos não importam).
+                let _ = self.output.send(SttStreamEvent {
+                    channel,
+                    utterance_id: utterance,
+                    start_ms: 0,
+                    end_ms: 0,
+                    text: String::new(),
+                    is_final: true,
+                    confidence: None,
+                    provider: self
+                        .sessions
+                        .get(&channel)
+                        .map_or("", |s| s.provider_id())
+                        .into(),
+                });
             }
         }
     }
@@ -609,7 +677,7 @@ mod tests {
     #[test]
     fn missing_final_times_out_instead_of_blocking_the_queue() {
         let (_res_tx, res_rx) = channel();
-        let (out_tx, _out_rx) = channel();
+        let (out_tx, out_rx) = channel();
         let sessions = HashMap::from([(AudioChannelSource::LocalMic, SilentSession)]);
         let grace = Duration::from_millis(200);
         let recognizer = SequentialRecognizer::spawn_with_grace(sessions, res_rx, out_tx, grace);
@@ -618,10 +686,84 @@ mod tests {
         let started = Instant::now();
         let stats = recognizer.finish();
         assert_eq!(
-            stats.timeouts, 2,
+            stats,
+            SequentialStats {
+                submitted: 2,
+                timeouts: 2,
+                ..SequentialStats::default()
+            },
             "cada fala sem final estoura o prazo e a fila segue"
         );
+        // A legenda de cada uma é apagada por um final vazio.
+        let ends: Vec<_> = out_rx
+            .try_iter()
+            .map(|e| (e.utterance_id, e.is_final, e.text))
+            .collect();
+        assert_eq!(ends, [(0, true, String::new()), (1, true, String::new())]);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn abandoning_ends_a_backlog_without_waiting_for_it() {
+        let (_res_tx, res_rx) = channel();
+        let (out_tx, _out_rx) = channel();
+        let sessions = HashMap::from([(AudioChannelSource::LocalMic, SilentSession)]);
+        // Sem abandonar, cada fala esperaria a margem inteira.
+        let grace = Duration::from_secs(3_600);
+        let recognizer = SequentialRecognizer::spawn_with_grace(sessions, res_rx, out_tx, grace);
+        let monitor = recognizer.monitor();
+        for i in 0..100 {
+            recognizer.submit(chunk(AudioChannelSource::LocalMic, i * 200, 100));
+        }
+        assert!(monitor.is_running());
+        let finishing = std::thread::spawn(move || recognizer.finish());
+        monitor.abandon();
+        finishing.join().unwrap();
+        assert!(!monitor.is_running());
+    }
+
+    /// Sessão cujo `Drop` só termina quando o teste deixa.
+    struct StuckDrop(Receiver<()>);
+
+    impl Drop for StuckDrop {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+
+    impl StreamingSttSession for StuckDrop {
+        fn provider_id(&self) -> &'static str {
+            "stuck"
+        }
+        fn begin_utterance(&mut self, _: u64, _: u64) -> Result<(), ProviderFailure> {
+            Ok(())
+        }
+        fn push_audio(&mut self, _: &[f32]) -> Result<(), ProviderFailure> {
+            Ok(())
+        }
+        fn end_utterance(&mut self) -> Result<(), ProviderFailure> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dropping_the_recognizer_never_waits_and_the_monitor_sees_the_stuck_thread() {
+        let (_res_tx, res_rx) = channel();
+        let (out_tx, _out_rx) = channel();
+        let (release, gate) = channel();
+        let sessions = HashMap::from([(AudioChannelSource::LocalMic, StuckDrop(gate))]);
+        let recognizer = SequentialRecognizer::spawn(sessions, res_rx, out_tx);
+        let monitor = recognizer.monitor();
+        drop(recognizer);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(monitor.is_running(), "as sessões ainda não foram fechadas");
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while monitor.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Sessão que manda uma parcial a cada bloco de áudio e o final ao fechar. Opcionalmente, o

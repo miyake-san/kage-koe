@@ -13,61 +13,16 @@ use kage_core_audio::macos::MacProcessTapBackend;
 use kage_core_audio::{BackendEvent, BackendEventSink, CaptureConfig};
 use kage_core_bus::{AudioChannelSource, CaptureMode, CoreEvent, EventBus, SessionMetadata};
 use kage_core_cli::bleed::BleedGateConfig;
+use kage_core_cli::config::CoreConfig;
 use kage_core_cli::live;
-use kage_core_cli::recording::{
-    self, ActiveRecording, ChannelLanguages, Pumped, RecordingRequest, Transcription,
-};
+use kage_core_cli::live_session::live_transcription;
+use kage_core_cli::recording::{self, ActiveRecording, Pumped, RecordError, RecordingRequest};
 use kage_core_cli::stream_notice;
 use kage_core_storage::{SessionStore, SqliteSessionStore};
-use kage_core_vad::{VadConfig, VoiceActivityDetector};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::RecordArgs;
-
-/// Transcrição ao vivo montada: o VAD em uso e o backend do Apple Speech de cada canal.
-struct LiveStt {
-    transcription: Transcription,
-    vad_name: &'static str,
-    backends: live::ChannelBackends,
-}
-
-/// Monta a transcrição ao vivo, ou explica por que ela ficou desligada (o áudio grava assim mesmo).
-fn transcription(
-    mode: CaptureMode,
-    languages: &ChannelLanguages,
-    bleed_gate: Option<BleedGateConfig>,
-) -> Result<LiveStt, String> {
-    let channels = recording::channels_for(mode);
-    // Cada idioma usado (mic e, no dual-track, o do sistema) precisa de um backend pronto.
-    live::ensure_speech_ready_for(languages, channels)?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (recognizer, backends) =
-        live::apple_sequential_with_backends(languages, channels, true, tx)
-            .map_err(|e| format!("Apple Speech: {e}"))?;
-    let vad = VadConfig::meeting_default();
-    let mut vad_name = "";
-    let detectors = channels
-        .iter()
-        .map(|&ch| {
-            let (detector, name) = live::make_vad(&vad);
-            vad_name = name;
-            let detector: Box<dyn VoiceActivityDetector> = Box::new(detector);
-            (ch, detector)
-        })
-        .collect();
-    Ok(LiveStt {
-        transcription: Transcription {
-            recognizer,
-            events: rx,
-            vad,
-            detectors,
-            bleed_gate,
-        },
-        vad_name,
-        backends,
-    })
-}
 
 /// `{"mic": "analyzer", "remote": "legacy"}` para a saída `--json`.
 fn backends_json(backends: &live::ChannelBackends) -> serde_json::Value {
@@ -230,6 +185,7 @@ fn status_line(rec: &ActiveRecording, elapsed: Duration, caption: &Caption) {
 pub async fn run(
     store: SqliteSessionStore,
     args: RecordArgs,
+    config: CoreConfig,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mode = if args.mic_only {
@@ -237,13 +193,18 @@ pub async fn run(
     } else {
         CaptureMode::MeetingDualTrack
     };
-    let languages = ChannelLanguages::new(args.lang.clone(), args.lang_remote.clone());
-    let bleed_gate = BleedGateConfig::from_flags(args.no_bleed_gate, args.bleed_ratio)?;
+    let languages = config.languages();
+    let bleed_gate = BleedGateConfig::from_flags(!config.bleed_gate.value, args.bleed_ratio)?;
     let stt = if args.no_transcribe {
         None
     } else {
-        match transcription(mode, &languages, bleed_gate) {
-            Ok(t) => Some(t),
+        match live_transcription(mode, &languages, bleed_gate, config.vad_paths().as_ref()) {
+            Ok(t) => {
+                for warning in &t.warnings {
+                    eprintln!("⚠ {warning}");
+                }
+                Some(t)
+            }
             Err(e) => {
                 eprintln!("⚠ transcrição desligada: {e}\n  O áudio será gravado mesmo assim.");
                 None
@@ -282,7 +243,7 @@ pub async fn run(
         capture: CaptureConfig {
             mode,
             target_process_pids: args.pids.clone(),
-            mic_device: args.mic.clone(),
+            mic_device: config.mic_device.value.clone(),
             ..CaptureConfig::default()
         },
         backend_events: Some(backend_events),
@@ -344,6 +305,13 @@ pub async fn run(
                 let p = rec.pump().await;
                 show(&p, json, &mut caption);
                 show_bus(&mut events, json);
+                if let Some(reason) = rec.audio_failure() {
+                    if !json {
+                        clear_line();
+                    }
+                    eprintln!("⚠ o áudio parou de ser gravado: {reason}\n  Encerrando a sessão.");
+                    break;
+                }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
                 }
@@ -365,7 +333,13 @@ pub async fn run(
         print!("  … encerrando: fechando o áudio e terminando as últimas frases");
         let _ = std::io::stdout().flush();
     }
-    let outcome = rec.stop(|p| show(p, json, &mut caption)).await?;
+    let outcome = match rec.stop(|p| show(p, json, &mut caption)).await {
+        Err(e @ RecordError::AudioIncomplete { .. }) if !json => {
+            clear_line();
+            return Err(e.into());
+        }
+        other => other?,
+    };
     show_bus(&mut events, json);
 
     let f = &outcome.finalized;

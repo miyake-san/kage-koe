@@ -25,7 +25,7 @@
 
 **1º passo (o que falta):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status).
 1. **Troca de saída em hardware (§4.0):** ✅ validada em 2026-12-24 (sessão `5680cb95`). **O Marco 0 está fechado.**
-2. **Onda 2:** os lotes 4 a 8 estão na `main` (PR #3) e o **lote 9** (T40–T42) está integrado na branch local; ver [`tarefas.md`](tarefas.md). O lote 9 foi validado em hardware em 2026-12-28. Falta em hardware o bleed gate (T16, §2n).
+2. **Onda 2:** os lotes 4 a 8 estão na `main` (PR #3); os **lotes 9** (T40–T42, validado em hardware em 2026-12-28) e **10** (T43–T46, base do app) estão integrados na branch `miyake-san/onda2-lote10`; ver [`tarefas.md`](tarefas.md). Falta em hardware o bleed gate (T16, §2n).
 3. **Próximo: finalizar o app.** O que existe, o que falta, a ordem dos lotes e as decisões necessárias estão em [`plano-app.md`](plano-app.md). `kage summarize`, o consumidor das filas e o motor de workflows (RFC 08) vêm depois.
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
@@ -33,7 +33,7 @@
   - `kage_core_cli::recording` (lib, sem dependência de SO): `start(store, bus, backend, request, Option<Transcription>)` → `ActiveRecording` com `pump()` (finais → `append_segments` → `TranscriptSegmentReady`) e `stop(on_progress)` (backend → ingestão → `finish()` da fila → `finalize_session` → `SessionCompleted`). Falha do STT nunca para o áudio; sem permissão de fala, grava só o áudio. O `Drop` para a captura se o `stop` não for chamado.
   - `src/record.rs` (só `macos-live`): interface de terminal. `tcc::ensure_responsible_or_exit()` roda no `main` antes do runtime tokio, só para comandos que pedem TCC; SIGINT/SIGTERM encerram com limpeza e um 2º Ctrl+C sai na hora.
   - `kage-core-audio`/`-bus`/`-stt`/`-vad` viraram dependências fixas da CLI (Rust puro sem as features), para que o orquestrador seja testado em qualquer SO; `Box<dyn VoiceActivityDetector>` agora implementa a trait.
-- **Ainda não feito:** o `record` não consome o `CommandBus` (chama o orquestrador direto). Um ator que traduza `StartSession`/`StopSession` para `recording::start`/`stop` fica para o app do Marco 1, que é quem precisa de comandos vindos de hotkeys/UI.
+- **Para o app:** `session_actor` (T44) traduz os comandos do `CommandBus` para o orquestrador. O `record` continua chamando o orquestrador direto.
 
 **Decisões em aberto do mantenedor** (não decida sozinho):
 - **Decisão 4 — identidade TCC das CLIs:** hoje o `Info.plist` usa o `CFBundleIdentifier` provisório `dev.miyake.kagekoe.core`.
@@ -59,7 +59,7 @@
 
 Automáticos, sem prompt de permissão. Todos devem ficar verdes; o `verify-boundaries` termina em `verify-boundaries: OK`, e o teste de áudio lista os microfones:
 ```bash
-git switch miyake-san/onda2-lote9
+git switch miyake-san/onda2-lote10
 cargo test --workspace
 ./scripts/verify-boundaries.sh
 swift build --package-path native/macos-bridge
@@ -90,7 +90,7 @@ Leitura mínima, nesta ordem:
 | Marco | Status | Observação |
 |---|---|---|
 | **0** — Core headless | ✅ **fechado em 2026-12-24** | Último item: troca de saída durante a captura (§4.0), alto-falante ↔ fone, sessão `5680cb95` |
-| **1** — App stealth macOS | 🟡 **planejado** | A fatia 3 (Speech e worker do Whisper) já existe pela CLI; faltam assinatura, casca e interface. Plano: [`plano-app.md`](plano-app.md) |
+| **1** — App stealth macOS | 🟡 **planejado** | A fatia 3 (Speech e worker do Whisper) já existe pela CLI, e o lote 10 trouxe a base (assinatura, ator, detalhe, configuração); faltam casca, interface e bundle. Plano: [`plano-app.md`](plano-app.md) |
 | **2** — Router + Summarizer + Conversor + Scheduler + `kage` | 🟡 **blocos de base prontos** | Onda 1 integrou: router resiliente (T05), storage v2 + filas (T06), cofre (T11), summarizer (T07), conversor HTML/TXT/SRT/VTT/PDF (T03/T04), scheduler (T08). Onda 2 (lotes 4 e 5) ligou: emissor IR → Typst, DOCX, `kage convert` com PDF isolado, filas em SQLite com fencing, clientes LLM BYOK e resumo persistido. Faltam o consumidor das filas, `kage summarize` e o motor de workflows |
 | **3** — Calendários + Windows/Linux + Diarização | 🟡 **fatia 1 parcial** | T09 trouxe RRULE/fusos/links/dedup/`.ics` local; faltam OAuth, CalDAV, EventKit, cache SQLite e `MeetingAutomationEngine` |
 | **4** — Voice Studio + Ditado + MCP + Criptografia | ⚪ Não iniciado | Depende dos Marcos 2–3 |
@@ -108,6 +108,7 @@ Leitura mínima, nesta ordem:
 | **Lote 5 (onda 2)** | **T25** `895718c`+`9719b5a` → `02a248e`,`47b8a81` (contrato da `DurableJobQueue` com fencing, `ProviderFailure::Unavailable`); **T24** `860d124`+`6b7bebc` → `7429b0d`,`e726186` (disco antes da análise, pânico do sink isolado); **T16** `f82888e` → `825d7dd` (idioma por canal e bleed gate; ⏳ hardware); **T21** `6baea7e`+`446c5bb` → `09d4f0d`,`c477116` (PDF num worker com timeout e limite de memória; ⏳ CI Linux); **T15** `7dc3931`+`d832799` → `ec6e820`,`8808428` (`kage-mod-llm` e resumo persistido) |
 | **Lote 6 (onda 2)** | **6a:** T30 `d4e877b` → `7795dde` (checkout SHA-256 no CI; ⏳ GitHub); T29 `156ca0a`+`6be4fd7` → `c9d9785`,`d4a4ce9` (`TranscriptSegment.language`, storage v4); T27 `c37e2fc` → `96e38b9` (`DocumentIr` estruturado); T19 `37e2f85`+`59733bb` → `db4e9ec`,`3dff339` (logs com redação). **6b:** T26 `9eaff67` → `7981475` (`kage-worker-protocol`); T18 `e3caf64` → `0e4c45b` (`transcribe --session`; ⏳ hardware); T22 `9e26c2f` → `a0aa7e5` (`speech status/install`, ABI do Speech v3; ⏳ hardware). **6c:** T28 `08ac3d2` → `675acd6` (análise num thread próprio); T23 `1413ec1` → `3dcb5e0` (`transcribe --engine whisper`; ⏳ hardware) |
 | **Lote 9 (onda 2)** | **T41** `2b7ad26` → `6e5b725` (VAD de energia não aprende fala contínua como ruído); **T42** `cb717e6` → `2e74039` (aviso de zeros no meio da sessão); **T40** `7be7b63`+`ee71489` → `a48a83b`,`93d1728` (mic segue a entrada padrão). Hardware ✅ 2026-12-28 (T41 só em áudio gravado) |
+| **Lote 10 (onda 2)** | **T43** `805002e`,`5febf05` (assinatura e instalação; ⏳ execução do mantenedor); **T46** `b7ffc97` (`config.toml`); **T45** `e3ff19a`,`9ffdcde` (detalhe da sessão e marcadores) e a correção da recuperação `bf3e426`,`afc506d`; **T44** `7098781`,`c181900`,`7a5bbe3` (ator de sessão; ⏳ hardware com o app) |
 | `0684a8f` | RFCs 01–07, as 4 decisões aceitas, os desvios, ADRs 0004–0008 e a config de exemplo |
 | `232df7c` | Fatia 1: `kage-core-bus`, `kage-core-storage` e CLI `kage-core` (`status`/`doctor`/`sessions`/`search`), mais `verify-boundaries` |
 | `d178f57` | Fatia 2: SwiftPM dividido em 5 alvos, Process Tap em `KageMacAudio` e feature `macos-process-tap` |

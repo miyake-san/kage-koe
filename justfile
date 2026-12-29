@@ -35,5 +35,9 @@ setup-macos-codesign:
     ./scripts/setup-macos-codesign.sh
 
 # Instalação idempotente do app no macOS (com permissão de admin em /Applications)
-install-macos:
-    ./scripts/install-macos.sh
+install-macos app="apps/desktop/src-tauri/target/release/bundle/macos/KageKoe.app":
+    ./scripts/install-macos.sh "{{app}}"
+
+# Testa os scripts de assinatura e instalação sem tocar no Keychain nem em /Applications
+test-scripts:
+    /bin/bash scripts/tests/run.sh

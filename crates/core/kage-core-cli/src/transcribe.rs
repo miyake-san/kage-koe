@@ -1,7 +1,7 @@
 //! Interface de terminal do `kage-core transcribe` com o Apple Speech (só `macos-live`).
 //!
 //! Monta o motor real de Apple Speech (`SequentialRecognizer`, `partials = false`) e um detector
-//! de VAD por canal (`live::make_vad`: Silero se configurado, senão energia), e delega a lógica
+//! de VAD por canal (`live::make_vad`: Silero se encontrado, senão energia), e delega a lógica
 //! independente de SO para [`super::transcription::transcribe_file`] (arquivo → sessão nova) e
 //! [`super::transcription::transcribe_session`] (`--session <id>` → troca o transcript). O
 //! `--engine whisper` não passa por aqui: ver [`super::transcription::whisper`].
@@ -9,6 +9,7 @@
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 
+use crate::config::VadPaths;
 use crate::live;
 use crate::recording::ChannelLanguages;
 use crate::transcription::{
@@ -84,13 +85,13 @@ impl SttEngine for AppleBatchStt {
     }
 }
 
-/// Um detector de VAD por canal (Silero se configurado; senão energia).
-pub fn make_vads(sources: &[AudioChannelSource]) -> ChannelVads {
+/// Um detector de VAD por canal (Silero com `vad_paths`; senão energia).
+pub fn make_vads(sources: &[AudioChannelSource], vad_paths: Option<&VadPaths>) -> ChannelVads {
     let config = VadConfig::meeting_default();
     sources
         .iter()
         .map(|&s| {
-            let (vad, _name) = live::make_vad(&config);
+            let (vad, _name) = live::make_vad(&config, vad_paths);
             (s, Box::new(vad) as Box<dyn VoiceActivityDetector>)
         })
         .collect()
@@ -119,11 +120,12 @@ fn apple_engine(
 pub async fn run(
     store: Arc<dyn SessionStore>,
     args: TranscribeArgs,
+    vad_paths: Option<&VadPaths>,
     json: bool,
 ) -> Result<TranscribeOutcome, TranscribeError> {
     let sources = transcription::channel_sources(&args.input, args.channel)?;
     let engine = apple_engine(&args.languages, &sources)?;
-    let vads = make_vads(&sources);
+    let vads = make_vads(&sources, vad_paths);
     transcription::transcribe_file(store, args, engine, vads, &apple_info(), json).await
 }
 
@@ -132,13 +134,14 @@ pub async fn run(
 pub async fn run_session(
     store: Arc<dyn SessionStore>,
     args: RetranscribeArgs,
+    vad_paths: Option<&VadPaths>,
     json: bool,
 ) -> Result<RetranscribeOutcome, TranscribeError> {
     // Valida a sessão antes de montar o reconhecedor: erro claro e rápido, sem STT.
     let target = transcription::find_session_audio(store.as_ref(), &args.session).await?;
     let sources = transcription::channel_sources(&target.audio_path, args.mono_channel(&target))?;
     let engine = apple_engine(&args.languages, &sources)?;
-    let vads = make_vads(&sources);
+    let vads = make_vads(&sources, vad_paths);
     transcription::transcribe_session(store, args, &target, engine, vads, &apple_info(), json).await
 }
 

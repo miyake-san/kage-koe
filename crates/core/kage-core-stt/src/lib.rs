@@ -21,7 +21,7 @@ pub use whisper_worker::{
 pub use models::HttpModelManager;
 pub use models::{ModelCatalogEntry, ModelManager, ModelManagerError};
 
-pub use sequential::{SequentialRecognizer, SequentialStats};
+pub use sequential::{RecognizerMonitor, SequentialRecognizer, SequentialStats};
 
 pub use streaming::{LiveStats, LiveTranscriber, StreamingSttSession, SttStreamEvent};
 

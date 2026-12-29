@@ -94,7 +94,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -246,6 +246,8 @@ fn pending_samples(tracks: &[Track], disk: &DiskPath) -> u64 {
 
 pub struct AudioIngestWorker {
     stop: Arc<AtomicBool>,
+    /// Por que a ingestão parou sem fechar o `audio.wav` (disco cheio, pânico).
+    failure: Arc<OnceLock<String>>,
     handle: JoinHandle<Result<IngestReport, AudioError>>,
 }
 
@@ -270,6 +272,15 @@ impl AudioIngestWorker {
                 "nenhuma trilha de entrada configurada".into(),
             ));
         }
+        Self::launch(config, tracks, sink, bus)
+    }
+
+    fn launch(
+        config: IngestConfig,
+        tracks: Vec<Track>,
+        sink: Box<dyn AnalysisSink>,
+        bus: Option<EventBus>,
+    ) -> Result<Self, AudioError> {
         let stereo = tracks.len() == 2;
         let recorder = WavPartRecorder::create(
             &config.session_dir,
@@ -281,10 +292,32 @@ impl AudioIngestWorker {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let failure = Arc::new(OnceLock::new());
+        let thread_failure = Arc::clone(&failure);
         let handle = std::thread::Builder::new()
             .name("kage-audio-ingest".into())
-            .spawn(move || run(config, tracks, recorder, analysis, bus, stop_flag))?;
-        Ok(Self { stop, handle })
+            .spawn(move || {
+                run(
+                    config,
+                    tracks,
+                    recorder,
+                    analysis,
+                    bus,
+                    &stop_flag,
+                    &thread_failure,
+                )
+            })?;
+        Ok(Self {
+            stop,
+            failure,
+            handle,
+        })
+    }
+
+    /// Por que a ingestão morreu, se morreu: nada mais é gravado, e o que já estava em disco fica
+    /// no `audio.wav.part`. Não espera; consulte durante a gravação.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
     }
 
     /// Sinaliza parada, drena o que restou nos anéis e finaliza `audio.wav`.
@@ -1083,17 +1116,17 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Tudo que o laço de ingestão move entre a entrada e o gravador/análise de uma sessão.
-struct Pipeline {
+struct Pipeline<'a> {
     tracks: Vec<Track>,
     disk: DiskPath,
     recorder: WavPartRecorder,
-    analysis: Analysis,
+    analysis: &'a mut Analysis,
     gauge: PendingGauge,
     /// `max_track_lead_ms` em frames do disco.
     lead_frames: u64,
 }
 
-impl Pipeline {
+impl Pipeline<'_> {
     /// Move o que a trilha `idx` produziu para o caminho do disco e para a fila de espera da
     /// análise.
     fn stage(&mut self, idx: usize) {
@@ -1217,14 +1250,93 @@ impl Pipeline {
     }
 }
 
+/// O que sobra quando o `audio.wav` está fechado.
+struct Recorded {
+    recording: RecordingSummary,
+    tracks: Vec<Track>,
+    disk: DiskPath,
+    alerts: Vec<AudioChannelSource>,
+    pending_peak_samples: u64,
+}
+
 fn run(
     config: IngestConfig,
     tracks: Vec<Track>,
     recorder: WavPartRecorder,
-    analysis: Analysis,
+    mut analysis: Analysis,
     bus: Option<EventBus>,
-    stop: Arc<AtomicBool>,
+    stop: &AtomicBool,
+    failure: &OnceLock<String>,
 ) -> Result<IngestReport, AudioError> {
+    let recorded = catch_unwind(AssertUnwindSafe(|| {
+        record(&config, tracks, recorder, &mut analysis, bus, stop)
+    }))
+    .unwrap_or_else(|payload| {
+        Err(AudioError::PermissionOrSilence(format!(
+            "thread de ingestão entrou em pânico: {}",
+            panic_message(payload.as_ref())
+        )))
+    });
+    if let Err(e) = &recorded {
+        // Antes de esperar a análise: o aviso ao usuário não pode atrasar.
+        let _ = failure.set(e.to_string());
+    }
+    // A gravação terminou (ou morreu): o resto da análise vai para a fila (aqui o envio pode
+    // esperar vaga) e o sink a esvazia até o prazo; depois ele é descartado no próprio thread. Com
+    // erro também, para que as últimas falas do que já foi gravado cheguem à transcrição.
+    let deadline = analysis.start_drain();
+    let Recorded {
+        recording,
+        mut tracks,
+        disk,
+        alerts,
+        pending_peak_samples,
+    } = match recorded {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            analysis.close(deadline);
+            return Err(e);
+        }
+    };
+    for track in tracks.iter_mut() {
+        analysis.deliver(track, None, Some(deadline));
+    }
+    let summary = analysis.close(deadline);
+
+    let received = |ch: AudioChannelSource| {
+        tracks
+            .iter()
+            .filter(|t| t.channel == ch)
+            .map(|t| t.consumer.stats().received_frames.load(Ordering::Relaxed))
+            .sum()
+    };
+    Ok(IngestReport {
+        recording,
+        mic_frames_received: received(AudioChannelSource::LocalMic),
+        system_frames_received: received(AudioChannelSource::SystemAudio),
+        dropped_frames: tracks
+            .iter()
+            .map(|t| t.consumer.stats().dropped_frames.load(Ordering::Relaxed))
+            .sum(),
+        padded_frames: disk.padded_frames() + tracks.iter().map(|t| t.aligned_frames).sum::<u64>(),
+        gap_filled_ms: tracks.iter().map(|t| t.gap_filled_ms).sum(),
+        silence_alerts: alerts,
+        analysis_disabled: summary.disabled,
+        analysis_delay: summary.delay,
+        analysis_dropped_ms: summary.dropped_ms,
+        pending_peak_samples,
+    })
+}
+
+/// Grava até o fim da captura e fecha o `audio.wav`.
+fn record(
+    config: &IngestConfig,
+    tracks: Vec<Track>,
+    recorder: WavPartRecorder,
+    analysis: &mut Analysis,
+    bus: Option<EventBus>,
+    stop: &AtomicBool,
+) -> Result<Recorded, AudioError> {
     let stereo = tracks.len() == 2;
     let ms_to_disk_frames = |ms: u64| (ms * u64::from(config.disk_sample_rate_hz) / 1000) as usize;
     let lead_frames = ms_to_disk_frames(config.max_track_lead_ms);
@@ -1348,7 +1460,7 @@ fn run(
         mut tracks,
         mut disk,
         mut recorder,
-        mut analysis,
+        analysis,
         gauge,
         ..
     } = pipe;
@@ -1362,35 +1474,11 @@ fn run(
     disk.drain(true);
     disk.write(&mut recorder)?;
     let recording = recorder.finish()?;
-    // O arquivo está completo: o resto da análise vai para a fila (aqui o envio pode esperar
-    // vaga) e o sink a esvazia até o prazo; depois ele é descartado no próprio thread.
-    let deadline = analysis.start_drain();
-    for track in tracks.iter_mut() {
-        analysis.deliver(track, None, Some(deadline));
-    }
-    let summary = analysis.close(deadline);
-
-    let received = |ch: AudioChannelSource| {
-        tracks
-            .iter()
-            .filter(|t| t.channel == ch)
-            .map(|t| t.consumer.stats().received_frames.load(Ordering::Relaxed))
-            .sum()
-    };
-    Ok(IngestReport {
+    Ok(Recorded {
         recording,
-        mic_frames_received: received(AudioChannelSource::LocalMic),
-        system_frames_received: received(AudioChannelSource::SystemAudio),
-        dropped_frames: tracks
-            .iter()
-            .map(|t| t.consumer.stats().dropped_frames.load(Ordering::Relaxed))
-            .sum(),
-        padded_frames: disk.padded_frames() + tracks.iter().map(|t| t.aligned_frames).sum::<u64>(),
-        gap_filled_ms: tracks.iter().map(|t| t.gap_filled_ms).sum(),
-        silence_alerts: alerts,
-        analysis_disabled: summary.disabled,
-        analysis_delay: summary.delay,
-        analysis_dropped_ms: summary.dropped_ms,
+        tracks,
+        disk,
+        alerts,
         pending_peak_samples: gauge.peak,
     })
 }
@@ -1466,6 +1554,125 @@ mod tests {
         backend.wait_finished();
         backend.stop().unwrap();
         worker.stop().unwrap()
+    }
+
+    #[test]
+    fn a_dead_ingestion_says_why_without_waiting_for_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let inputs = IngestInputs {
+            mic: Some(mic_c),
+            system: None,
+        };
+        let worker = AudioIngestWorker::spawn(
+            config(dir.path(), CaptureMode::MicOnly),
+            inputs,
+            Box::new(NullAnalysisSink),
+            None,
+        )
+        .unwrap();
+        mic_p.push_interleaved(48_000, 1, &[0.5; 480], 0);
+        assert_eq!(worker.failure(), None);
+
+        // O `audio.wav` não pode ser criado: a ingestão termina com erro.
+        std::fs::create_dir(dir.path().join(FINAL_FILE)).unwrap();
+        drop(mic_p);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.failure().is_none() {
+            assert!(Instant::now() < deadline, "a falha não apareceu");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dir.path().join(PART_FILE).exists());
+        assert!(matches!(worker.stop(), Err(AudioError::Io(_))));
+    }
+
+    /// Com a análise atrasada, a falha aparece na hora, e o `stop` ainda espera o sink receber o que
+    /// já estava na fila e ser descartado (é o `Drop` dele que fecha as últimas falas).
+    #[test]
+    fn a_dead_ingestion_still_drains_the_analysis() {
+        struct LateSink {
+            gate: Receiver<()>,
+            frames: Arc<AtomicUsize>,
+            closed: Arc<AtomicBool>,
+        }
+        impl AnalysisSink for LateSink {
+            fn on_audio(&mut self, _: AudioChannelSource, samples: &[f32], _: u64) {
+                let _ = self.gate.recv();
+                self.frames.fetch_add(samples.len(), Ordering::SeqCst);
+            }
+        }
+        impl Drop for LateSink {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(200));
+                self.closed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mic_p, mic_c) = pcm_ring(DEFAULT_RING_PACKETS);
+        let (release, gate) = mpsc::channel();
+        let frames = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut cfg = config(dir.path(), CaptureMode::MicOnly);
+        cfg.analysis_drain_timeout = Duration::from_secs(60);
+        let worker = AudioIngestWorker::spawn(
+            cfg,
+            IngestInputs {
+                mic: Some(mic_c),
+                system: None,
+            },
+            Box::new(LateSink {
+                gate,
+                frames: Arc::clone(&frames),
+                closed: Arc::clone(&closed),
+            }),
+            None,
+        )
+        .unwrap();
+        // 1 s em blocos de 100 ms, dando tempo de cada um ir ao disco e à fila da análise.
+        for i in 0..10 {
+            mic_p.push_interleaved(48_000, 1, &[0.5; 4_800], i * 100_000_000);
+            wait_ring_drained(&mic_p);
+        }
+        std::fs::create_dir(dir.path().join(FINAL_FILE)).unwrap();
+        drop(mic_p);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while worker.failure().is_none() {
+            assert!(Instant::now() < deadline, "o aviso esperou a análise");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(frames.load(Ordering::SeqCst), 0, "o sink ainda espera");
+
+        drop(release);
+        assert!(worker.stop().is_err());
+        assert!(closed.load(Ordering::SeqCst), "o sink não foi fechado");
+        let heard = frames.load(Ordering::SeqCst);
+        assert!(heard >= 12_000, "só {heard} de 16.000 frames");
+    }
+
+    #[test]
+    fn a_panic_in_the_ingestion_thread_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path(), CaptureMode::MicOnly);
+        // Três trilhas não existem: o caminho do disco só tem lugar para duas e entra em pânico.
+        let (mut producers, tracks): (Vec<_>, Vec<_>) = (0..3)
+            .map(|_| {
+                let (producer, consumer) = pcm_ring(DEFAULT_RING_PACKETS);
+                let track = Track::new(AudioChannelSource::LocalMic, consumer, &cfg);
+                (producer, track)
+            })
+            .unzip();
+        let worker =
+            AudioIngestWorker::launch(cfg, tracks, Box::new(NullAnalysisSink), None).unwrap();
+        producers[2].push_interleaved(48_000, 1, &[0.5; 480], 0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while worker.failure().is_none() {
+            assert!(Instant::now() < deadline, "a falha não apareceu");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.failure().unwrap().contains("pânico"));
+        assert!(dir.path().join(PART_FILE).exists());
+        assert!(worker.stop().is_err());
     }
 
     /// Uma entrega ao sink: frames de análise do canal até o fim do bloco e frames que o

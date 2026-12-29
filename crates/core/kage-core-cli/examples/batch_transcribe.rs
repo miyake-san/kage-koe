@@ -7,12 +7,14 @@
 //! ```bash
 //! cargo run -p kage-core-cli --features macos-live --example batch_transcribe -- <audio.wav|audio.flac> [pt-BR]
 //! ```
+//! Sem o idioma, vale o do `config.toml` (o do mic, nos dois canais).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
 use kage_core_bus::AudioChannelSource;
+use kage_core_cli::config::{self, Overrides};
 use kage_core_cli::transcribe::AppleBatchSttEngine;
 use kage_core_cli::transcription::{self, SttEngine, TranscribeRequest};
 use kage_core_storage::{SqliteSessionStore, WorkspacePaths};
@@ -28,7 +30,6 @@ fn main() {
         eprintln!("uso: batch_transcribe <audio.wav|audio.flac> [pt-BR]");
         std::process::exit(2);
     };
-    let locale = args.next().unwrap_or_else(|| "pt-BR".to_string());
     let exe_dir = std::env::current_exe().ok();
     let exe_dir = exe_dir
         .as_ref()
@@ -39,6 +40,17 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("./kage-koe-data"));
     let env_override = std::env::var_os("KAGE_KOE_DATA_DIR").map(PathBuf::from);
     let paths = WorkspacePaths::resolve(&exe_dir, &default_dir, env_override);
+    let config = config::load(
+        &paths,
+        &Overrides {
+            language: args.next(),
+            ..Overrides::default()
+        },
+    );
+    for warning in &config.warnings {
+        eprintln!("⚠ {warning}");
+    }
+    let locale = config.language.value.clone();
     let store = Arc::new(SqliteSessionStore::open(paths).expect("abrir o store"));
 
     // Mesma construção do `kage-core transcribe`.
@@ -48,7 +60,7 @@ fn main() {
     ];
     let engine: Arc<dyn SttEngine> =
         Arc::new(AppleBatchSttEngine::new(&locale, &sources).expect("Apple Speech"));
-    let vads = kage_core_cli::transcribe::make_vads(&sources);
+    let vads = kage_core_cli::transcribe::make_vads(&sources, config.vad_paths().as_ref());
 
     let out = tokio::runtime::Runtime::new().unwrap().block_on(async {
         transcription::transcribe(
