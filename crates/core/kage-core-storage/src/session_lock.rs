@@ -13,12 +13,17 @@
 //! então, enquanto houver dono, todos os outros disputam o mesmo arquivo. Fora do Unix a std estável
 //! não identifica o arquivo aberto, e por isso ele não é apagado: sobra um arquivo vazio por sessão.
 //!
+//! **Trabalho que sobrevive a quem chamou.** Largar um future não para a thread que ele iniciou (a
+//! conversão para FLAC). Por isso ela leva um clone do lease, que [`hold_or_share`] acha em [`LIVE`]
+//! sem que o dono precise passá-lo adiante.
+//!
 //! Os arquivos são abertos com `O_CLOEXEC` (sem herança no Windows), então um processo filho não
 //! segura a trava depois que o pai morre.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use kage_core_bus::SessionId;
@@ -32,21 +37,42 @@ const LOCK_POLL: Duration = Duration::from_millis(5);
 /// Cada nova tentativa exige que um dono tenha saído no meio da anterior.
 const MAX_ATTEMPTS: usize = 16;
 
+/// As travas que este processo tem agora, pelo caminho do arquivo.
+static LIVE: Mutex<BTreeMap<PathBuf, Weak<HeldLock>>> = Mutex::new(BTreeMap::new());
+
+fn live() -> MutexGuard<'static, BTreeMap<PathBuf, Weak<HeldLock>>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Enquanto existir (ou algum clone dele), a sessão está em uso e a recuperação não mexe nela.
 #[derive(Debug, Clone)]
 #[must_use = "a trava é solta quando o lease é largado"]
 pub struct SessionLease {
-    _held: Arc<HeldLock>,
+    held: Arc<HeldLock>,
+}
+
+impl SessionLease {
+    /// Uma conversão por vez entre os clones: quem finaliza de novo depois de um cancelamento espera
+    /// a anterior acabar. Bloqueante.
+    pub(crate) fn converting(&self) -> MutexGuard<'_, ()> {
+        self.held
+            .converting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug)]
 struct HeldLock {
     file: File,
     path: PathBuf,
+    converting: Mutex<()>,
 }
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
+        // Antes de o arquivo poder ter outro dono, para não tirar o registro dele.
+        live().remove(&self.path);
         // Sempre antes do `unlock`; ver o comentário do módulo.
         #[cfg(unix)]
         if is_current(&self.file, &self.path) {
@@ -79,9 +105,13 @@ pub(crate) fn try_hold(
             .open(&path)?;
         match file.try_lock() {
             Ok(()) if is_current(&file, &path) => {
-                return Ok(Some(SessionLease {
-                    _held: Arc::new(HeldLock { file, path }),
-                }));
+                let held = Arc::new(HeldLock {
+                    file,
+                    path: path.clone(),
+                    converting: Mutex::new(()),
+                });
+                live().insert(path, Arc::downgrade(&held));
+                return Ok(Some(SessionLease { held }));
             }
             // O dono anterior apagou este arquivo entre o `open` e o `try_lock`.
             Ok(()) => {}
@@ -90,6 +120,18 @@ pub(crate) fn try_hold(
         }
     }
     Ok(None)
+}
+
+/// Para quem finaliza: um clone da trava que este processo já tem ou, se ninguém a tem, uma nova.
+/// `None` = está com outro processo ou não pôde ser criada, e a finalização segue assim mesmo.
+pub(crate) fn hold_or_share(paths: &WorkspacePaths, session_id: SessionId) -> Option<SessionLease> {
+    let shared = live()
+        .get(&lock_path(paths, session_id))
+        .and_then(Weak::upgrade);
+    match shared {
+        Some(held) => Some(SessionLease { held }),
+        None => try_hold(paths, session_id).ok().flatten(),
+    }
 }
 
 /// Como [`try_hold`], esperando até `timeout` (bloqueante: chame fora do runtime async).

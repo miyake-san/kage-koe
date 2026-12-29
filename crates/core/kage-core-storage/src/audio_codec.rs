@@ -352,6 +352,13 @@ pub fn read_flac_format(path: &Path) -> Option<(u32, u16)> {
     Some((info.sample_rate, info.channels as u16))
 }
 
+/// Duração pelo cabeçalho do FLAC, sem decodificar o áudio.
+pub(crate) fn flac_duration_ms(path: &Path) -> Option<u64> {
+    let info = claxon::FlacReader::open(path).ok()?.streaminfo();
+    let rate = u64::from(info.sample_rate);
+    info.samples?.saturating_mul(1000).checked_div(rate)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

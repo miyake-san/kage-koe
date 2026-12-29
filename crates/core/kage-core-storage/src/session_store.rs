@@ -257,8 +257,12 @@ pub trait SessionStore: Send + Sync {
     ///
     /// Quem grava ou transcreve chama **antes** de [`Self::create_session`] e larga depois de
     /// [`Self::finalize_session`] ou ao desistir. Um erro aqui não deve impedir a gravação: sem a
-    /// trava, só se perde a proteção contra uma recuperação simultânea. `create_session` e
-    /// `finalize_session` não pegam a trava; [`Self::replace_transcript`] pega a própria.
+    /// trava, só se perde a proteção contra uma recuperação simultânea. `create_session` não pega a
+    /// trava; [`Self::replace_transcript`] pega a própria.
+    ///
+    /// [`Self::finalize_session`] usa a que este processo já tem. Se o future dela for cancelado no
+    /// meio da conversão do áudio, a sessão continua em uso até a conversão acabar, mesmo com o lease
+    /// largado; depois disso, a recuperação a fecha.
     fn hold_session(&self, session_id: SessionId) -> Result<SessionLease, StorageError>;
     async fn create_session(
         &self,
@@ -610,6 +614,9 @@ impl SqliteSessionStore {
         ended_at: DateTime<Utc>,
         status: SessionStatus,
     ) -> Result<FinalizedSession, StorageError> {
+        // O que continua depois de um cancelamento (a conversão e a escrita no índice) leva um clone:
+        // até acabar, a sessão está em uso, mesmo que quem chamou já tenha largado a trava.
+        let lease = session_lock::hold_or_share(&self.paths, session_id);
         let dir = self.session_dir_of(session_id).await?;
         let mut meta = read_metadata(&dir)?;
         let id_text = session_id.to_string();
@@ -630,12 +637,15 @@ impl SqliteSessionStore {
 
         // FLAC é CPU-bound (segundos para reuniões longas): fora das threads do runtime async.
         let audio_conversion_error = if self.final_audio_format == FinalAudioFormat::Flac {
-            let conv_dir = dir.clone();
-            tokio::task::spawn_blocking(move || ensure_flac(&conv_dir))
-                .await
-                .map_err(|e| StorageError::Database(format!("conversão FLAC abortada: {e}")))?
-                .err()
-                .map(|e| e.to_string())
+            let (conv_dir, lease) = (dir.clone(), lease.clone());
+            tokio::task::spawn_blocking(move || {
+                let _converting = lease.as_ref().map(SessionLease::converting);
+                ensure_flac(&conv_dir)
+            })
+            .await
+            .map_err(|e| StorageError::Database(format!("conversão FLAC abortada: {e}")))?
+            .err()
+            .map(|e| e.to_string())
         } else {
             None
         };
@@ -660,6 +670,7 @@ impl SqliteSessionStore {
         let session_id_text = session_id.to_string();
         self.db
             .write(move |c| {
+                let _lease = lease;
                 // `IMMEDIATE`: numa transação comum, isto falhou na hora com "database is locked"
                 // quando outro processo escrevia, sem esperar o `busy_timeout`.
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -793,7 +804,9 @@ impl SqliteSessionStore {
             // pré-reparo (nunca o horário em que `doctor` rodou).
             let audio_ms = repaired
                 .and_then(|r| r.duration_ms)
-                .or_else(|| existing_wav_duration_ms(dir));
+                .or_else(|| existing_wav_duration_ms(dir))
+                // A finalização parou depois de converter: o WAV já foi apagado.
+                .or_else(|| audio_codec::flac_duration_ms(&dir.join(FLAC_FILE)));
             let ended_at = match audio_ms {
                 Some(ms) if ms > 0 => {
                     meta.started_at + chrono::Duration::milliseconds(ms.min(i64::MAX as u64) as i64)
@@ -892,7 +905,7 @@ impl SqliteSessionStore {
         let held =
             blocking(move || session_lock::hold_within(&paths, session_id, REPLACE_LOCK_TIMEOUT))
                 .await;
-        let _lease = match held {
+        let lease = match held {
             Ok(None) => return Err(in_use(session_id)),
             Ok(lease) => lease,
             // Sem trava a recuperação também não mexe na sessão, e recusar perderia a retranscrição.
@@ -953,9 +966,12 @@ impl SqliteSessionStore {
         let transcript_text = plain_transcript_text(&finals);
         let fail_in_tx = fail_at == Some(ReplaceStep::IndexWritten);
         let id = session_id.to_string();
+        let writing = lease.clone();
         let indexed = self
             .db
             .write(move |c| {
+                // Esta escrita continua mesmo se quem chamou desistir.
+                let _lease = writing;
                 // `IMMEDIATE` pelo mesmo motivo que em `finalize_inner`.
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
@@ -1386,22 +1402,39 @@ fn write_metadata(dir: &Path, meta: &SessionMetadataFile) -> Result<String, Stor
 /// - só WAV → converte (temporário + rename) e verifica;
 /// - WAV + FLAC (crash entre o rename e a remoção do WAV) → reverifica e apaga o WAV;
 /// - FLAC que não confere com o WAV → descarta o FLAC e mantém o WAV (anti-perda).
+///
+/// Sem a trava da sessão, outra conversão pode apagar o WAV no meio desta. O FLAC dela é então a
+/// única cópia do áudio: fica como está, e o trabalho já está feito.
 fn ensure_flac(dir: &Path) -> Result<(), StorageError> {
+    ensure_flac_with(dir, audio_codec::verify_flac_matches_wav)
+}
+
+type VerifyFlac = fn(&Path, &Path, audio_codec::WavFormat) -> Result<(), StorageError>;
+
+/// `verify` confere o FLAC que já existia; só os testes o trocam.
+fn ensure_flac_with(dir: &Path, verify: VerifyFlac) -> Result<(), StorageError> {
     let (wav, flac) = (dir.join(WAV_FILE), dir.join(FLAC_FILE));
     if !wav.is_file() {
         return Ok(());
     }
-    if flac.is_file() {
-        let format = audio_codec::read_wav_format(&wav)?;
-        if audio_codec::verify_flac_matches_wav(&flac, &wav, format).is_ok() {
-            fs::remove_file(&wav)?;
-            return Ok(());
-        }
-        fs::remove_file(&flac)?;
+    match replace_wav_with_flac(&wav, &flac, verify) {
+        Err(_) if !wav.is_file() && flac.is_file() => Ok(()),
+        result => result,
     }
-    audio_codec::convert_wav_to_flac(&wav, &flac)?;
-    fs::remove_file(&wav)?;
-    Ok(())
+}
+
+fn replace_wav_with_flac(wav: &Path, flac: &Path, verify: VerifyFlac) -> Result<(), StorageError> {
+    if flac.is_file() {
+        let format = audio_codec::read_wav_format(wav)?;
+        match verify(flac, wav, format) {
+            Ok(()) => return Ok(fs::remove_file(wav)?),
+            // Não conferiu porque o WAV sumiu: não há com o que refazer o FLAC.
+            Err(e) if !wav.is_file() => return Err(e),
+            Err(_) => fs::remove_file(flac)?,
+        }
+    }
+    audio_codec::convert_wav_to_flac(wav, flac)?;
+    Ok(fs::remove_file(wav)?)
 }
 
 fn detect_audio(dir: &Path, recovered: bool) -> Result<Option<AudioFileInfo>, StorageError> {
@@ -2866,6 +2899,56 @@ mod tests {
         store.finalize_session(id, Utc::now()).await.unwrap();
         assert!(!dir.join("audio.wav").exists());
         assert!(dir.join("audio.flac").exists());
+    }
+
+    /// Outra conversão apaga o WAV depois de esta ler o formato dele e antes de comparar os dois.
+    #[test]
+    fn a_flac_is_kept_when_the_wav_disappears_during_its_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let (wav, flac) = (
+            root.path().join("audio.wav"),
+            root.path().join("audio.flac"),
+        );
+        crate::audio_codec::tests::sine_wav(&wav, 16_000, 1, 2_000);
+        crate::audio_codec::convert_wav_to_flac(&wav, &flac).unwrap();
+        let before = std::fs::read(&flac).unwrap();
+
+        ensure_flac_with(root.path(), |flac, wav, format| {
+            std::fs::remove_file(wav).unwrap();
+            crate::audio_codec::verify_flac_matches_wav(flac, wav, format)
+        })
+        .unwrap();
+        assert!(!wav.exists());
+        assert_eq!(std::fs::read(&flac).unwrap(), before);
+    }
+
+    /// Conversões simultâneas da mesma pasta, sem trava nenhuma: o áudio nunca some.
+    #[test]
+    fn simultaneous_conversions_never_delete_the_last_copy_of_the_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let wav = root.path().join("original.wav");
+        crate::audio_codec::tests::sine_wav(&wav, 16_000, 1, 2_000);
+        let flac = root.path().join("original.flac");
+        crate::audio_codec::convert_wav_to_flac(&wav, &flac).unwrap();
+        for round in 0..300 {
+            let dir = root.path().join(format!("{round}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::copy(&wav, dir.join("audio.wav")).unwrap();
+            std::fs::copy(&flac, dir.join("audio.flac")).unwrap();
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        ensure_flac(&dir).unwrap();
+                    });
+                }
+            });
+            assert!(!dir.join("audio.wav").exists());
+            let format = crate::audio_codec::read_wav_format(&wav).unwrap();
+            crate::audio_codec::verify_flac_matches_wav(&dir.join("audio.flac"), &wav, format)
+                .unwrap();
+        }
     }
 
     #[tokio::test]

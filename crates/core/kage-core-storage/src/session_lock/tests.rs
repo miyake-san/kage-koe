@@ -20,7 +20,8 @@ const SESSION: &str = "KAGE_TEST_LOCK_SESSION";
 const NAME: &str = "KAGE_TEST_LOCK_NAME";
 /// Folga para a máquina carregada.
 const LIMIT: Duration = Duration::from_secs(120);
-const CONTENDER_ROUNDS: usize = 3_000;
+/// Quantas vezes cada processo precisa ser dono.
+const CONTENDER_ROUNDS: usize = 1_000;
 
 fn paths(root: &Path) -> WorkspacePaths {
     WorkspacePaths::from_root(RuntimeMode::Portable, root.to_path_buf())
@@ -176,9 +177,13 @@ async fn child_process() {
             let inside = root.join("inside");
             signal(&ready, "");
             wait_file(&go);
+            // A trava não é justa: cada um insiste até a sua cota, por mais que perca a vez.
+            let deadline = Instant::now() + LIMIT;
             let mut owned = 0;
-            for _ in 0..CONTENDER_ROUNDS {
+            while owned < CONTENDER_ROUNDS {
                 let Some(lease) = try_hold(&paths, id).unwrap() else {
+                    assert!(Instant::now() < deadline, "{name}: dono só {owned} vezes");
+                    std::thread::sleep(Duration::from_micros(20));
                     continue;
                 };
                 File::create_new(&inside).expect("dois donos ao mesmo tempo");
@@ -186,7 +191,6 @@ async fn child_process() {
                 drop(lease);
                 owned += 1;
             }
-            signal(&root.join(format!("{name}.report")), &owned.to_string());
         }
         other => panic!("papel desconhecido: {other}"),
     }
@@ -286,6 +290,7 @@ async fn a_process_killed_while_converting_is_recovered_right_away() {
     assert_eq!(detail.metadata.status, SessionStatus::Recovered);
     assert_eq!(detail.metadata.duration_ms, 60_000);
     assert!(detail.audio_path.unwrap().ends_with("audio.flac"));
+    #[cfg(unix)]
     assert_eq!(lock_files(root.path()), 0);
 }
 
@@ -374,6 +379,7 @@ async fn simultaneous_recoveries_in_several_processes_treat_each_session_once() 
         assert_eq!(detail.segments.len(), 1);
         assert!(detail.audio_path.unwrap().ends_with("audio.flac"));
     }
+    #[cfg(unix)]
     assert_eq!(lock_files(root.path()), 0);
 }
 
@@ -390,10 +396,6 @@ fn processes_fighting_for_the_lock_never_own_it_together() {
     signal(&root.path().join("go"), "");
     for process in &mut processes {
         process.assert_success();
-    }
-    for name in names {
-        let owned = fs::read_to_string(root.path().join(format!("{name}.report"))).unwrap();
-        assert!(owned.parse::<usize>().unwrap() > 0, "{name} nunca foi dono");
     }
     #[cfg(unix)]
     assert_eq!(lock_files(root.path()), 0);
@@ -429,6 +431,103 @@ async fn the_same_store_recovers_the_session_once_every_clone_of_the_lease_is_go
     let report = store.recover_on_startup().await.unwrap();
     assert_eq!(report.interrupted_sessions_recovered, 1);
     assert_eq!(status(&store, id).await, SessionStatus::Recovered);
+}
+
+/// Uma sessão com um minuto de áudio, cuja conversão leva alguns segundos.
+async fn create_with_audio(store: &SqliteSessionStore, id: SessionId) -> PathBuf {
+    let dir = create(store, id).await;
+    sine_wav(&dir.join("audio.wav"), 48_000, 2, 48_000 * 60);
+    dir
+}
+
+/// Depois de quem finalizava ser cancelado no meio da conversão: ninguém toca na sessão até ela
+/// acabar, e então a recuperação a fecha com o áudio inteiro.
+async fn assert_in_use_until_converted(root: &Path, id: SessionId, temp: &Path) {
+    let dir = temp.parent().unwrap();
+    let other = store_without_grace(root);
+    let held = other.hold_session(id);
+    let report = other.recover_on_startup().await.unwrap();
+    assert!(temp.exists(), "o temporário sumiu ou a conversão já acabou");
+    assert!(matches!(held, Err(StorageError::Conflict(_))), "{held:?}");
+    assert_eq!(report.sessions_in_use, [dir]);
+    assert_eq!(report.temp_files_cleaned, 0);
+
+    wait_until("fim da conversão", || other.hold_session(id).is_ok());
+    assert!(dir.join("audio.flac").exists() && !dir.join("audio.wav").exists());
+    assert_eq!(status(&other, id).await, SessionStatus::Recording);
+    let report = other.recover_on_startup().await.unwrap();
+    assert_eq!(report.failed_sessions, []);
+    assert_eq!(report.temp_files_cleaned, 0);
+    assert_eq!(report.interrupted_sessions_recovered, 1);
+    let detail = other.get_session_detail(id).await.unwrap();
+    assert_eq!(detail.metadata.status, SessionStatus::Recovered);
+    assert_eq!(detail.metadata.duration_ms, 60_000);
+    assert_eq!(detail.segments.len(), 1);
+    assert!(detail.audio_path.unwrap().ends_with("audio.flac"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_who_finalizes_keeps_the_session_in_use_until_the_audio_is_converted() {
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let store = store(root.path());
+    let lease = store.hold_session(id).unwrap();
+    create_with_audio(&store, id).await;
+    // O lease é da tarefa, como o da gravação: some junto com ela.
+    let finalizing = tokio::spawn(async move {
+        let _lease = lease;
+        store.finalize_session(id, Utc::now()).await
+    });
+    let temp = wait_flac_temp(root.path());
+    finalizing.abort();
+    assert!(finalizing.await.unwrap_err().is_cancelled());
+    assert_in_use_until_converted(root.path(), id, &temp).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_recovery_keeps_the_session_in_use_until_the_audio_is_converted() {
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let store = store(root.path());
+    create_with_audio(&store, id).await;
+    let recovering = tokio::spawn(async move { store.recover_on_startup().await });
+    let temp = wait_flac_temp(root.path());
+    recovering.abort();
+    assert!(recovering.await.unwrap_err().is_cancelled());
+    assert_in_use_until_converted(root.path(), id, &temp).await;
+}
+
+/// Quem ainda tem a trava refaz a finalização cancelada: ela espera a conversão anterior.
+#[tokio::test(flavor = "multi_thread")]
+async fn finalizing_again_after_a_cancellation_waits_for_the_first_conversion() {
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let store = store(root.path());
+    let _lease = store.hold_session(id).unwrap();
+    let dir = create_with_audio(&store, id).await;
+    let first = tokio::spawn({
+        let store = store.clone();
+        async move { store.finalize_session(id, Utc::now()).await }
+    });
+    let temp = wait_flac_temp(root.path());
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let again = tokio::spawn({
+        let store = store.clone();
+        async move { store.finalize_session(id, Utc::now()).await }
+    });
+    let mut temps = std::collections::BTreeSet::from([temp]);
+    while !again.is_finished() {
+        let names = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+        temps.extend(names.filter(|p| p.to_string_lossy().contains(".audio.flac.tmp.")));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let done = again.await.unwrap().unwrap();
+    assert_eq!(temps.len(), 1, "duas conversões: {temps:?}");
+    assert_eq!(done.audio_conversion_error, None);
+    assert_eq!(done.status, SessionStatus::Completed);
+    assert!(done.audio_path.unwrap().ends_with("audio.flac"));
 }
 
 /// Quem abriu o arquivo antes de o dono apagá-lo consegue travá-lo, mas percebe que não é o atual.
