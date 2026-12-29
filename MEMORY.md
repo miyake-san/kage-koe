@@ -10,12 +10,12 @@
 
 ## Estado atual (2026-12-29)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11** foi aprovado em 2026-12-29 e começa pela **T52**; a T47 ainda espera a aprovação das dependências do Tauri. HUD decidido: **nativo em Swift**.
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11** foi aprovado em 2026-12-29: **T52 integrada**, T48 em andamento; a T47 ainda espera a aprovação das dependências do Tauri. HUD decidido: **nativo em Swift**.
 - **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
   - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
   - **T45:** detalhe da sessão, marcadores e recuperação que reconcilia disco e índice. **T46:** `config.toml` e Silero sem variáveis de ambiente.
-  - **T52 (nova), antes de o app chamar `recover_on_startup`:** a recuperação pode fechar uma sessão que outro processo ainda transcreve ou converte.
+- **T52 (lote 11):** trava de "sessão em uso" (`_system/session-locks/`); a recuperação não toca em sessão viva de outro processo, e o app já pode chamar `recover_on_startup` ao abrir. Quem cria sessão chama `hold_session` antes de `create_session`.
 - **Testes de hardware cansam o mantenedor:** junte o que faltar no aceite final do app (T51) e só peça uma rodada antes disso se ela bloquear o trabalho.
 - **Lote 9 integrado** (T40–T42) e validado em hardware em 2026-12-28 (T41 só em áudio gravado); pendências na seção "Lote 9" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T40:** o `record` segue a entrada padrão do macOS (`--mic default`), reabre o mic na troca e cai em outro com aviso.
@@ -95,7 +95,9 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T52 (lote 11) | subagente em worktree | 2026-12-29 | Base: `miyake-san/onda2-lote11`, âncora `onda2-lote11-base`. Revisor independente antes da integração. |
+| T48 (lote 11) | subagente em worktree | 2026-12-29 | Só a ponte Swift (`KageMacStealth`). Base: `miyake-san/onda2-lote11`. |
+
+**Branch do lote 11 mantida** (worktree já removido; âncora `onda2-lote11-base`): `worktree-agent-af0f7704cb4f7fa90` (T52 `e2c5038`, `e6b9995`).
 
 **Branches do lote 10 mantidas** (worktrees já removidos; âncora `onda2-lote10-base`): `worktree-agent-ab34d8a1a78aed4d2` (T43 `d46907f`, `efec507`), `worktree-agent-a15200b934f0ba4e2` (T46 `e6dd370`), `worktree-agent-adba64726a56d6d87` (T45 `7ee0c01`, `9e1f71a`), `worktree-agent-ab903a46b02359855` (recuperação `0c4a174`, `be1b2e1`), `worktree-agent-a7ac44efad72935a5` (T44 `e7b0406`, `47cad78`, `7463988`). Podem ser apagadas depois do push.
 
@@ -161,6 +163,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-29 | push da `miyake-san/onda2-lote10`; T52 `34e4f4a`,`4c172c0` | **Lote 11 aberto.** T52 integrada depois de 2 rodadas de revisão: trava de sessão em uso, mantida até o fim da conversão mesmo se quem chamou cancelar. T48 iniciada. | Claude (orquestrador) |
 | 2026-12-29 | T43 `805002e`,`5febf05`; T46 `b7ffc97`; T45 `e3ff19a`,`9ffdcde`,`bf3e426`,`afc506d`; T44 `7098781`,`c181900`,`7a5bbe3` (lote 10 integrado e consolidado) | **Lote 10 da onda 2: base do app.** Assinatura e instalação, configuração, detalhe e marcadores, ator de sessão. As revisões expuseram defeitos antigos, corrigidos: disco cheio sem aviso, transcrição travada prendendo o encerramento, índice desatualizado depois de uma falha. Tarefa nova T52. | Claude (orquestrador) |
 | 2026-12-28 | (docs) | **Lote 9 validado em hardware** (três gravações com o WH-1000XM5, 0 frames descartados): mic e saída seguem o dispositivo padrão nos dois sentidos e quando o fone é desligado. Push da branch, lote 10 e HUD nativo aprovados pelo mantenedor. | Claude (orquestrador) |
 | 2026-12-24 | T41 `6e5b725`; T42 `2e74039`; T40 `a48a83b`,`93d1728` (lote 9 integrado e consolidado); plano `411b968` | **Lote 9 da onda 2**, aprovado pelo mantenedor: mic segue a entrada padrão, VAD de energia com som contínuo (conferido na cópia da `479bb2df`: cobertura até o fim) e aviso de sistema zerado. Revisor independente na T42 (sem achados importantes) e na T40 (2 rodadas, 2 importantes corrigidos). **Plano do app** em `plano-app.md` (T43–T51). | Claude (orquestrador) |

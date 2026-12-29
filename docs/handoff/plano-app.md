@@ -55,7 +55,7 @@ A T44 vem depois porque usa o marcador da T45 e a configuração da T46.
 
 | ID | Tarefa | Área | Pronto quando |
 |---|---|---|---|
-| **T52** | Recuperação com outro processo ativo | `kage-core-storage` | abrir o app não fecha nem limpa uma sessão que a CLI ainda está transcrevendo ou convertendo; ficha em [`tarefas.md`](tarefas.md) |
+| **T52** ✅ | Recuperação com outro processo ativo | `kage-core-storage` | abrir o app não fecha nem limpa uma sessão que a CLI ainda está transcrevendo ou convertendo; ficha em [`tarefas.md`](tarefas.md) |
 | **T47** | Casca Tauri | `apps/desktop/src-tauri`, `Cargo.toml` da raiz | tray, `Cmd+Shift+R/H/M`, estado das permissões, comandos `start_recording`, `stop_recording`, `list_sessions`, `get_session_detail`, `search_sessions` e `save_manual_notes`, eventos `kage://core-event`; correções do `Info.plist`, da CSP (`media-src`, `connect-src`) e das capabilities já apontadas na auditoria |
 | **T48** | `KageMacStealth` | `native/macos-bridge` (alvo e header novos) | C-ABI para esconder tudo, HUD não ativável e observador de compartilhamento de tela; `swift build` verde |
 
@@ -81,7 +81,7 @@ Depois da T51, o mantenedor roda o aceite da seção 5. Com ele verde, o Marco 1
 - **Sair:** segurar a saída e esperar `shutdown()`, com um prazo do app **acima de 40 s** (30 s para a transcrição terminar, mais até 10 s se o encerramento for refeito). O início e a parada do Core Audio não têm prazo próprio.
 - **Permissões antes da primeira gravação.** O pedido de permissão de fala segura o início por até 10 s, e a sessão sairia só com áudio.
 - **Livre para gravar de novo** é o estado `Idle` em `watch_state`, não o evento `SessionCompleted`.
-- **Recuperação** (`recover_on_startup`) só com o ator em `Idle`; repetir depois de uma `SessionFailed`, passados 30 s. Depende da T52. Mostrar ao usuário as `failed_sessions` do relatório.
+- **Recuperação** (`recover_on_startup`) só com o ator em `Idle`; repetir depois de uma `SessionFailed`, passados 30 s. Com a T52 integrada, pode rodar ao abrir o app: sessões de outros processos aparecem em `sessions_in_use` e não são tocadas. Mostrar ao usuário as `failed_sessions`.
 - **Atalhos e `[stealth]`:** a T46 não lê essa seção.
 
 **T49 (janela):**

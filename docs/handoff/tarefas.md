@@ -481,7 +481,15 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T52: Recuperação com outro processo ativo · Marco 1 (app)
 
-- **Status:** 🔵 em andamento · **Lote 11** · **Depende de:** nada. **Bloqueia:** a T47 chamar `recover_on_startup` ao abrir.
+- **Status:** ✅ concluída · commits `34e4f4a`, `4c172c0` · **Lote 11** · **Depende de:** nada. Revisor independente em 2 rodadas: a 1ª achou 2 importantes (teste de disputa intermitente; cancelar a finalização soltava a trava com a conversão rodando), corrigidos e re-revisados.
+- **Contrato que ficou:** `SessionStore::hold_session` é chamado **antes** de `create_session` e largado depois do fim. Nunca chame `replace_transcript` com o lease da mesma sessão na mão. Cancelar `finalize_session` ou `recover_on_startup` é seguro: a sessão segue em uso até a conversão acabar, e a recuperação seguinte a fecha como `recovered`, sem agendar o resumo.
+- **Pendências (nenhuma impede o uso):**
+  - `ensure_flac` ainda pode apagar a última cópia do áudio com duas conversões **sem trava**, um FLAC antigo ruim e uma janela entre duas chamadas de sistema (só reproduzido com pausa artificial; a janela já existia). Correção: renomear o FLAC ruim em vez de apagar.
+  - Um FLAC reprovado passa por bom, sem aviso, se o WAV for apagado por fora durante a verificação.
+  - O `Drop` da trava pode tirar do registro a entrada de outro dono se o arquivo de trava for apagado à mão; comparar os ponteiros.
+  - `update_summary` ainda usa transação comum e pode dar "database is locked".
+  - Num volume sem suporte a trava, a gravação segue, mas a recuperação lista todas as sessões como falhas.
+  - Não compilado para Windows nem Linux; não testado com o worker real do Whisper.
 - **Problema:** a recuperação só reconhece uma sessão viva pelo `.part` recente. Uma sessão de outro processo sem `.part` (transcrição final, conversão para FLAC, `transcribe`) é fechada como `recovered`. Além disso, `recover_session` apaga os temporários da pasta **antes** de ler o `metadata.json`: some o `.audio.flac.tmp.*` de uma conversão em curso, ou o temporário de um `metadata.json`, `notes.md` ou `summary.md` que outro processo está gravando.
 - **Área:** `crates/core/kage-core-storage/src/`; na `kage-core-cli`, `recording.rs`, `session_actor.rs`, `transcription.rs` e o `doctor` do `main.rs`, só para segurar e soltar a trava, mostrar as sessões em uso e corrigir as mensagens que mandam rodar o `doctor`.
 - **Exceções:** nenhuma. Sem dependência nova (`File::try_lock` da std, como em `bookmarks.rs`), sem migração do SQLite, sem mudar o `kage-core-bus`.
@@ -497,6 +505,24 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
   8. Testes com **dois processos de verdade**: sessão viva sem `.part`, conversão para FLAC em curso, processo morto com `SIGKILL` (recuperada logo depois) e recuperações simultâneas. Os testes atuais de recuperação continuam passando sem afrouxar o que verificam.
 - **Fora do escopo:** `metadata.json` ilegível, pasta de ano ou mês ilegível, código de saída do `doctor`, edição externa com data antiga, Tauri.
 - **Revisor independente:** sim (armazenamento).
+
+### T48: `KageMacStealth`, a parte nativa do app · Marco 1 (app)
+
+- **Status:** 🔵 em andamento · **Lote 11** · **Depende de:** nada. A T47 consome a C-ABI; a T50 preenche a legenda.
+- **Área:** `native/macos-bridge/Sources/KageMacStealth/`, `native/macos-bridge/include/kage_mac_stealth.h` (novo) e `native/macos-bridge/Package.swift` (só o alvo `KageMacStealth` e, se couber, um alvo de teste dele).
+- **Exceções:** nenhuma. `KageMacFFI`, `KageMacAudio` e `KageMacSpeech` não mudam; sem dependência externa.
+- **Decidido:** HUD como `NSPanel` nativo em Swift (2026-12-28). O ícone da barra de menus fica todo no Rust/Tauri (auditoria §3.1): sem `NSStatusItem` aqui.
+- **Ler:** RFC 01 §3.4.1 e §4 (`KageMacStealth.h`); os achados sobre `NSPanel`, tray e `ScreenShareWatcher` em `validation-and-improvements.md` §3.1; como `KageMacAudio` expõe a C-ABI (`@_cdecl`, callbacks com contexto, códigos de erro).
+- **Critérios de aceite:**
+  1. **C-ABI com header próprio**, documentada: proteger uma janela dada pelo Tauri (`sharingType = .none` e comportamento de coleção); esconder tudo; criar, mostrar, esconder e destruir o HUD; ligar e desligar o observador de compartilhamento; consultar o estado atual dele. Códigos de erro claros; ponteiro nulo não derruba o app.
+  2. **Threads:** cada função pode ser chamada de qualquer thread e faz o trabalho de AppKit na principal, sem deadlock quando já está nela. "Esconder tudo" chamado da principal já voltou com as janelas escondidas.
+  3. **Esconder tudo** cobre todas as janelas do app, inclusive o HUD e janelas auxiliares, e nenhuma volta sozinha (nem por uma atualização do HUD). Não derruba o ícone da barra de menus.
+  4. **HUD:** `NSPanel` com `.nonactivatingPanel`, que nunca vira janela principal nem de teclado, não ativa o app, aparece sobre telas cheias e em todos os espaços, com `sharingType = .none`. Nasce escondido. O conteúdo é uma área vazia que a T50 preenche.
+  5. **Observador de compartilhamento:** só metadados públicos (`CGWindowListCopyWindowInfo` sem ler `kCGWindowName`; processos ativos), sem pedir permissão de Gravação de Tela. Avisa por callback só na mudança de estado; quem decide esconder é o Rust. Intervalo e custo de CPU no relatório. Depois de desligar, nenhum callback chega, e o contexto pode ser liberado.
+  6. A regra de detecção é uma função pura sobre a lista de janelas e processos, testada com casos de exemplo (Zoom, Teams, Chrome, captura do sistema, nenhum), incluindo falsos positivos óbvios: ter o Zoom aberto não é compartilhar.
+  7. `swift build --package-path native/macos-bridge` sem avisos novos, e `./scripts/verify-boundaries.sh` verde. Testes sem abrir janela na tela do mantenedor nem pedir permissão.
+  8. O relatório traz um roteiro curto de hardware para juntar ao aceite da T51 e diz o que só o app real prova.
+- **Fora do escopo:** `apps/desktop`, `build.rs`, atalhos, tray, texto da legenda (T50), Windows e Linux.
 
 ### Lote 10 (aprovado pelo mantenedor em 2026-12-28): base do app
 
