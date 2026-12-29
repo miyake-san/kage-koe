@@ -15,7 +15,7 @@ use tauri::{async_runtime, AppHandle, Emitter, Manager};
 
 use crate::error::{hide_paths, CommandError, ErrorCode};
 use crate::events::{self, Relayed};
-use crate::exit::{shutdown_within, Closed, ExitGate, ExitStep, SHUTDOWN_LIMIT};
+use crate::exit::{close_in_background, ExitGate, ExitStep, SHUTDOWN_LIMIT};
 use crate::menu::{Action, CoreView, Entry, MenuView, Notice};
 use crate::permissions;
 use crate::sessions::{Core, Toggled};
@@ -23,7 +23,8 @@ use crate::stealth::MacWindows;
 use crate::tray;
 use crate::windows::{Refusal, WindowGuard};
 
-/// Um `.part` escrito há menos de 30 s é tratado como gravação ativa e não é recuperado.
+/// Espera antes de cada recuperação com o app aberto: um `.part` escrito há menos de 30 s é tratado
+/// como gravação ativa.
 const RECOVERY_DELAY: Duration = Duration::from_secs(35);
 /// Folga da espera na thread principal sobre o prazo do encerramento, para ele terminar primeiro.
 const EXIT_SLACK: Duration = Duration::from_secs(5);
@@ -44,7 +45,7 @@ struct MenuState {
 pub struct Desktop {
     core: Mutex<Slot>,
     menu: Mutex<MenuState>,
-    gate: ExitGate,
+    gate: Arc<ExitGate>,
     pub windows: WindowGuard,
 }
 
@@ -57,9 +58,44 @@ impl Desktop {
                 shown: view.entries(),
                 view,
             }),
-            gate: ExitGate::new(),
+            gate: Arc::new(ExitGate::new()),
             windows: WindowGuard::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_core(core: Arc<Core>) -> Self {
+        let desktop = Self::new();
+        *lock(&desktop.core) = Slot::Ready(core);
+        desktop
+    }
+
+    /// Um pedido de saída. `true` = ainda não pode sair. O primeiro chama `close`, que deve encerrar
+    /// o Core, se houver um; os outros não cortam a espera.
+    pub fn hold_exit(&self, close: impl FnOnce(&Arc<ExitGate>, Option<Arc<Core>>)) -> bool {
+        match self.gate.request() {
+            ExitStep::StartClosing => {
+                // Com o porteiro fechado, um Core que fique pronto depois daqui não inicia sessões.
+                let core = match &*lock(&self.core) {
+                    Slot::Ready(core) => Some(Arc::clone(core)),
+                    Slot::Opening | Slot::Failed(_) => None,
+                };
+                close(&self.gate, core);
+                true
+            }
+            ExitStep::KeepWaiting => true,
+            ExitStep::Leave => false,
+        }
+    }
+
+    /// O processo termina assim que isto voltar: começa o encerramento, se ninguém começou, e espera
+    /// o fim dele. `false` = o prazo estourou antes.
+    fn wait_exit(
+        &self,
+        limit: Duration,
+        close: impl FnOnce(&Arc<ExitGate>, Option<Arc<Core>>),
+    ) -> bool {
+        !self.hold_exit(close) || self.gate.wait(limit)
     }
 
     /// O Core, ou por que ele ainda não pode (ou não pode mais) ser usado.
@@ -162,11 +198,20 @@ async fn start_core(app: &AppHandle, paths: WorkspacePaths) -> Result<(), Comman
     );
     let (core, notice) = Core::open(paths, bus, planner).await?;
     let state = core.handle().watch_state();
-    *lock(&app.state::<Desktop>().core) = Slot::Ready(core);
+    *lock(&app.state::<Desktop>().core) = Slot::Ready(Arc::clone(&core));
     if let Some(notice) = notice {
         update(app, |view| view.notify(Notice::Recovery, &notice));
     }
 
+    let to = app.clone();
+    async_runtime::spawn(async move {
+        let tell = |notice: Option<String>| {
+            update(&to, |view| {
+                view.set_notice(Notice::Recovery, notice.as_deref())
+            });
+        };
+        core.keep_recovering(RECOVERY_DELAY, tell).await;
+    });
     let to = app.clone();
     async_runtime::spawn(events::relay_events(core_events, move |relayed| {
         forward_event(&to, relayed);
@@ -185,10 +230,20 @@ fn forward_event(app: &AppHandle, relayed: Relayed) {
             emit(app, events::CORE_EVENT, &event);
             update(app, |view| view.on_core_event(&event));
             if matches!(event, CoreEvent::SessionFailed { .. }) {
-                recover_failed_session(app);
+                request_recovery(app);
             }
         }
-        Relayed::Lost(lost) => emit(app, events::EVENTS_LOST, &lost),
+        Relayed::Lost(lost) => {
+            emit(app, events::EVENTS_LOST, &lost);
+            // Um `SessionFailed` pode estar entre os perdidos.
+            request_recovery(app);
+        }
+    }
+}
+
+fn request_recovery(app: &AppHandle) {
+    if let Ok(core) = app.state::<Desktop>().core() {
+        core.request_recovery();
     }
 }
 
@@ -197,7 +252,7 @@ fn forward_state(app: &AppHandle, state: SessionState) {
     // A primeira gravação é que pede o microfone: a resposta muda o que o menu avisa.
     let current = permissions::query();
     update(app, |view| {
-        view.core = CoreView::Ready(state);
+        view.set_state(state);
         view.permissions = Some(current);
     });
 }
@@ -208,24 +263,10 @@ fn emit(app: &AppHandle, name: &str, payload: &impl serde::Serialize) {
     }
 }
 
-fn recover_failed_session(app: &AppHandle) {
-    let Ok(core) = app.state::<Desktop>().core() else {
-        return;
-    };
-    let app = app.clone();
-    async_runtime::spawn(async move {
-        if let Some(notice) = core.recover_later(RECOVERY_DELAY).await {
-            update(&app, |view| view.notify(Notice::Recovery, &notice));
-        }
-    });
-}
-
 /// Executa um item do menu ou um atalho. Chamada na thread principal.
 pub fn run(app: &AppHandle, action: Action) {
-    let desktop = app.state::<Desktop>();
     match action {
-        // Primeiro e sem consultar mais nada: é o botão de emergência.
-        Action::HideAll => desktop.windows.hide_all(&MacWindows(app)),
+        Action::HideAll => hide_all(app),
         Action::Toggle => toggle(app),
         Action::Bookmark => bookmark(app),
         Action::ShowWindow => show_window(app),
@@ -234,10 +275,37 @@ pub fn run(app: &AppHandle, action: Action) {
     }
 }
 
+/// O botão de emergência: esconde primeiro, sem consultar mais nada.
+pub fn hide_all(app: &AppHandle) {
+    let hidden = app.state::<Desktop>().windows.hide_all(&MacWindows(app));
+    tell_hidden(app, hidden);
+}
+
+pub fn close_window(app: &AppHandle) {
+    let hidden = app.state::<Desktop>().windows.close_main(&MacWindows(app));
+    tell_hidden(app, hidden);
+}
+
+fn tell_hidden(app: &AppHandle, hidden: Result<(), String>) {
+    let failure = hidden.err();
+    if let Some(e) = &failure {
+        tracing::error!(error = %e, "falha ao esconder");
+    }
+    update(app, |view| {
+        view.set_notice(Notice::Hide, failure.as_deref())
+    });
+}
+
 fn toggle(app: &AppHandle) {
     let core = match app.state::<Desktop>().core() {
         Ok(core) => core,
-        Err(e) => return tracing::warn!(code = ?e.code, "gravar/parar ignorado"),
+        Err(e) => {
+            tracing::warn!(code = ?e.code, "gravar/parar ignorado");
+            if e.code == ErrorCode::NotReady {
+                update(app, |view| view.press_ignored(true));
+            }
+            return;
+        }
     };
     let app = app.clone();
     match core.toggle() {
@@ -251,7 +319,10 @@ fn toggle(app: &AppHandle) {
                 report(&app, "a gravação não foi parada", reply.await)
             });
         }
-        None => {}
+        None => {
+            tracing::warn!("gravar/parar ignorado: a sessão anterior ainda está parando");
+            update(&app, |view| view.press_ignored(false));
+        }
     }
 }
 
@@ -324,76 +395,50 @@ fn request_speech(app: &AppHandle) {
     }
 }
 
+/// Um `SIGTERM`: a mesma saída do menu. Com uma já em curso, não há o que pedir, e pedir seria um
+/// risco: se o loop do Tauri já acabou, `exit` termina o processo na hora.
+pub fn terminate(app: &AppHandle) {
+    tracing::info!("SIGTERM recebido");
+    if !app.state::<Desktop>().gate.is_closing() {
+        app.exit(0);
+    }
+}
+
 /// O Tauri quer sair (`ExitRequested`). `true` = ainda não pode.
 pub fn hold_exit(app: &AppHandle) -> bool {
-    match app.state::<Desktop>().gate.request() {
-        ExitStep::StartClosing => {
-            close(app);
-            true
-        }
-        ExitStep::KeepWaiting => true,
-        ExitStep::Leave => false,
-    }
+    let desktop = app.state::<Desktop>();
+    desktop.hold_exit(|gate, core| close(app, gate, core))
 }
 
 /// O processo vai terminar assim que isto voltar (`RunEvent::Exit`). Se o macOS mandou sair sem
 /// passar pelo `ExitRequested`, espera aqui a gravação fechar.
 pub fn finish_before_exit(app: &AppHandle) {
     let desktop = app.state::<Desktop>();
-    match desktop.gate.request() {
-        ExitStep::StartClosing => close(app),
-        ExitStep::KeepWaiting => {}
-        ExitStep::Leave => return,
-    }
-    if !desktop.gate.wait(SHUTDOWN_LIMIT + EXIT_SLACK) {
+    if !desktop.wait_exit(SHUTDOWN_LIMIT + EXIT_SLACK, |gate, core| {
+        close(app, gate, core)
+    }) {
         tracing::error!(
             "o app saiu antes de a gravação fechar; ela é recuperada na próxima abertura"
         );
     }
 }
 
-/// Encerra o ator numa thread e, no fim, pede a saída de novo.
-fn close(app: &AppHandle) {
-    let desktop = app.state::<Desktop>();
-    desktop.windows.hide_all(&MacWindows(app));
+/// Esconde tudo, encerra o Core e, no fim, pede a saída de novo.
+fn close(app: &AppHandle, gate: &Arc<ExitGate>, core: Option<Arc<Core>>) {
+    hide_all(app);
     update(app, |view| view.closing = true);
-
-    let core = match &*lock(&desktop.core) {
-        Slot::Ready(core) => Some(Arc::clone(core)),
-        // Ainda abrindo: nada foi gravado, e a recuperação recomeça na próxima abertura.
-        Slot::Opening | Slot::Failed(_) => None,
-    };
-    let closing = app.clone();
-    let thread = std::thread::Builder::new()
-        .name("kage-exit".into())
-        .spawn(move || {
-            let closed = catch_unwind(AssertUnwindSafe(|| {
-                core.map(|core| shutdown_within(core.handle(), SHUTDOWN_LIMIT))
-            }));
-            match closed {
-                Ok(None | Some(Closed::Clean)) => tracing::info!("encerramento concluído"),
-                Ok(Some(Closed::Failed(e))) => {
-                    let e = CommandError::from(e);
-                    tracing::error!(code = ?e.code, error = %e.message, "a gravação não fechou bem");
-                }
-                Ok(Some(Closed::TimedOut)) => {
-                    tracing::error!("o encerramento estourou o prazo; a gravação é recuperada depois");
-                }
-                Err(_) => tracing::error!("pânico no encerramento"),
-            }
-            closing.state::<Desktop>().gate.finish();
-            closing.exit(0);
-        });
-    if let Err(e) = thread {
-        tracing::error!(error = %e, "sem thread para encerrar; a gravação é recuperada depois");
-        desktop.gate.finish();
-        app.exit(0);
-    }
+    let app = app.clone();
+    close_in_background(gate, core, SHUTDOWN_LIMIT, move || app.exit(0));
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
+    use kage_core_storage::{SessionStatus, SessionStore};
+
     use super::*;
+    use crate::testing::{self, Child, Fixture};
 
     #[test]
     fn commands_say_why_the_core_cannot_be_used() {
@@ -404,12 +449,113 @@ mod tests {
         *lock(&desktop.core) = Slot::Failed("disco".into());
         assert_eq!(code(&desktop), Some(ErrorCode::Unavailable));
 
-        let fixture = crate::testing::Fixture::new(crate::testing::mic_planner());
+        let fixture = Fixture::new(testing::mic_planner());
         *lock(&desktop.core) = Slot::Ready(Arc::clone(&fixture.core));
         assert_eq!(code(&desktop), None);
 
         desktop.gate.request();
         assert_eq!(code(&desktop), Some(ErrorCode::Closing));
+    }
+
+    /// Pede a saída como o app faz; o canal recebe quando ele poderia sair.
+    fn ask_to_leave(desktop: &Desktop) -> (bool, mpsc::Receiver<()>) {
+        let (tx, left) = mpsc::channel();
+        let held = desktop.hold_exit(|gate, core| {
+            close_in_background(gate, core, testing::LIMIT, move || {
+                let _ = tx.send(());
+            });
+        });
+        (held, left)
+    }
+
+    #[test]
+    fn leaving_while_opening_does_not_wait_for_the_core() {
+        let desktop = Desktop::new();
+        let (held, left) = ask_to_leave(&desktop);
+        assert!(held);
+        left.recv_timeout(testing::LIMIT).unwrap();
+        assert!(!ask_to_leave(&desktop).0, "já pode sair");
+
+        // A abertura terminou depois do pedido: nada mais começa a gravar.
+        let fixture = Fixture::new(testing::mic_planner());
+        *lock(&desktop.core) = Slot::Ready(Arc::clone(&fixture.core));
+        assert_eq!(desktop.core().err().unwrap().code, ErrorCode::Closing);
+    }
+
+    #[test]
+    fn leaving_while_starting_cancels_the_session_before_the_mic_opens() {
+        let (release, planner) = testing::stuck_on_start_planner();
+        let fixture = Fixture::new(planner);
+        let desktop = Desktop::with_core(Arc::clone(&fixture.core));
+        let start = fixture.core.start(Default::default());
+        testing::wait_until("o início", || {
+            matches!(fixture.core.state(), SessionState::Starting { .. })
+        });
+
+        let (held, left) = ask_to_leave(&desktop);
+        assert!(held);
+        // Outro pedido não corta a espera nem começa outro encerramento.
+        let (held, again) = ask_to_leave(&desktop);
+        assert!(held);
+        assert!(again.recv().is_err());
+        assert!(left.recv_timeout(Duration::from_millis(100)).is_err());
+
+        testing::wait_until("a parada", || {
+            matches!(fixture.core.state(), SessionState::Stopping { .. })
+        });
+        drop(release);
+        left.recv_timeout(testing::LIMIT).unwrap();
+        assert_eq!(
+            testing::block_on(start).unwrap_err().code,
+            ErrorCode::Canceled
+        );
+        let sessions = testing::block_on(fixture.core.list(10, 0)).unwrap();
+        assert!(sessions.is_empty(), "{sessions:?}");
+    }
+
+    #[test]
+    fn a_system_logout_waits_for_the_recording_to_close() {
+        let fixture = Fixture::new(testing::mic_planner());
+        let desktop = Desktop::with_core(Arc::clone(&fixture.core));
+        let id = testing::block_on(fixture.core.start(Default::default())).unwrap();
+        let close = |gate: &Arc<ExitGate>, core| {
+            close_in_background(gate, core, testing::LIMIT, || {});
+        };
+        assert!(desktop.wait_exit(testing::LIMIT, close));
+        let detail = testing::block_on(fixture.core.detail(id)).unwrap();
+        assert_eq!(detail.metadata.status, SessionStatus::Completed);
+        // Já encerrado: volta na hora.
+        assert!(desktop.wait_exit(Duration::ZERO, |_, _| panic!("encerraria de novo")));
+    }
+
+    #[test]
+    fn a_logout_during_a_stuck_exit_gives_up_at_the_limit() {
+        let desktop = Desktop::new();
+        assert!(desktop.hold_exit(|_, _| {}));
+        assert!(!desktop.wait_exit(Duration::from_millis(20), |_, _| panic!("de novo")));
+    }
+
+    /// Um `SIGTERM` de verdade, num processo com o mesmo caminho de saída do app.
+    #[test]
+    fn sigterm_finalizes_the_recording_before_the_process_ends() {
+        let root = tempfile::tempdir().unwrap();
+        let mut child = Child::spawn("terminate", root.path());
+        let id = child.wait_recording();
+        child.signal("-TERM");
+        // Insistir não corta a saída em curso. Ele pode já ter saído.
+        let pid = child.pid().to_string();
+        for _ in 0..3 {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", &pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        assert!(child.wait().success(), "morreu pelo sinal");
+
+        let store = testing::store(root.path(), Duration::ZERO);
+        let detail = testing::block_on(store.get_session_detail(id)).unwrap();
+        assert_eq!(detail.metadata.status, SessionStatus::Completed);
+        assert!(detail.audio_path.is_some());
     }
 
     #[test]

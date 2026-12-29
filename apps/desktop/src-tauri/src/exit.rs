@@ -1,19 +1,23 @@
 //! A saída segura: o app só termina depois de o ator fechar a gravação, ou de estourar o prazo.
 //!
 //! ```text
-//! menu, Cmd+Q ─▶ ExitRequested ─▶ segura ─▶ thread: shutdown() ─▶ finish() ─▶ app.exit(0)
-//!                     └─ de novo: continua segurando                                │
-//! logout, Apple Event "quit" ─▶ RunEvent::Exit ─▶ a principal espera finish() ◀─────┘
+//! menu, Cmd+Q, SIGTERM ─▶ ExitRequested ─▶ segura ─▶ thread: shutdown() ─▶ finish() ─▶ app.exit(0)
+//!                              └─ de novo: continua segurando                                │
+//! logout, Apple Event "quit" ─▶ RunEvent::Exit ─▶ a principal espera finish() ◀──────────────┘
 //! ```
 //!
 //! O segundo caminho existe porque o Tauri 2.13 não implementa `applicationShouldTerminate`: quando
 //! o macOS manda o app sair, só dá para segurar o fim bloqueando a principal. Por isso nada do
 //! encerramento pode depender dela: `shutdown()` não chama a ponte de janelas nem o menu.
 
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use kage_core_cli::session_actor::{SessionError, SessionHandle};
+
+use crate::error::CommandError;
+use crate::sessions::Core;
 
 /// Prazo do encerramento da gravação: 30 s para as últimas frases, até 10 s se ele for refeito, e a
 /// conversão para FLAC (uns 30 s para 2 h de áudio). Estourado, o áudio em disco é recuperado ao abrir.
@@ -110,9 +114,46 @@ pub fn shutdown_within(handle: &SessionHandle, limit: Duration) -> Closed {
     }
 }
 
+/// Encerra o Core numa thread, marca o fim no porteiro e chama `leave`, mesmo que algo falhe. Sem
+/// Core (ainda abrindo, ou não abriu), só marca: nada foi gravado, e uma recuperação interrompida
+/// recomeça na próxima abertura.
+pub fn close_in_background(
+    gate: &Arc<ExitGate>,
+    core: Option<Arc<Core>>,
+    limit: Duration,
+    leave: impl Fn() + Send + Sync + 'static,
+) {
+    let leave = Arc::new(leave);
+    let (closing, leave_later) = (Arc::clone(gate), Arc::clone(&leave));
+    let thread = std::thread::Builder::new()
+        .name("kage-exit".into())
+        .spawn(move || {
+            let closed = catch_unwind(AssertUnwindSafe(|| {
+                core.map(|core| shutdown_within(core.handle(), limit))
+            }));
+            match closed {
+                Ok(None | Some(Closed::Clean)) => tracing::info!("encerramento concluído"),
+                Ok(Some(Closed::Failed(e))) => {
+                    let e = CommandError::from(e);
+                    tracing::error!(code = ?e.code, error = %e.message, "a gravação não fechou bem");
+                }
+                Ok(Some(Closed::TimedOut)) => {
+                    tracing::error!("o encerramento estourou o prazo; a gravação é recuperada depois");
+                }
+                Err(_) => tracing::error!("pânico no encerramento"),
+            }
+            closing.finish();
+            leave_later();
+        });
+    if let Err(e) = thread {
+        tracing::error!(error = %e, "sem thread para encerrar; a gravação é recuperada depois");
+        gate.finish();
+        leave();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::Instant;
 
     use kage_core_cli::session_actor::{SessionState, DEFAULT_STT_DRAIN_TIMEOUT};

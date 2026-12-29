@@ -17,9 +17,9 @@ pub enum ShareState {
 pub trait WindowPort {
     fn protect(&self) -> Result<(), String>;
     fn show_main(&self) -> Result<(), String>;
-    fn hide_main(&self);
+    fn hide_main(&self) -> Result<(), String>;
     /// Esconde tudo, inclusive o HUD.
-    fn hide_all(&self);
+    fn hide_all(&self) -> Result<(), String>;
     fn start_watcher(&self) -> Result<(), String>;
     fn stop_watcher(&self);
     fn share_state(&self) -> ShareState;
@@ -71,24 +71,23 @@ impl WindowGuard {
     }
 
     /// Fechar a janela só a esconde.
-    pub fn close_main(&self, port: &impl WindowPort) {
-        port.hide_main();
-        self.main_visible.store(false, Ordering::SeqCst);
-        self.stop_if_unused(port);
+    pub fn close_main(&self, port: &impl WindowPort) -> Result<(), String> {
+        port.hide_main()?;
+        self.hidden(port);
+        Ok(())
     }
 
-    /// O "esconder tudo": esconde primeiro, o resto depois.
-    pub fn hide_all(&self, port: &impl WindowPort) {
-        port.hide_all();
-        self.main_visible.store(false, Ordering::SeqCst);
-        self.stop_if_unused(port);
+    /// O "esconder tudo": esconde primeiro, o resto depois. Se falhar, a janela pode continuar na
+    /// tela, então segue contada como visível e vigiada.
+    pub fn hide_all(&self, port: &impl WindowPort) -> Result<(), String> {
+        port.hide_all()?;
+        self.hidden(port);
+        Ok(())
     }
 
-    /// O observador mudou de estado. O fim do compartilhamento não traz nada de volta.
-    pub fn on_share_change(&self, port: &impl WindowPort, likely: bool) {
-        if likely {
-            self.hide_all(port);
-        }
+    fn hidden(&self, port: &impl WindowPort) {
+        self.main_visible.store(false, Ordering::SeqCst);
+        self.stop_if_unused(port);
     }
 
     /// Sem janela visível, não há o que vigiar. (A T50 acrescenta o HUD a esta conta.)
@@ -112,6 +111,7 @@ mod tests {
         protect_fails: bool,
         watcher_fails: bool,
         show_fails: bool,
+        hide_fails: Cell<bool>,
     }
 
     impl FakePort {
@@ -122,6 +122,7 @@ mod tests {
                 protect_fails: false,
                 watcher_fails: false,
                 show_fails: false,
+                hide_fails: Cell::new(false),
             }
         }
 
@@ -146,11 +147,11 @@ mod tests {
         fn show_main(&self) -> Result<(), String> {
             self.call("show", self.show_fails)
         }
-        fn hide_main(&self) {
-            self.calls.borrow_mut().push("hide_main");
+        fn hide_main(&self) -> Result<(), String> {
+            self.call("hide_main", self.hide_fails.get())
         }
-        fn hide_all(&self) {
-            self.calls.borrow_mut().push("hide_all");
+        fn hide_all(&self) -> Result<(), String> {
+            self.call("hide_all", self.hide_fails.get())
         }
         fn start_watcher(&self) -> Result<(), String> {
             self.call("watch", self.watcher_fails)
@@ -227,31 +228,35 @@ mod tests {
             FakePort::new(ShareState::NotDetected),
         );
         // Mesmo sem nada visível, o atalho sempre manda esconder.
-        guard.hide_all(&port);
+        guard.hide_all(&port).unwrap();
         assert_eq!(port.calls(), ["hide_all"]);
 
         guard.show_main(&port).unwrap();
         port.calls();
-        guard.hide_all(&port);
+        guard.hide_all(&port).unwrap();
         assert_eq!(port.calls(), ["hide_all", "unwatch"]);
 
         guard.show_main(&port).unwrap();
         port.calls();
-        guard.close_main(&port);
+        guard.close_main(&port).unwrap();
         assert_eq!(port.calls(), ["hide_main", "unwatch"]);
     }
 
     #[test]
-    fn sharing_hides_everything_and_its_end_brings_nothing_back() {
+    fn a_window_that_did_not_hide_stays_watched() {
         let (guard, port) = (
             WindowGuard::default(),
             FakePort::new(ShareState::NotDetected),
         );
         guard.show_main(&port).unwrap();
         port.calls();
-        guard.on_share_change(&port, true);
+        port.hide_fails.set(true);
+        assert!(guard.hide_all(&port).is_err());
+        assert!(guard.close_main(&port).is_err());
+        assert_eq!(port.calls(), ["hide_all", "hide_main"], "sem unwatch");
+
+        port.hide_fails.set(false);
+        guard.hide_all(&port).unwrap();
         assert_eq!(port.calls(), ["hide_all", "unwatch"]);
-        guard.on_share_change(&port, false);
-        assert!(port.calls().is_empty());
     }
 }

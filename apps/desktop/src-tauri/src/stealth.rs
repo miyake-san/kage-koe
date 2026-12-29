@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use tauri::{AppHandle, Manager, WebviewWindow};
 
-use crate::desktop::Desktop;
+use crate::desktop;
 use crate::windows::{ShareState, WindowPort};
 
 pub const MAIN_WINDOW: &str = "main";
@@ -36,25 +36,24 @@ extern "C" fn on_share_change(_: *mut c_void, likely: bool) {
     // Um pânico não pode atravessar o C.
     let handled = catch_unwind(AssertUnwindSafe(|| {
         if let Some(app) = APP.get() {
-            let port = MacWindows(app);
-            app.state::<Desktop>()
-                .windows
-                .on_share_change(&port, likely);
+            // O fim do compartilhamento não traz nada de volta.
+            if likely {
+                desktop::hide_all(app);
+            }
             tracing::info!(likely, "compartilhamento de tela mudou");
         }
     }));
     if handled.is_err() && likely {
-        hide_everything();
+        let _ = hide_everything();
     }
 }
 
 /// Esconde todas as janelas. Não depende de mais nada do app.
-pub fn hide_everything() {
+pub fn hide_everything() -> Result<(), String> {
     // SAFETY: sem argumentos; pode ser chamada a qualquer momento com o loop do app rodando.
-    let status = unsafe { kage_stealth_hide_all() };
-    if status != OK {
-        tracing::error!(status, "as janelas podem não ter sido escondidas");
-    }
+    check("as janelas podem continuar na tela", unsafe {
+        kage_stealth_hide_all()
+    })
 }
 
 /// Cria o painel da legenda, escondido. Quem o preenche e mostra é a T50.
@@ -102,18 +101,18 @@ impl WindowPort for MacWindows<'_> {
             .map_err(|e| e.to_string())
     }
 
-    fn hide_main(&self) {
-        if let Err(e) = self
+    fn hide_main(&self) -> Result<(), String> {
+        let hidden = self
             .main()
-            .and_then(|w| w.hide().map_err(|e| e.to_string()))
-        {
+            .and_then(|w| w.hide().map_err(|e| e.to_string()));
+        hidden.or_else(|e| {
             tracing::error!(error = %e, "a janela não foi escondida; escondendo tudo");
-            hide_everything();
-        }
+            hide_everything()
+        })
     }
 
-    fn hide_all(&self) {
-        hide_everything();
+    fn hide_all(&self) -> Result<(), String> {
+        hide_everything()
     }
 
     fn start_watcher(&self) -> Result<(), String> {

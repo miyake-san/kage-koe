@@ -16,6 +16,7 @@
         "height": 760,
         "visible": false,
         "focus": false,
+        "minimizable": false,
         "skipTaskbar": true,
         "contentProtected": true
       }

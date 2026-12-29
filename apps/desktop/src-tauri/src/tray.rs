@@ -1,12 +1,14 @@
 //! O ícone e os menus de verdade. Só a thread principal chama este módulo.
 
+use std::sync::{Mutex, PoisonError};
+
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Wry};
+use tauri::{AppHandle, Manager, Wry};
 
 use crate::desktop;
-use crate::menu::{Action, Entry};
+use crate::menu::{changed_items, Action, Entry};
 
 const TRAY_ID: &str = "main";
 /// 18 pt em tela Retina.
@@ -30,10 +32,21 @@ fn icon() -> Image<'static> {
     Image::new_owned(rgba, ICON_SIZE, ICON_SIZE)
 }
 
+/// O menu na barra: cada linha e o item dela (separador não tem).
+#[derive(Default)]
+struct Shown {
+    entries: Vec<Entry>,
+    items: Vec<Option<MenuItem<Wry>>>,
+}
+
+type ShownMenu = Mutex<Shown>;
+
 pub fn create(app: &AppHandle, entries: &[Entry]) -> tauri::Result<()> {
+    let (menu, shown) = build(app, entries)?;
+    app.manage(ShownMenu::new(shown));
     TrayIconBuilder::with_id(TRAY_ID)
         .icon_templated(icon())
-        .menu(&build(app, entries)?)
+        .menu(&menu)
         .show_menu_on_left_click(true)
         .on_tray_icon_event(|tray, event| {
             // O usuário pode ter mudado uma permissão nos Ajustes: consulta antes de o menu abrir.
@@ -45,36 +58,64 @@ pub fn create(app: &AppHandle, entries: &[Entry]) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Troca o menu inteiro. O ícone não muda.
+/// Atualiza os itens no lugar, com o menu aberto ou não. Só troca o menu, o que fecha o aberto, se a
+/// estrutura mudou. O ícone não muda.
 pub fn update(app: &AppHandle, entries: &[Entry]) -> tauri::Result<()> {
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        tray.set_menu(Some(build(app, entries)?))?;
+    let (Some(tray), Some(state)) = (app.tray_by_id(TRAY_ID), app.try_state::<ShownMenu>()) else {
+        return Ok(());
+    };
+    let take = |new| {
+        let mut shown = state.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *shown, new)
+    };
+    // Tirado da trava, que não pode ficar presa ao chamar o AppKit. Se algo falhar no meio, fica
+    // vazio, e a próxima atualização monta tudo de novo.
+    let mut shown = take(Shown::default());
+    let Some(changed) = changed_items(&shown.entries, entries) else {
+        let (menu, new) = build(app, entries)?;
+        tray.set_menu(Some(menu))?;
+        take(new);
+        return Ok(());
+    };
+    for i in changed {
+        if let Some(item) = &shown.items[i] {
+            match &entries[i] {
+                Entry::Info(text) => item.set_text(literal(text))?,
+                Entry::Item { text, enabled, .. } => {
+                    item.set_text(literal(text))?;
+                    item.set_enabled(*enabled)?;
+                }
+                Entry::Separator => {}
+            }
+        }
     }
+    shown.entries = entries.to_vec();
+    take(shown);
     Ok(())
 }
 
-fn build(app: &AppHandle, entries: &[Entry]) -> tauri::Result<Menu<Wry>> {
+fn build(app: &AppHandle, entries: &[Entry]) -> tauri::Result<(Menu<Wry>, Shown)> {
     let mut menu = MenuBuilder::new(app);
+    let mut items = Vec::with_capacity(entries.len());
     for entry in entries {
-        menu = match entry {
-            Entry::Separator => menu.separator(),
-            Entry::Info(text) => menu.item(
-                &MenuItemBuilder::new(literal(text))
-                    .enabled(false)
-                    .build(app)?,
-            ),
+        let item = match entry {
+            Entry::Separator => None,
+            Entry::Info(text) => Some(MenuItemBuilder::new(literal(text)).enabled(false)),
             Entry::Item {
                 action,
                 text,
                 enabled,
-            } => menu.item(
-                &MenuItemBuilder::with_id(action.id(), literal(text))
-                    .enabled(*enabled)
-                    .build(app)?,
-            ),
+            } => Some(MenuItemBuilder::with_id(action.id(), literal(text)).enabled(*enabled)),
         };
+        let item = item.map(|item| item.build(app)).transpose()?;
+        menu = match &item {
+            Some(item) => menu.item(item),
+            None => menu.separator(),
+        };
+        items.push(item);
     }
-    menu.build()
+    let entries = entries.to_vec();
+    Ok((menu.build()?, Shown { entries, items }))
 }
 
 /// `&` marca a tecla de acesso nos menus; dobrado, aparece como texto.

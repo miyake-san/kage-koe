@@ -80,6 +80,8 @@ fn the_window_starts_hidden_and_protected() {
     assert_eq!(windows[0]["label"], crate::stealth::MAIN_WINDOW);
     assert_eq!(windows[0]["visible"], false);
     assert_eq!(windows[0]["contentProtected"], true);
+    // Minimizada, ela deixaria uma miniatura no Dock.
+    assert_eq!(windows[0]["minimizable"], false);
 }
 
 #[test]

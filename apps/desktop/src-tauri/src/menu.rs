@@ -67,12 +67,36 @@ pub enum CoreView {
     Failed(String),
 }
 
+/// Os itens a atualizar no lugar, sem trocar o menu: trocá-lo fecha o que estiver aberto. `None` = a
+/// estrutura mudou, só trocando.
+pub fn changed_items(shown: &[Entry], wanted: &[Entry]) -> Option<Vec<usize>> {
+    let same_place = |pair: (&Entry, &Entry)| match pair {
+        (Entry::Info(_), Entry::Info(_)) | (Entry::Separator, Entry::Separator) => true,
+        (Entry::Item { action: a, .. }, Entry::Item { action: b, .. }) => a == b,
+        _ => false,
+    };
+    if shown.len() != wanted.len() || !shown.iter().zip(wanted).all(same_place) {
+        return None;
+    }
+    let changed = shown.iter().zip(wanted).enumerate();
+    Some(
+        changed
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect(),
+    )
+}
+
 /// De onde veio um aviso; um novo da mesma origem substitui o anterior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Notice {
     Log,
     Shortcuts,
     Hud,
+    /// As janelas não foram escondidas.
+    Hide,
+    /// Um `⌘⇧R` que não fez nada.
+    IgnoredPress,
     Recovery,
     Session,
     Window,
@@ -112,11 +136,43 @@ impl MenuView {
         self.notices.remove(&kind);
     }
 
+    /// Mostra o aviso, ou apaga o anterior se não houver.
+    pub fn set_notice(&mut self, kind: Notice, text: Option<&str>) {
+        match text {
+            Some(text) => self.notify(kind, text),
+            None => self.clear(kind),
+        }
+    }
+
+    pub fn set_state(&mut self, state: SessionState) {
+        if matches!(state, SessionState::Recording { .. }) {
+            self.clear(Notice::IgnoredPress);
+        }
+        self.core = CoreView::Ready(state);
+    }
+
+    /// Um `⌘⇧R` chegou quando não dava para iniciar nem parar. Ele não fica na fila: quem apertou
+    /// precisa saber que não está gravando.
+    pub fn press_ignored(&mut self, opening: bool) {
+        let why = if opening {
+            "o app ainda estava abrindo"
+        } else {
+            "a gravação anterior ainda estava sendo salva"
+        };
+        self.notify(
+            Notice::IgnoredPress,
+            &format!("O último ⌘⇧R não iniciou uma gravação: {why}. Aperte de novo"),
+        );
+    }
+
     /// Traz para o menu os problemas da gravação, que não têm outro lugar para aparecer com a janela
     /// fechada. Uma sessão nova apaga os da anterior.
     pub fn on_core_event(&mut self, event: &CoreEvent) {
         match event {
-            CoreEvent::SessionStarted { .. } => self.clear(Notice::Session),
+            CoreEvent::SessionStarted { .. } => {
+                self.clear(Notice::Session);
+                self.clear(Notice::IgnoredPress);
+            }
             CoreEvent::SessionWarning { message, .. }
             | CoreEvent::AudioSilenceWarning { message, .. } => {
                 self.notify(Notice::Session, message);
@@ -389,6 +445,73 @@ mod tests {
     }
 
     #[test]
+    fn an_ignored_press_is_reported_until_a_recording_starts() {
+        for (opening, why) in [(true, "abrindo"), (false, "sendo salva")] {
+            let mut view = view(CoreView::Opening);
+            view.press_ignored(opening);
+            assert!(text(&view).contains("não iniciou uma gravação"));
+            assert!(text(&view).contains(why), "{}", text(&view));
+            for state in [
+                SessionState::Idle,
+                SessionState::Starting {
+                    session_id: Uuid::nil(),
+                },
+            ] {
+                view.set_state(state);
+                assert!(text(&view).contains("não iniciou"));
+            }
+            let CoreView::Ready(state) = recording(true) else {
+                unreachable!()
+            };
+            view.set_state(state);
+            assert!(!text(&view).contains("não iniciou"));
+        }
+    }
+
+    #[test]
+    fn state_changes_update_the_open_menu_in_place() {
+        let id = Uuid::nil();
+        let mut view = view(CoreView::Opening);
+        let mut shown = view.entries();
+        let CoreView::Ready(recording) = recording(true) else {
+            unreachable!()
+        };
+        for state in [
+            SessionState::Idle,
+            SessionState::Starting { session_id: id },
+            recording,
+            SessionState::Stopping { session_id: id },
+            SessionState::Idle,
+        ] {
+            view.set_state(state);
+            let wanted = view.entries();
+            let changed = changed_items(&shown, &wanted).expect("trocaria o menu");
+            assert!(changed.contains(&0), "a linha de estado");
+            for i in changed {
+                shown[i] = wanted[i].clone();
+            }
+            assert_eq!(shown, wanted);
+        }
+        view.closing = true;
+        assert!(changed_items(&shown, &view.entries()).is_some());
+
+        // Um aviso novo muda a estrutura; trocar o texto dele, não.
+        view.closing = false;
+        view.notify(Notice::Session, "um");
+        let with_notice = view.entries();
+        assert_eq!(changed_items(&shown, &with_notice), None);
+        view.notify(Notice::Session, "dois");
+        assert_eq!(
+            changed_items(&with_notice, &view.entries()).map(|c| c.len()),
+            Some(1)
+        );
+        assert_eq!(changed_items(&shown, &shown), Some(vec![]));
+        let mut swapped = shown.clone();
+        swapped.swap(1, 2);
+        assert_eq!(changed_items(&shown, &swapped), None);
+    }
+
+    #[test]
     fn transcripts_never_reach_the_menu() {
         let mut view = view(recording(true));
         let before = view.entries();
@@ -406,7 +529,9 @@ mod tests {
         view.notify(Notice::Shortcuts, "⌘⇧R ocupado");
         view.notify(Notice::Recovery, "2 gravações");
         assert!(text(&view).contains("ocupado") && text(&view).contains("2 gravações"));
-        view.clear(Notice::Recovery);
-        assert!(text(&view).contains("ocupado") && !text(&view).contains("2 gravações"));
+        view.set_notice(Notice::Recovery, Some("3 gravações"));
+        assert!(text(&view).contains("3 gravações"));
+        view.set_notice(Notice::Recovery, None);
+        assert!(text(&view).contains("ocupado") && !text(&view).contains("gravações\n"));
     }
 }

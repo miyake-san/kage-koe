@@ -19,6 +19,7 @@ use kage_core_storage::{
     SessionSummary, SqliteSessionStore, WorkspacePaths,
 };
 use serde::Serialize;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::error::{hide_paths, CommandError, ErrorCode};
@@ -44,6 +45,9 @@ pub struct StoppedSession {
     pub warnings: Vec<String>,
 }
 
+/// Vezes que [`Core::keep_recovering`] insiste numa gravação que parece ativa antes de avisar.
+const RECOVERY_ATTEMPTS: u32 = 3;
+
 /// O que apertar "gravar/parar" faz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Press {
@@ -53,15 +57,28 @@ enum Press {
     Nothing,
 }
 
-/// `starting` é o início já pedido que o ator talvez ainda não tenha visto: sem ele, o segundo
-/// aperto rápido leria `Idle` e pediria outra gravação em vez de parar a primeira.
-fn press(state: &SessionState, starting: Option<SessionId>) -> Press {
-    match state {
-        SessionState::Idle => starting.map_or(Press::Start, Press::Stop),
+/// O que já foi pedido e o ator talvez ainda não tenha visto.
+#[derive(Debug, Clone, Copy, Default)]
+struct Asked {
+    /// Sem ele, o segundo aperto rápido leria `Idle` e pediria outra gravação em vez de parar a
+    /// primeira.
+    start: Option<SessionId>,
+    /// A última parada pedida por um aperto.
+    stop: Option<SessionId>,
+}
+
+fn press(state: &SessionState, asked: Asked) -> Press {
+    let active = match state {
+        SessionState::Idle => asked.start,
         SessionState::Starting { session_id } | SessionState::Recording { session_id, .. } => {
-            Press::Stop(*session_id)
+            Some(*session_id)
         }
-        SessionState::Stopping { .. } => Press::Nothing,
+        SessionState::Stopping { .. } => return Press::Nothing,
+    };
+    match active {
+        None => Press::Start,
+        Some(id) if asked.stop == Some(id) => Press::Nothing,
+        Some(id) => Press::Stop(id),
     }
 }
 
@@ -77,7 +94,9 @@ pub struct Core {
     _commands: CommandBus,
     handle: SessionHandle,
     /// Segurada ao decidir e entregar o comando, para a ordem no ator ser a dos apertos.
-    starting: Mutex<Option<SessionId>>,
+    asked: Mutex<Asked>,
+    /// Uma sessão pode ter ficado por recuperar: ver [`Core::keep_recovering`].
+    recovery: Notify,
     /// Um salvamento por vez: dois simultâneos com o mesmo SHA esperado passariam os dois.
     notes: tokio::sync::Mutex<()>,
 }
@@ -85,15 +104,27 @@ pub struct Core {
 impl Core {
     /// Abre o armazenamento, recupera o que um crash deixou e só então inicia o ator. Pode demorar.
     ///
-    /// Se a recuperação falhar, o app grava assim mesmo: devolve o aviso para o menu.
+    /// Se a recuperação falhar, o app grava assim mesmo: devolve o aviso para o menu. O que parecer
+    /// uma gravação ativa fica para o [`Self::keep_recovering`].
     pub async fn open(
         paths: WorkspacePaths,
         bus: EventBus,
         planner: SessionPlanner,
     ) -> Result<(Arc<Self>, Option<String>), CommandError> {
-        let store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::open(paths)?);
-        let notice = recover(store.as_ref()).await;
-        Ok((Self::with_store(store, bus, planner)?, notice))
+        Self::recover_and_start(Arc::new(SqliteSessionStore::open(paths)?), bus, planner).await
+    }
+
+    pub async fn recover_and_start(
+        store: Arc<dyn SessionStore>,
+        bus: EventBus,
+        planner: SessionPlanner,
+    ) -> Result<(Arc<Self>, Option<String>), CommandError> {
+        let recovery = recover(store.as_ref()).await;
+        let core = Self::with_store(store, bus, planner)?;
+        if recovery.too_recent > 0 {
+            core.request_recovery();
+        }
+        Ok((core, recovery.problem))
     }
 
     pub fn with_store(
@@ -113,7 +144,8 @@ impl Core {
             store,
             _commands: commands,
             handle,
-            starting: Mutex::new(None),
+            asked: Mutex::default(),
+            recovery: Notify::new(),
             notes: tokio::sync::Mutex::new(()),
         }))
     }
@@ -133,18 +165,21 @@ impl Core {
 
     /// Inicia ou para, conforme o estado. `None` = a sessão já está parando. Nunca bloqueia.
     pub fn toggle(self: &Arc<Self>) -> Option<Toggled> {
-        let mut starting = self.lock_starting();
-        match press(&self.handle.state(), *starting) {
+        let mut asked = self.lock_asked();
+        match press(&self.handle.state(), *asked) {
             Press::Start => Some(Toggled::Started(
-                self.submit_start(&mut starting, StartOptions::default()),
+                self.submit_start(&mut asked, StartOptions::default()),
             )),
-            Press::Stop(id) => Some(Toggled::Stopped(self.submit_stop(id))),
+            Press::Stop(id) => {
+                asked.stop = Some(id);
+                Some(Toggled::Stopped(self.submit_stop(id)))
+            }
             Press::Nothing => None,
         }
     }
 
     pub fn start(self: &Arc<Self>, options: StartOptions) -> Reply<SessionId> {
-        self.submit_start(&mut self.lock_starting(), options)
+        self.submit_start(&mut self.lock_asked(), options)
     }
 
     pub fn stop(&self, session_id: SessionId) -> Reply<StoppedSession> {
@@ -212,26 +247,53 @@ impl Core {
             .await?)
     }
 
-    /// Recupera a sessão que acabou de falhar. Espera `delay` (o `.part` recente é tratado como
-    /// gravação ativa) e o ator ficar livre.
-    pub async fn recover_later(&self, delay: Duration) -> Option<String> {
-        tokio::time::sleep(delay).await;
-        let mut state = self.handle.watch_state();
-        // `Err` = o ator encerrou: o app está saindo.
-        state
-            .wait_for(|state| *state == SessionState::Idle)
-            .await
-            .ok()?;
-        recover(self.store.as_ref()).await
+    /// Uma sessão falhou: o [`Self::keep_recovering`] deve tratá-la.
+    pub fn request_recovery(&self) {
+        self.recovery.notify_one();
     }
 
-    fn lock_starting(&self) -> std::sync::MutexGuard<'_, Option<SessionId>> {
-        self.starting.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Recupera o que ficou para trás a cada [`Self::request_recovery`], até o ator encerrar. Uma
+    /// tarefa só: duas recuperações ao mesmo tempo tomariam uma a sessão da outra por "em uso".
+    ///
+    /// Espera `delay` antes de cada tentativa, porque um `.part` recente é tratado como gravação
+    /// ativa. Com uma sessão em andamento, a tentativa espera o fim dela. `tell` recebe o aviso para
+    /// o menu, ou `None` se nada ficou para trás.
+    pub async fn keep_recovering(&self, delay: Duration, mut tell: impl FnMut(Option<String>)) {
+        let mut state = self.handle.watch_state();
+        loop {
+            self.recovery.notified().await;
+            let mut attempt = 1;
+            let notice = loop {
+                tokio::time::sleep(delay).await;
+                let idle = state.wait_for(|state| *state == SessionState::Idle).await;
+                // O ator encerrou: o app está saindo.
+                if idle.map(drop).is_err() || state.has_changed().is_err() {
+                    return;
+                }
+                let recovery = recover(self.store.as_ref()).await;
+                if recovery.too_recent == 0 {
+                    break recovery.problem;
+                }
+                if attempt == RECOVERY_ATTEMPTS {
+                    tracing::warn!(
+                        parts = recovery.too_recent,
+                        "gravações ainda parecem ativas"
+                    );
+                    break Some(still_active_notice(&recovery));
+                }
+                attempt += 1;
+            };
+            tell(notice);
+        }
+    }
+
+    fn lock_asked(&self) -> std::sync::MutexGuard<'_, Asked> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn submit_start(
         self: &Arc<Self>,
-        starting: &mut Option<SessionId>,
+        asked: &mut Asked,
         options: StartOptions,
     ) -> Reply<SessionId> {
         let id = Uuid::new_v4();
@@ -251,13 +313,19 @@ impl Core {
             encrypt_session: None,
         });
         // Com outro início pendente, o ator recusa este: o pendente continua sendo o que vale.
-        let forget = starting.is_none().then(|| {
-            *starting = Some(id);
+        let forget = asked.start.is_none().then(|| {
+            asked.start = Some(id);
             ForgetStart(Arc::clone(self))
         });
+        let core = Arc::clone(self);
         Box::pin(async move {
             let result = reply.await;
             drop(forget);
+            // Com o início ainda sem resposta, o ator não publica `SessionFailed`, e o `.part` pode já
+            // ter sido aberto.
+            if let Err(SessionError::StartFailed(_) | SessionError::FinalizeFailed(_)) = &result {
+                core.request_recovery();
+            }
             match result? {
                 CommandOutput::Started(id) => Ok(id),
                 _ => Err(unexpected()),
@@ -326,7 +394,7 @@ struct ForgetStart(Arc<Core>);
 
 impl Drop for ForgetStart {
     fn drop(&mut self) {
-        *self.0.lock_starting() = None;
+        self.0.lock_asked().start = None;
     }
 }
 
@@ -338,8 +406,18 @@ fn elapsed_ms(started_at: DateTime<Utc>, now: DateTime<Utc>) -> u64 {
     u64::try_from((now - started_at).num_milliseconds()).unwrap_or(0)
 }
 
-/// Roda a recuperação e devolve o aviso para o menu, se algo ficou por recuperar.
-async fn recover(store: &dyn SessionStore) -> Option<String> {
+/// Como terminou uma recuperação.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Recovery {
+    /// O que não pôde ser recuperado, para o menu.
+    problem: Option<String>,
+    /// `.part` escritos há pouco, que o store não toca por parecerem uma gravação ativa. Quase sempre
+    /// são de uma queda recente: a gravação de outro processo tem a trava da sessão, e o store a
+    /// conta em `sessions_in_use`, que é normal e não entra aqui.
+    too_recent: usize,
+}
+
+async fn recover(store: &dyn SessionStore) -> Recovery {
     match store.recover_on_startup().await {
         Ok(report) => {
             tracing::info!(
@@ -347,6 +425,7 @@ async fn recover(store: &dyn SessionStore) -> Option<String> {
                 repaired = report.audio_headers_repaired,
                 reindexed = report.orphaned_sessions_reindexed,
                 in_use = report.sessions_in_use.len(),
+                too_recent = report.skipped_active_parts.len(),
                 failed = report.failed_sessions.len(),
                 unrecoverable = report.unrecoverable_parts.len(),
                 "recuperação concluída"
@@ -354,32 +433,62 @@ async fn recover(store: &dyn SessionStore) -> Option<String> {
             for failed in &report.failed_sessions {
                 tracing::warn!(error = %hide_paths(&failed.error), "sessão não recuperada");
             }
-            recovery_notice(&report)
+            Recovery::from(&report)
         }
         Err(e) => {
             let error = CommandError::from(e);
             tracing::error!(code = ?error.code, error = %error.message, "a recuperação falhou");
-            Some(format!(
-                "A recuperação de gravações falhou: {}",
-                error.message
-            ))
+            Recovery {
+                problem: Some(format!(
+                    "A recuperação de gravações falhou: {}",
+                    error.message
+                )),
+                too_recent: 0,
+            }
         }
     }
 }
 
-fn recovery_notice(report: &RecoveryReport) -> Option<String> {
-    let failed = report.failed_sessions.len() + report.unrecoverable_parts.len();
-    (failed > 0).then(|| {
-        format!("Gravações que não puderam ser recuperadas: {failed} (veja com `kage-core doctor`)")
-    })
+impl From<&RecoveryReport> for Recovery {
+    fn from(report: &RecoveryReport) -> Self {
+        let failed = report.failed_sessions.len() + report.unrecoverable_parts.len();
+        Self {
+            problem: (failed > 0).then(|| {
+                format!(
+                    "Gravações que não puderam ser recuperadas: {failed} (veja com `kage-core \
+                     doctor`)"
+                )
+            }),
+            too_recent: report.skipped_active_parts.len(),
+        }
+    }
+}
+
+fn still_active_notice(recovery: &Recovery) -> String {
+    let active = format!(
+        "Gravações por recuperar, que ainda parecem ativas: {}",
+        recovery.too_recent
+    );
+    match &recovery.problem {
+        Some(problem) => format!("{active}. {problem}"),
+        None => active,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::{Instant, SystemTime};
+
     use kage_core_storage::{FailedSession, RuntimeMode, StorageError};
 
     use super::*;
-    use crate::testing::{self, block_on, Fixture};
+    use crate::testing::{self, block_on, Child, Fixture};
+
+    /// Maior que qualquer teste: um `.part` só deixa de parecer ativo quando o teste o envelhece.
+    const LONG_GRACE: Duration = Duration::from_secs(60 * 60);
+    const SHORT: Duration = Duration::from_millis(10);
 
     fn started(toggled: Option<Toggled>) -> Reply<SessionId> {
         match toggled {
@@ -405,17 +514,42 @@ mod tests {
             started_at: Utc::now(),
             transcribing: true,
         };
-        assert_eq!(press(&SessionState::Idle, None), Press::Start);
-        assert_eq!(press(&SessionState::Idle, Some(other)), Press::Stop(other));
+        let starting = SessionState::Starting { session_id: id };
+        let asked = |start, stop| Asked { start, stop };
+        let none = Asked::default();
+        assert_eq!(press(&SessionState::Idle, none), Press::Start);
         assert_eq!(
-            press(&SessionState::Starting { session_id: id }, Some(id)),
-            Press::Stop(id)
+            press(&SessionState::Idle, asked(Some(other), None)),
+            Press::Stop(other)
         );
-        assert_eq!(press(&recording, None), Press::Stop(id));
+        assert_eq!(press(&starting, asked(Some(id), None)), Press::Stop(id));
+        assert_eq!(press(&recording, none), Press::Stop(id));
         assert_eq!(
-            press(&SessionState::Stopping { session_id: id }, None),
+            press(&SessionState::Stopping { session_id: id }, none),
             Press::Nothing
         );
+        // A parada já foi pedida, mas o ator ainda não a mostrou no estado.
+        for state in [&SessionState::Idle, &starting, &recording] {
+            assert_eq!(press(state, asked(Some(id), Some(id))), Press::Nothing);
+        }
+        // Uma parada antiga não atrapalha a sessão seguinte.
+        assert_eq!(press(&recording, asked(None, Some(other))), Press::Stop(id));
+        assert_eq!(
+            press(&SessionState::Idle, asked(None, Some(other))),
+            Press::Start
+        );
+    }
+
+    #[test]
+    fn a_third_quick_press_is_not_mistaken_for_another_stop() {
+        let fixture = Fixture::new(testing::mic_planner());
+        let core = &fixture.core;
+        let start = started(core.toggle());
+        let stop = stopped(core.toggle());
+        // Não inicia outra (nada é enfileirado), e quem chama fica sabendo.
+        assert!(core.toggle().is_none());
+        let _ = (block_on(start), block_on(stop));
+        block_on(core.stop(block_on(started(core.toggle())).unwrap())).unwrap();
     }
 
     #[test]
@@ -597,38 +731,191 @@ mod tests {
         );
     }
 
-    /// Uma sessão aberta que ninguém fechou, como um crash deixa.
-    fn interrupted_session(store: &dyn SessionStore, id: SessionId) {
-        let metadata = SessionMetadata::default();
-        block_on(store.create_session(id, CaptureMode::MicOnly, Utc::now(), &metadata)).unwrap();
+    /// Muda a idade do `.part`, como o relógio faria.
+    fn set_age(part: &Path, age: Duration) {
+        let file = std::fs::File::options().write(true).open(part).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    /// Outro processo grava em `root` e morre com `SIGKILL` no meio. Devolve a sessão e o `.part` dele.
+    fn crash_while_recording(root: &Path) -> (SessionId, PathBuf) {
+        let mut child = Child::spawn("record", root);
+        let id = child.wait_recording();
+        child.signal("-KILL");
+        assert!(!child.wait().success());
+        let store = testing::store(root, LONG_GRACE);
+        let dir = block_on(store.get_session_detail(id)).unwrap().session_dir;
+        let part = dir.join("audio.wav.part");
+        assert!(part.metadata().unwrap().len() > 1_000);
+        (id, part)
+    }
+
+    fn assert_recovered(core: &Core, id: SessionId) {
+        let detail = block_on(core.detail(id)).unwrap();
+        assert_eq!(detail.metadata.status, SessionStatus::Recovered);
+        assert!(detail.metadata.duration_ms > 0);
+        assert!(detail.metadata.audio.unwrap().recovered_from_crash);
+        let audio = detail.audio_path.expect("sem áudio");
+        assert!(audio.metadata().unwrap().len() > 0);
+        assert!(!detail.session_dir.join("audio.wav.part").exists());
+    }
+
+    fn assert_still_recording(core: &Core, id: SessionId) {
+        let detail = block_on(core.detail(id)).unwrap();
+        assert_eq!(detail.metadata.status, SessionStatus::Recording);
+        assert_eq!(detail.audio_path, None);
+    }
+
+    /// Roda o `keep_recovering` numa thread, como o app; devolve os avisos dele.
+    fn recovering(core: &Arc<Core>, delay: Duration) -> mpsc::Receiver<Option<String>> {
+        let (tx, told) = mpsc::channel();
+        let core = Arc::clone(core);
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(core.keep_recovering(delay, |notice| {
+                    let _ = tx.send(notice);
+                }));
+        });
+        told
+    }
+
+    fn open(root: &Path, grace: Duration) -> (Arc<Core>, Option<String>) {
+        let store = Arc::new(testing::store(root, grace));
+        let opened = Core::recover_and_start(store, EventBus::new(256), testing::mic_planner());
+        block_on(opened).unwrap()
     }
 
     #[test]
     fn opening_recovers_interrupted_sessions_before_the_actor_starts() {
         let root = tempfile::tempdir().unwrap();
+        let (id, part) = crash_while_recording(root.path());
+        set_age(&part, Duration::from_secs(31));
+        // O caminho de produção, com a proteção de 30 s do store.
         let paths = WorkspacePaths::from_root(RuntimeMode::Portable, root.path().into());
-        let id = Uuid::new_v4();
-        {
-            let store = SqliteSessionStore::open(paths.clone()).unwrap();
-            interrupted_session(&store, id);
-        }
-        let (core, notice) =
-            block_on(Core::open(paths, EventBus::new(8), testing::mic_planner())).unwrap();
+        let opened = Core::open(paths, EventBus::new(8), testing::mic_planner());
+        let (core, notice) = block_on(opened).unwrap();
         assert_eq!(notice, None);
         assert_eq!(core.state(), SessionState::Idle);
-        let detail = block_on(core.detail(id)).unwrap();
-        assert_eq!(detail.metadata.status, SessionStatus::Recovered);
+        assert_recovered(&core, id);
     }
 
     #[test]
-    fn a_failed_session_is_recovered_later_without_reopening_the_app() {
+    fn opening_too_soon_after_a_crash_recovers_later_without_reopening() {
+        const GRACE: Duration = Duration::from_secs(4);
+        let root = tempfile::tempdir().unwrap();
+        let (id, part) = crash_while_recording(root.path());
+        set_age(&part, Duration::ZERO);
+        let crashed = Instant::now();
+
+        let (core, notice) = open(root.path(), GRACE);
+        assert_eq!(notice, None, "ainda vai tentar de novo");
+        assert_still_recording(&core, id);
+
+        // As duas primeiras tentativas também chegam cedo demais.
+        let told = recovering(&core, Duration::from_millis(1_600));
+        assert_eq!(told.recv_timeout(testing::LIMIT).unwrap(), None);
+        assert!(crashed.elapsed() >= GRACE);
+        assert_recovered(&core, id);
+    }
+
+    #[test]
+    fn a_session_that_still_looks_active_is_reported_until_it_is_recovered() {
+        let root = tempfile::tempdir().unwrap();
+        let (id, part) = crash_while_recording(root.path());
+        let (core, _) = open(root.path(), LONG_GRACE);
+        let told = recovering(&core, SHORT);
+        let notice = told.recv_timeout(testing::LIMIT).unwrap().unwrap();
+        assert!(notice.contains("ainda parecem ativas: 1"), "{notice}");
+        assert_still_recording(&core, id);
+        // As tentativas têm limite.
+        assert!(told.recv_timeout(Duration::from_millis(200)).is_err());
+
+        // Um pedido novo recupera, e o aviso some.
+        set_age(&part, LONG_GRACE * 2);
+        core.request_recovery();
+        assert_eq!(told.recv_timeout(testing::LIMIT).unwrap(), None);
+        assert_recovered(&core, id);
+    }
+
+    #[test]
+    fn recovery_waits_for_the_running_session_without_spending_attempts() {
+        let root = tempfile::tempdir().unwrap();
+        let (id, part) = crash_while_recording(root.path());
+        let (core, _) = open(root.path(), LONG_GRACE);
+        let running = block_on(core.start(StartOptions::default())).unwrap();
+
+        let told = recovering(&core, SHORT);
+        // Tempo de sobra para gastar as três tentativas, se elas não esperassem.
+        assert!(told.recv_timeout(Duration::from_millis(500)).is_err());
+        assert_still_recording(&core, id);
+
+        set_age(&part, LONG_GRACE * 2);
+        block_on(core.stop(running)).unwrap();
+        assert_eq!(told.recv_timeout(testing::LIMIT).unwrap(), None);
+        assert_recovered(&core, id);
+        let kept = block_on(core.detail(running)).unwrap();
+        assert_eq!(kept.metadata.status, SessionStatus::Completed);
+    }
+
+    #[test]
+    fn a_session_recorded_by_another_process_is_not_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let mut child = Child::spawn("record", root.path());
+        let id = child.wait_recording();
+        let (core, notice) = open(root.path(), Duration::ZERO);
+        assert_eq!(notice, None);
+        // Nada foi agendado.
+        let told = recovering(&core, SHORT);
+        assert!(told.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_still_recording(&core, id);
+        child.signal("-KILL");
+        child.wait();
+    }
+
+    /// O mic falha com o `.part` já aberto e sem poder ser fechado. O início ainda não tinha resposta,
+    /// então o ator não publica `SessionFailed`.
+    #[test]
+    fn a_start_that_fails_with_the_audio_file_open_is_recovered_later() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(testing::store(root.path(), LONG_GRACE));
+        let (bus, planner) = (
+            EventBus::new(256),
+            testing::failing_after_open_planner(root.path()),
+        );
+        let mut events = bus.subscribe();
+        let core = Core::with_store(store, bus, planner).unwrap();
+        let error = block_on(started(core.toggle())).unwrap_err();
+        assert_eq!(error.code, ErrorCode::StartFailed);
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(
+                event,
+                kage_core_bus::CoreEvent::SessionFailed { .. }
+            ));
+        }
+        let id = block_on(core.list(10, 0)).unwrap()[0].session_id;
+        assert_still_recording(&core, id);
+
+        let dir = block_on(core.detail(id)).unwrap().session_dir;
+        std::fs::remove_dir(dir.join("audio.wav")).unwrap();
+        set_age(&dir.join("audio.wav.part"), LONG_GRACE * 2);
+        let told = recovering(&core, SHORT);
+        assert_eq!(told.recv_timeout(testing::LIMIT).unwrap(), None);
+        assert_recovered(&core, id);
+    }
+
+    #[test]
+    fn recovering_ends_with_the_actor() {
         let fixture = Fixture::new(testing::mic_planner());
-        let core = &fixture.core;
-        let id = Uuid::new_v4();
-        interrupted_session(core.store(), id);
-        assert_eq!(block_on(core.recover_later(Duration::ZERO)), None);
-        let detail = block_on(core.detail(id)).unwrap();
-        assert_eq!(detail.metadata.status, SessionStatus::Recovered);
+        let told = recovering(&fixture.core, SHORT);
+        block_on(fixture.core.handle().shutdown()).unwrap();
+        fixture.core.request_recovery();
+        assert!(matches!(
+            told.recv_timeout(testing::LIMIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[test]
@@ -645,7 +932,11 @@ mod tests {
 
     #[test]
     fn the_recovery_notice_counts_what_was_left_behind() {
-        assert_eq!(recovery_notice(&RecoveryReport::default()), None);
+        let in_use = RecoveryReport {
+            sessions_in_use: vec!["/x/ao-vivo".into()],
+            ..RecoveryReport::default()
+        };
+        assert_eq!(Recovery::from(&in_use), Recovery::default());
         let report = RecoveryReport {
             unrecoverable_parts: vec!["/x/a.part".into()],
             failed_sessions: vec![FailedSession {
@@ -654,7 +945,7 @@ mod tests {
             }],
             ..RecoveryReport::default()
         };
-        let notice = recovery_notice(&report).unwrap();
+        let notice = Recovery::from(&report).problem.unwrap();
         assert!(
             notice.contains('2') && !notice.contains("demissao"),
             "{notice}"

@@ -16,6 +16,7 @@ mod menu;
 mod permissions;
 mod sessions;
 mod shortcuts;
+mod signals;
 mod stealth;
 mod tray;
 mod windows;
@@ -64,8 +65,7 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let app = window.app_handle();
-                app.state::<Desktop>().windows.close_main(&MacWindows(app));
+                desktop::close_window(window.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -104,6 +104,10 @@ fn main() {
 fn set_up(app: &AppHandle, paths: WorkspacePaths, log_warnings: &[String]) {
     // Primeiro os atalhos: o de esconder precisa valer desde já.
     let taken = shortcuts::register_all(|keys| app.global_shortcut().register(keys));
+    let terminating = app.clone();
+    if let Err(e) = signals::on_terminate(move || desktop::terminate(&terminating)) {
+        tracing::error!(error = %e, "um SIGTERM vai matar o app sem fechar a gravação");
+    }
     // `show_main` protege de novo e se recusa a mostrar sem proteção; aqui é só o quanto antes.
     if let Err(e) = MacWindows(app).protect() {
         tracing::error!(error = %e, "a janela ainda não está protegida");

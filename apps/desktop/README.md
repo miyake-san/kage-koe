@@ -19,7 +19,7 @@ O app está **fora do workspace** da raiz e tem o próprio `Cargo.lock`: assim o
 | `main.rs` | Liga as peças ao Tauri |
 | `desktop.rs` | Estado do app, abertura do Core, ações do menu e dos atalhos, saída |
 | `sessions.rs` | O Core aberto: iniciar, parar, marcar, listar, buscar, salvar notas |
-| `exit.rs` | Quando o app pode sair, e o prazo para a gravação fechar |
+| `exit.rs`, `signals.rs` | Quando o app pode sair, e o prazo para a gravação fechar |
 | `windows.rs`, `stealth.rs` | O porteiro da janela e a ponte Swift `KageMacStealth` |
 | `menu.rs`, `tray.rs` | O que o menu mostra, e o menu e o ícone de verdade |
 | `ipc.rs`, `input.rs`, `error.rs`, `events.rs` | Comandos, limites das entradas, erros e eventos da interface |
@@ -33,7 +33,9 @@ O app está **fora do workspace** da raiz e tem o próprio `Cargo.lock`: assim o
 
 ## Saída
 
-"Sair" e `⌘Q` esperam a gravação fechar, por até 2 minutos, com o app escondido. No encerramento de sessão do macOS o app também espera, mas bloqueando a thread principal, porque o Tauri 2.13 não deixa adiar esse fim; o macOS pode desistir antes. `SIGTERM` e "Forçar encerrar" não esperam nada: a gravação é recuperada na próxima abertura.
+"Sair", `⌘Q` e `SIGTERM` (o que o `install-macos.sh` manda) esperam a gravação fechar, por até 2 minutos, com o app escondido. Pedir de novo não corta a espera. O instalador espera só 10 segundos: se a gravação demorar mais para fechar, ele desiste sem forçar, e o app sai sozinho depois. No encerramento de sessão do macOS o app também espera, mas bloqueando a thread principal, porque o Tauri 2.13 não deixa adiar esse fim; o macOS pode desistir antes. "Forçar encerrar" não espera nada: a gravação é recuperada na próxima abertura.
+
+Uma gravação interrompida há menos de 30 segundos ainda parece ativa. Se o app abrir antes disso, ele tenta de novo a cada 35 segundos, até três vezes, sem precisar reabrir; se não der, avisa no menu.
 
 ## O que a interface pode fazer
 
