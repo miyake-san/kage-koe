@@ -32,7 +32,7 @@ O app está pronto para uso diário quando:
 | Detalhe da sessão e marcadores | ✅ T45 | `SessionStore::get_session_detail`, `add_bookmark` |
 | Configuração (`config.toml`) | ✅ T46 | `kage-core-cli/src/config.rs`; `kage-core status` mostra os valores |
 | Casca Tauri | 🟡 esqueleto: `Accessory` e janela oculta, sem tray, atalhos nem comandos | `apps/desktop/src-tauri` (fora do workspace) |
-| `KageMacStealth` | 🟡 só `applyStealth(to:)`, sem C-ABI | `native/macos-bridge/Sources/KageMacStealth` |
+| `KageMacStealth`: esconder tudo, HUD vazio, observador de compartilhamento | ⏳ T48, lógica testada; na tela, só com o app | `native/macos-bridge/Sources/KageMacStealth` |
 | Interface | ⬜ só um README | `apps/desktop/ui` |
 | Scripts de assinatura e instalação | ⏳ T43 pronta; falta o mantenedor executar | `scripts/` |
 
@@ -83,6 +83,7 @@ Depois da T51, o mantenedor roda o aceite da seção 5. Com ele verde, o Marco 1
 - **Livre para gravar de novo** é o estado `Idle` em `watch_state`, não o evento `SessionCompleted`.
 - **Recuperação** (`recover_on_startup`) só com o ator em `Idle`; repetir depois de uma `SessionFailed`, passados 30 s. Com a T52 integrada, pode rodar ao abrir o app: sessões de outros processos aparecem em `sessions_in_use` e não são tocadas. Mostrar ao usuário as `failed_sessions`.
 - **Atalhos e `[stealth]`:** a T46 não lê essa seção.
+- **Janelas (T48, `kage_mac_stealth.h`):** ligar o observador **antes** de mostrar uma janela, consultar `share_state` e desligá-lo quando não houver mais nenhuma; `hud_show` não verifica compartilhamento. `hud_create` só depois de existir o `NSApplication` do Tauri. Fora da thread principal, não chamar segurando um lock que ela possa querer.
 
 **T49 (janela):**
 - Abrir o áudio só por `audio_path`; `metadata.audio.filename` vem cru do arquivo.

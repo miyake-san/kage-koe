@@ -508,7 +508,16 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T48: `KageMacStealth`, a parte nativa do app · Marco 1 (app)
 
-- **Status:** 🔵 em andamento · **Lote 11** · **Depende de:** nada. A T47 consome a C-ABI; a T50 preenche a legenda.
+- **Status:** ⏳ hardware, junto com o app (lógica testada, nada visto numa tela real) · commit `e582e0c` · **Lote 11** · **Depende de:** nada. A T47 consome a C-ABI; a T50 preenche a legenda. Diff lido pelo orquestrador, sem revisor independente (não mexe em áudio nem armazenamento).
+- **Limites da detecção de compartilhamento:** os sinais (processo `CptHost` do Zoom, barra do Chromium, moldura do Teams, `screencaptureui`) vêm de conhecimento geral, **não de compartilhamentos reais observados**; o do Teams é o mais incerto. Não reconhece Safari, Firefox, OBS, Slack, Discord, AirPlay nem o Compartilhamento de Tela do macOS. Reage em até ~1,1 s. O ajuste fica só em `ScreenShareRule.swift`.
+- **Pendência:** o CI e o `justfile` só rodam `swift build`; acrescentar `swift test --package-path native/macos-bridge` (não abre janela nem pede permissão).
+- **Roteiro para juntar ao aceite da T51:**
+  1. Com a janela principal e o HUD abertos, usar o atalho de esconder: tudo some, o ícone da barra fica, e nada volta em 30 s gravando.
+  2. Com outro app em tela cheia, mostrar o HUD enquanto digita num editor: ele aparece por cima e a digitação não para.
+  3. Minimizar a janela principal e usar o atalho: a miniatura some do Dock.
+  4. Com o HUD visível, compartilhar a tela inteira no Zoom, no Teams e no Meet pelo Chrome, um de cada vez: o HUD some em até 2 s. Anotar qual falhou.
+  5. Em chamada no Zoom e no Teams, **sem** compartilhar: o HUD continua visível.
+  6. Abrir o Cmd+Shift+5 e cancelar: o HUD some; anotar quanto demora para o estado voltar.
 - **Área:** `native/macos-bridge/Sources/KageMacStealth/`, `native/macos-bridge/include/kage_mac_stealth.h` (novo) e `native/macos-bridge/Package.swift` (só o alvo `KageMacStealth` e, se couber, um alvo de teste dele).
 - **Exceções:** nenhuma. `KageMacFFI`, `KageMacAudio` e `KageMacSpeech` não mudam; sem dependência externa.
 - **Decidido:** HUD como `NSPanel` nativo em Swift (2026-12-28). O ícone da barra de menus fica todo no Rust/Tauri (auditoria §3.1): sem `NSStatusItem` aqui.
