@@ -492,6 +492,19 @@ Como ler a saída:
 
 Cole a saída completa das três.
 
+### 2w. Lote 10: certificado local e base do app (T43 a T46)
+
+**Certificado (T43), quando quiser antes da T51.** Cria o `KageKoe Local Dev` no Keychain de login. Pede a senha do Mac duas vezes: para liberar a chave ao `codesign` e para marcar o certificado como confiável.
+```bash
+just test-scripts
+./scripts/setup-macos-codesign.sh
+./scripts/setup-macos-codesign.sh
+security find-identity -v -p codesigning
+```
+Esperado: a segunda execução diz "Nada a fazer", e a lista mostra **uma** `KageKoe Local Dev`. Se a liberação da chave falhar, o script para e mostra o comando para repetir só essa etapa: cole a saída aqui antes de tentar outra coisa.
+
+**O resto espera o app (T51):** instalar e atualizar em `/Applications`, instalar durante uma gravação, o Silero sem variáveis de ambiente e a gravação pelo ator de sessão. O roteiro único entra com a T51.
+
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 
 Depois de uma sessão real de `record` (que gera `audio.flac` + `transcript.txt`), transcreva o `audio.flac` de novo com o `transcribe` e compare o resultado com o `transcript.txt` original. Use um workspace descartável e rode no **mesmo terminal**:

@@ -3,7 +3,7 @@
 > **Para que serve:** dizer o que já existe, o que falta e em que ordem fazer para ter o `KageKoe.app` instalado e em uso no macOS. Escrito em 2026-12-24 a partir da leitura do código, não só das RFCs.
 >
 > - **Canônico:** [RFC 07 §5, Marco 1](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Este plano recorta e ordena; o que ele adia está dito abaixo.
-> - **Status:** lote 10 aberto em 2026-12-28 (fichas em [`tarefas.md`](tarefas.md)); os lotes 11 a 13 aguardam o "pode seguir" do mantenedor, um de cada vez.
+> - **Status:** lote 10 integrado em 2026-12-29 (fichas em [`tarefas.md`](tarefas.md)); os lotes 11 a 13 aguardam o "pode seguir" do mantenedor, um de cada vez.
 
 ## 1. O que é a primeira versão
 
@@ -28,18 +28,15 @@ O app está pronto para uso diário quando:
 | Worker do Whisper com encerramento por ociosidade | ✅ pela CLI (`transcribe --engine whisper`) | `kage-worker-stt` |
 | Download e verificação de modelos | ✅ | `kage-core-stt` (`model-download`) |
 | Listar, buscar, salvar notas com conflito por SHA | ✅ | `SessionStore` |
-| Comandos e eventos do Core | 🟡 os tipos existem; **ninguém consome** o `CommandBus` | `kage-core-bus` |
+| Ator de sessão: iniciar, parar, marcar, encerrar ao sair | ⏳ T44, testado com áudio simulado; hardware só com o app | `kage-core-cli/src/session_actor.rs` e `live_session.rs` |
+| Detalhe da sessão e marcadores | ✅ T45 | `SessionStore::get_session_detail`, `add_bookmark` |
+| Configuração (`config.toml`) | ✅ T46 | `kage-core-cli/src/config.rs`; `kage-core status` mostra os valores |
 | Casca Tauri | 🟡 esqueleto: `Accessory` e janela oculta, sem tray, atalhos nem comandos | `apps/desktop/src-tauri` (fora do workspace) |
 | `KageMacStealth` | 🟡 só `applyStealth(to:)`, sem C-ABI | `native/macos-bridge/Sources/KageMacStealth` |
 | Interface | ⬜ só um README | `apps/desktop/ui` |
-| Scripts de assinatura e instalação | 🟡 existem, com os defeitos da auditoria (RFC 06, P0 #3 e #4) | `scripts/` |
+| Scripts de assinatura e instalação | ⏳ T43 pronta; falta o mantenedor executar | `scripts/` |
 
-**Lacunas que as RFCs não deixam claras:**
-
-- **Nenhum código lê o `config.toml`.** O caminho é calculado (`AppRuntimeDirs::config_file`), mas o arquivo nunca é aberto.
-- **O Silero só liga por variáveis de ambiente** (`KAGE_SILERO_MODEL` e `ORT_DYLIB_PATH`). Um app aberto pelo Finder não as recebe, então cairia no VAD de energia.
-- **Não há leitura do detalhe de uma sessão** no `SessionStore` (metadados, transcrição, notas com SHA, resumo e áudio).
-- **Marcadores** (`AddBookmark`) têm tipo e evento, mas nada os grava.
+As quatro lacunas que este plano apontava (configuração nunca lida, Silero só por variável de ambiente, sem detalhe da sessão, marcadores sem gravação) fecharam no lote 10.
 
 ## 3. Tarefas, em ordem
 
@@ -54,10 +51,11 @@ O app está pronto para uso diário quando:
 
 A T44 vem depois porque usa o marcador da T45 e a configuração da T46.
 
-### Lote 11: a casca (T47 primeiro, T48 em paralelo na ponte Swift)
+### Lote 11: a casca (T52 primeiro, depois T47; T48 em paralelo na ponte Swift)
 
 | ID | Tarefa | Área | Pronto quando |
 |---|---|---|---|
+| **T52** | Recuperação com outro processo ativo | `kage-core-storage` | abrir o app não fecha nem limpa uma sessão que a CLI ainda está transcrevendo ou convertendo; ficha em [`tarefas.md`](tarefas.md) |
 | **T47** | Casca Tauri | `apps/desktop/src-tauri`, `Cargo.toml` da raiz | tray, `Cmd+Shift+R/H/M`, estado das permissões, comandos `start_recording`, `stop_recording`, `list_sessions`, `get_session_detail`, `search_sessions` e `save_manual_notes`, eventos `kage://core-event`; correções do `Info.plist`, da CSP (`media-src`, `connect-src`) e das capabilities já apontadas na auditoria |
 | **T48** | `KageMacStealth` | `native/macos-bridge` (alvo e header novos) | C-ABI para esconder tudo, HUD não ativável e observador de compartilhamento de tela; `swift build` verde |
 
@@ -76,6 +74,26 @@ A T44 vem depois porque usa o marcador da T45 e a configuração da T46.
 
 Depois da T51, o mantenedor roda o aceite da seção 5. Com ele verde, o Marco 1 fecha.
 
+### O que o lote 10 deixou para os próximos
+
+**T47 (casca):**
+- **Criar:** abrir o store, chamar `recover_on_startup`, depois `session_actor::spawn` com `live_session::mac_session_planner`. Guardar o `CommandBus` **e** o `SessionHandle`: largar um dos dois encerra a gravação.
+- **Sair:** segurar a saída e esperar `shutdown()`, com um prazo do app **acima de 40 s** (30 s para a transcrição terminar, mais até 10 s se o encerramento for refeito). O início e a parada do Core Audio não têm prazo próprio.
+- **Permissões antes da primeira gravação.** O pedido de permissão de fala segura o início por até 10 s, e a sessão sairia só com áudio.
+- **Livre para gravar de novo** é o estado `Idle` em `watch_state`, não o evento `SessionCompleted`.
+- **Recuperação** (`recover_on_startup`) só com o ator em `Idle`; repetir depois de uma `SessionFailed`, passados 30 s. Depende da T52. Mostrar ao usuário as `failed_sessions` do relatório.
+- **Atalhos e `[stealth]`:** a T46 não lê essa seção.
+
+**T49 (janela):**
+- Abrir o áudio só por `audio_path`; `metadata.audio.filename` vem cru do arquivo.
+- Sem notas (`notes: None`), salvar com `expected_sha256 = Some("")`, nunca `None`, que sobrescreve sem verificar. Se houver aviso de `notes.md`, bloquear a edição.
+- Um `TranscriptPartial` com texto vazio apaga a legenda daquele canal (vale também para a T50).
+
+**T51 (bundle):**
+- O `fetch-vad-assets.sh` baixa por padrão para `~/kage-teste`; o app procura em `~/Meetings/_system`. O `models download` não traz a ONNX Runtime.
+- O link `/usr/local/bin/kage-core` pode impedir que a CLI ache o worker do Whisper ao lado do binário real (`locate_worker` não resolve links). A verificar.
+- O `kage` não tem `Info.plist` embutido.
+
 ## 4. Decisões do mantenedor
 
 | # | Decisão | Bloqueia | Recomendação |
@@ -87,7 +105,7 @@ Depois da T51, o mantenedor roda o aceite da seção 5. Com ele verde, o Marco 1
 
 ## 5. O que só o mantenedor faz
 
-- Rodar `scripts/setup-macos-codesign.sh` uma vez, **depois** da T43. A versão atual pode criar um certificado duplicado.
+- Rodar `scripts/setup-macos-codesign.sh` uma vez ([`como-testar.md` §2w](como-testar.md)). Já pode; o app só precisa disso na T51.
 - Rodar `just install-macos`, que pede a senha de administrador.
 - Conceder as permissões de microfone, áudio do sistema e fala na primeira abertura.
 - Aceite: reinstalar e confirmar que nada é pedido de novo; gravar com headset; esconder as janelas gravando; compartilhar a tela numa chamada de teste; ver o worker do Whisper sair da memória.

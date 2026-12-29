@@ -483,9 +483,33 @@ Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T
 
 **Dependência nova:** `toml = "=0.8.23"` na `kage-core-cli` (T46), já presente no `Cargo.lock` como transitiva.
 
+**Lote 10 integrado em 2026-12-29** (âncora `onda2-lote10-base` = `b4d40fc`). Checagens verdes na árvore final: fmt, testes do workspace (0 falhas), clippy, clippy `macos-live`, testes do binário `kage-core` com `macos-live`, fronteira e `just test-scripts` (123). A ponte Swift não mudou. Revisores independentes: T43, T45 e storage em 1 rodada, T44 em 2; nenhum bloqueante, e o que foi devolvido foi corrigido.
+
+**Correção extra no armazenamento** (`bf3e426`, `afc506d`), saída da revisão da T45: a recuperação leva ao índice o que só chegou ao disco, sem apagar frases que só existem no índice; uma sessão com erro não impede as outras (`RecoveryReport::failed_sessions`); salvar notas ou resumo não recria uma pasta apagada. A correção final (`afc506d`) foi conferida pelo orquestrador, sem nova rodada do revisor.
+
+**Pendências do lote 10:**
+- **Recuperação com outro processo ativo: T52** (abaixo), antes de o app chamar `recover_on_startup`.
+- **Recuperação:** `metadata.json` ilegível é ignorado em silêncio; uma pasta de ano ou mês ilegível ainda derruba a recuperação inteira; o `doctor` sai com 0 mesmo listando falhas. Uma edição externa com o mesmo tamanho e data antiga não chega à busca (o detalhe lê o disco).
+- **Notas, resumo e marcadores** são recusados se a pasta do ano ou do mês for um link para outro disco (limite aceito). Resta uma janela curta entre conferir o SHA e gravar as notas.
+- **Ator:** iniciar e parar o Core Audio não têm prazo; uma ingestão que termina sem erro antes do `stop` não é tratada como falha; `live_session.rs` e o caminho de falha do `record` não rodaram em hardware.
+- **Textos da CLI:** `record.rs` (2º Ctrl+C) e `transcription.rs` mandam rodar o `doctor` sem avisar para esperar outra gravação terminar.
+- **Configuração:** um `OnceLock` no `main.rs` guarda o VAD do Whisper; o `language_hint` da sessão vence o `config.toml` nos dois canais.
+- **Teste intermitente do lote 9:** há uma causa provável, mas ninguém reproduziu a falha.
+
+### T52: Recuperação com outro processo ativo · Marco 1 (app)
+
+- **Status:** ⬜ proposta, primeira do lote 11 · **Depende de:** nada. **Bloqueia:** a T47 chamar `recover_on_startup` ao abrir.
+- **Problema:** a recuperação só reconhece uma sessão viva pelo `.part` recente. Uma sessão de outro processo sem `.part` (transcrição final, conversão para FLAC, `transcribe`) é fechada como `recovered`, e o temporário `.audio.flac.tmp.*` dela pode ser apagado.
+- **Área:** `crates/core/kage-core-storage/src/`; na `kage-core-cli`, só o necessário para segurar a trava.
+- **Critérios de aceite:**
+  1. Quem grava ou transcreve segura uma trava de "sessão em uso" até a finalização; o sistema a solta se o processo morrer.
+  2. A recuperação não altera nem limpa uma sessão travada, e a informa no relatório. Sem a trava, recupera como hoje.
+  3. Testes com dois processos: sessão viva sem `.part`, conversão em curso e processo morto.
+- **Revisor independente:** sim (armazenamento).
+
 ### T43: Assinatura e instalação · Marco 1 (app)
 
-- **Status:** 🔵 em andamento · **Lote 10a** · **Depende de:** nada.
+- **Status:** ⏳ execução do mantenedor (roteiro em [`como-testar.md` §2w](como-testar.md)) · commits `805002e`, `5febf05` · **Lote 10a** · **Depende de:** nada.
 - **Área:** `scripts/setup-macos-codesign.sh`, `scripts/install-macos.sh`, `scripts/lib/` (novo), `scripts/tests/` (novo), `justfile` (só as receitas de assinatura, instalação e teste dos scripts), `apps/desktop/src-tauri/entitlements.plist` e `entitlements-cli.plist` (novo).
 - **Exceções:** nenhuma.
 - **Ler:** RFC 06 §3.3, §3.4, §4.2 e §4.6; os achados P0 #3, #4 e #5 em `validation-and-improvements.md` §3.6. O código da RFC tem esses defeitos: não o copie sem corrigir.
@@ -503,7 +527,7 @@ Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T
 
 ### T44: Ator de sessão · Marco 1 (app)
 
-- **Status:** ⬜ aguarda T45 e T46 · **Lote 10b** · **Depende de:** T45, T46.
+- **Status:** ⏳ hardware, junto com o app (lógica provada com áudio simulado) · commits `7098781`, `c181900`, `7a5bbe3` · **Lote 10b** · **Depende de:** T45, T46.
 - **Área:** `crates/core/kage-core-cli/src/session_actor.rs` (novo), `src/live_session.rs` (novo, `macos-live`), `src/record.rs` (só para usar a montagem que subir para a lib) e `src/lib.rs`.
 - **Exceções:** `kage-core-bus` só com adições, se faltar um evento para parciais ou falhas; justificar no relatório.
 - **Ler:** `recording.rs` inteiro, `record.rs`, `kage-core-bus/src/lib.rs`, RFC 07 §2.4, `config.rs` (T46), `SessionStore::add_bookmark` (T45).
@@ -519,7 +543,7 @@ Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T
 
 ### T45: Detalhe da sessão e marcadores · Marco 1 (app)
 
-- **Status:** 🔵 em andamento · **Lote 10a** · **Depende de:** nada.
+- **Status:** ✅ concluída · commits `e3ff19a`, `9ffdcde` e a correção da recuperação `bf3e426`, `afc506d` · **Lote 10a** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-storage/src/` (`session_store.rs`, `lib.rs` e módulos novos).
 - **Exceções:** nenhuma. O `kage-core-bus` não muda.
 - **Ler:** `SessionStore`, `save_manual_notes`, `replace_transcript`, `recover_on_startup`, `atomic.rs`; RFC 04 §3.1.2; RFC 07 §2.4 (`get_session_detail`, `add_session_bookmark`).
@@ -534,7 +558,7 @@ Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T
 
 ### T46: Configuração por arquivo · Marco 1 (app)
 
-- **Status:** 🔵 em andamento · **Lote 10a** · **Depende de:** nada.
+- **Status:** ✅ concluída (Silero real só no aceite do app) · commit `b7ffc97` · **Lote 10a** · **Depende de:** nada.
 - **Área:** `crates/core/kage-core-cli/`: `src/config.rs` (novo), `src/lib.rs`, `src/live.rs`, `src/transcribe.rs`, `src/record.rs`, `src/main.rs`, `examples/`, `Cargo.toml`; `config/kage-koe.example.toml`; `Cargo.lock` só pelo cargo.
 - **Exceções:** nenhuma. `paths.rs` do storage não muda.
 - **Dependência aprovada:** `toml = "=0.8.23"`. Nenhuma outra.
