@@ -170,8 +170,8 @@ impl MenuView {
     pub fn on_core_event(&mut self, event: &CoreEvent) {
         match event {
             CoreEvent::SessionStarted { .. } => {
+                // `IgnoredPress` fica: a sessão que começou pode já estar parando (ver `set_state`).
                 self.clear(Notice::Session);
-                self.clear(Notice::IgnoredPress);
             }
             CoreEvent::SessionWarning { message, .. }
             | CoreEvent::AudioSilenceWarning { message, .. } => {
@@ -460,6 +460,14 @@ mod tests {
                 view.set_state(state);
                 assert!(text(&view).contains("não iniciou"));
             }
+            // Só o evento não basta: a sessão pode ter começado já com a parada pedida.
+            view.on_core_event(&CoreEvent::SessionStarted {
+                session_id: Uuid::nil(),
+                mode: CaptureMode::MicOnly,
+                started_at: Utc::now(),
+                metadata: SessionMetadata::default(),
+            });
+            assert!(text(&view).contains("não iniciou"));
             let CoreView::Ready(state) = recording(true) else {
                 unreachable!()
             };
