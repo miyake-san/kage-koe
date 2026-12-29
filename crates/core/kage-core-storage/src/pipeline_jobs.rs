@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use rusqlite::params;
+use rusqlite::{params, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -225,7 +225,8 @@ impl PipelineJobQueue for SqlitePipelineJobQueue {
         let err_owned = error.to_string();
         self.db
             .write(move |c| {
-                let tx = c.transaction()?;
+                // `IMMEDIATE`: começa por uma leitura, e a passagem para escrita não espera a trava.
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let (attempts, max_attempts) = {
                     let mut stmt = tx.prepare(
                         "SELECT attempts, max_attempts FROM pipeline_jobs WHERE id = ?1",
@@ -374,6 +375,21 @@ mod tests {
         // Lease ainda vigente: segunda claim não devolve o mesmo job.
         let second = q.claim(10).await.unwrap();
         assert!(second.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fail_retryable_waits_for_another_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let (q, db) = queue(root.path());
+        let session = Uuid::new_v4();
+        insert_session(&db, session).await;
+        q.enqueue("summarize_session", session, "k", &payload(), 1)
+            .await
+            .unwrap();
+        let job = q.claim(1).await.unwrap().remove(0);
+        let other = crate::db::test_support::hold_write_lock(db.path());
+        q.fail_retryable(job.id, "503").await.unwrap();
+        other.join().unwrap();
     }
 
     #[tokio::test]

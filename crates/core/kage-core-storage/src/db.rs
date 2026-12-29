@@ -216,6 +216,22 @@ impl ReaderPool {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Outra conexão (como a de outro processo) segura a trava de escrita por 300 ms. Volta com a
+    /// trava já tomada.
+    pub(crate) fn hold_write_lock(path: &Path) -> std::thread::JoinHandle<()> {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            conn.execute_batch("COMMIT").unwrap();
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

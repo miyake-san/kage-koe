@@ -1,13 +1,17 @@
 //! Leva o índice ao que o disco diz, quando a escrita no disco deu certo e a do índice não.
 //!
-//! Toda escrita de sessão grava o arquivo antes do índice. Se a transação do índice falhar (ou o
-//! processo morrer antes dela), sobram uma sessão "gravando" que já terminou, notas e resumos que a
-//! busca não acha ou uma sessão reindexada sem os segmentos.
+//! `metadata.json`, `notes.md` e `summary.md` são gravados antes do índice. Se a transação do índice
+//! falhar (ou o processo morrer antes dela), sobram uma sessão "gravando" que já terminou, notas e
+//! resumos que a busca não acha ou uma sessão reindexada sem os segmentos.
+//!
+//! **Os segmentos são o contrário:** `append_segments` grava só no índice, e o `transcript.json` só
+//! nasce na finalização. O índice pode ter frases que o disco não tem, então o disco só os fornece
+//! quando o índice não tem nenhum.
 //!
 //! [`disk_changes`] é barata e roda para toda sessão, com as linhas de [`load_all`]. Só quando ela
 //! acha diferença [`apply`] abre uma transação `IMMEDIATE` e **relê disco e índice** dentro dela.
-//! Como todo escritor grava o disco antes do índice, o que ele confirmar depois desta transação é
-//! mais novo do que o que foi lido aqui: outro processo nunca perde uma escrita.
+//! Nos arquivos gravados antes do índice, o que outro processo confirmar depois desta transação é
+//! mais novo do que o que foi lido aqui, então nada dele se perde.
 
 use std::collections::HashMap;
 use std::fs;
@@ -74,10 +78,6 @@ impl IndexedSession {
         })
     }
 
-    fn is_recording(&self) -> bool {
-        self.status == SessionStatus::Recording.as_str()
-    }
-
     /// Os campos que a finalização e o reparo do áudio mudam são os do `metadata.json`?
     fn matches(&self, meta: &SessionMetadataFile) -> bool {
         let audio = meta.audio.as_ref();
@@ -126,23 +126,12 @@ pub(crate) fn disk_changes(
     if indexed.is_some_and(|row| row.dir_path != rel_dir) {
         return DiskChanges::default();
     }
-    let transcript = || read_transcript(files, dir, meta.session_id);
-    let (metadata, segments) = match indexed {
-        None => (true, transcript()),
-        // Durante a gravação, quem tem os segmentos é o índice.
-        Some(_) if meta.status == SessionStatus::Recording => (false, None),
-        Some(row) => {
-            let segments = if row.is_recording() {
-                transcript()
-            } else if !row.has_segments {
-                // Reindexação interrompida antes dos segmentos, ou uma sessão sem fala.
-                transcript().filter(|segments| !segments.is_empty())
-            } else {
-                None
-            };
-            (!row.matches(meta), segments)
-        }
-    };
+    let has_segments = indexed.is_some_and(|row| row.has_segments);
+    let is_closed = meta.status != SessionStatus::Recording;
+    let metadata = indexed.is_none_or(|row| is_closed && !row.matches(meta));
+    let segments = ((indexed.is_none() || is_closed) && !has_segments)
+        .then(|| read_transcript(files, dir, meta.session_id))
+        .flatten();
     DiskChanges {
         metadata,
         segments,
@@ -168,8 +157,12 @@ fn changed_markdown(
     let info = fs::symlink_metadata(path).ok()?;
     if let Some((text, updated_at)) = indexed {
         // Ler o arquivo de toda sessão a cada recuperação custaria caro. O salvamento normal grava
-        // o arquivo antes de `updated_at` e com o mesmo tamanho. Escapa só o que tem o mesmo tamanho
-        // e foi seguido de outra escrita da sessão no índice.
+        // o arquivo antes de `updated_at` e com o mesmo tamanho, e aí não há o que ler.
+        //
+        // Limite: um texto diferente, com o **mesmo tamanho** e data anterior a `updated_at`, passa
+        // despercebido. Acontece se outra escrita da sessão no índice veio depois da que falhou, ou
+        // se um backup ou sincronizador restaurou o arquivo com a data antiga. Só a busca fica
+        // desatualizada (o detalhe da sessão lê o disco), até o próximo salvamento.
         let modified = info.modified().ok().map(|t| ts(&t.into()));
         if info.is_file()
             && info.len() == text.bytes
@@ -184,7 +177,8 @@ fn changed_markdown(
     (!same).then(|| (String::from_utf8_lossy(&bytes).into_owned(), sha))
 }
 
-/// Segmentos do `transcript.json`, se ele for legível e todo desta sessão.
+/// Segmentos do `transcript.json`, se ele for legível e todo desta sessão. Sem nenhum segmento é
+/// `None`: não há o que levar, e uma sessão sem fala seria reindexada a cada recuperação.
 fn read_transcript(
     files: &SessionFiles,
     dir: &Path,
@@ -194,7 +188,7 @@ fn read_transcript(
     let file: TranscriptFile = serde_json::from_slice(&bytes).ok()?;
     let same_session =
         file.session_id == session_id && file.segments.iter().all(|s| s.session_id == session_id);
-    same_session.then_some(file.segments)
+    (same_session && !file.segments.is_empty()).then_some(file.segments)
 }
 
 /// Leva a pasta `dir` para o índice numa única transação. Devolve `false` se, relendo tudo dentro
@@ -224,14 +218,10 @@ pub(crate) fn apply(
         upsert_session_row(&tx, &meta, rel_dir)?;
     }
     if let Some(segments) = &changes.segments {
-        tx.execute(
-            "DELETE FROM transcript_segments WHERE session_id = ?1",
-            params![id],
-        )?;
         insert_segments(&tx, segments)?;
     }
     if changes.metadata || changes.segments.is_some() {
-        // Dos segmentos do índice, que valem quando não há um `transcript.json` legível.
+        // Dos segmentos do índice: os que já estavam lá ou os que acabaram de chegar.
         tx.execute(
             "UPDATE sessions SET transcript_text = ?2 WHERE id = ?1",
             params![id, plain_transcript_text(&load_segments(&tx, &id)?)],
@@ -253,7 +243,8 @@ pub(crate) fn apply(
     // O job que a transação da finalização não chegou a gravar. Fora dele ficam o índice
     // reconstruído (pediria de novo o resumo de todas as sessões antigas) e a sessão que já tem um
     // `summary.md`, que o job sobrescreveria.
-    let missed_finalize = indexed.is_some_and(|row| row.is_recording());
+    let missed_finalize =
+        indexed.is_some_and(|row| row.status != SessionStatus::Completed.as_str());
     if missed_finalize
         && meta.status == SessionStatus::Completed
         && fs::symlink_metadata(dir.join(SUMMARY_FILE)).is_err()

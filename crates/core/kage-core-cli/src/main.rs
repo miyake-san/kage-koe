@@ -443,6 +443,13 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
             for p in &report.unrecoverable_parts {
                 println!("  ⚠ não recuperável (mantido intacto): {}", p.display());
             }
+            for f in &report.failed_sessions {
+                println!(
+                    "  ✗ sessão não recuperada: {} ({})",
+                    f.session_dir.display(),
+                    f.error
+                );
+            }
         }
         Command::Sessions { limit, offset } => {
             let sessions = store.list_sessions(limit, offset).await?;

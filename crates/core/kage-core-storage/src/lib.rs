@@ -58,7 +58,7 @@ pub use pipeline_jobs::{JobStatus, PipelineJob, PipelineJobQueue, SqlitePipeline
 pub use router_jobs::SqliteRouterJobQueue;
 pub use session_detail::{DetailWarning, SessionDetail, SessionNotes};
 pub use session_store::{
-    AudioFileInfo, FinalAudioFormat, FinalizedSession, IndexStats, RecoveryReport,
+    AudioFileInfo, FailedSession, FinalAudioFormat, FinalizedSession, IndexStats, RecoveryReport,
     ReplacedTranscript, SearchHit, SessionMetadataFile, SessionStatus, SessionStore,
     SessionSummary, SqliteSessionStore, TranscriptFile, METADATA_SCHEMA_VERSION,
 };
