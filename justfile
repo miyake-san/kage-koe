@@ -25,6 +25,20 @@ test:
 check-swift:
     swift build --package-path native/macos-bridge
 
+# Testa a ponte Swift do macOS
+test-swift:
+    swift test --package-path native/macos-bridge
+
+# Formatação e lint do app (fora do workspace; só macOS)
+lint-desktop:
+    cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+    cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+# Compila e testa o app, sem abri-lo (só macOS)
+test-desktop:
+    cargo build --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+    cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
 # Formatação e lint Rust
 lint:
     cargo fmt --all -- --check

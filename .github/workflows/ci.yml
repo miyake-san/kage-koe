@@ -1,6 +1,7 @@
 # CI mínimo do kage-koe (T20). Escopo: provar, a cada push/PR, que o workspace Rust compila, passa
-# nos lints e nos testes sem a ponte Swift (Linux) e que a ponte Swift + as features `macos-live`
-# continuam compilando (macOS). Fora do escopo: release, notarização, Windows, artefatos.
+# nos lints e nos testes sem a ponte Swift (Linux) e que a ponte Swift, as features `macos-live` e o
+# app Tauri continuam compilando e passando nos testes (macOS). Fora do escopo: release, notarização,
+# Windows, artefatos.
 #
 # Segurança (AGENTS.md §3, DoD §2): sem segredos, sem `pull_request_target`, nenhum passo envia o
 # código a serviço externo; o token do repositório é somente leitura.
@@ -120,7 +121,7 @@ jobs:
         run: ./scripts/verify-boundaries.sh
 
   macos:
-    name: macOS (ponte Swift, clippy macos-live)
+    name: macOS (ponte Swift, clippy macos-live, app)
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -149,9 +150,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "${CHECKOUT_SHA}"
           git log -1 --format='Checkout: %H %s'
 
-      - name: Toolchain Rust (stable, clippy)
+      - name: Toolchain Rust (stable, rustfmt, clippy)
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
           rustc --version
           swift --version
@@ -164,6 +165,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
+            apps/desktop/src-tauri/target
           key: ${{ runner.os }}-cargo-macos-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-macos-
@@ -172,7 +174,21 @@ jobs:
       - name: Ponte Swift (swift build)
         run: swift build --package-path native/macos-bridge
 
+      - name: Testes da ponte Swift (swift test)
+        run: swift test --package-path native/macos-bridge
+
       # O `build.rs` de `kage-core-audio` e de `kage-core-stt` roda `swift build` por produto e
       # linka as bibliotecas estáticas; o clippy valida o código atrás de `cfg(target_os = "macos")`.
       - name: Lint com macos-live (cargo clippy)
         run: cargo clippy -p kage-core-cli --features macos-live --all-targets --locked -- -D warnings
+
+      # O app Tauri fica fora do workspace, com `Cargo.lock` e `target/` próprios. Os testes não abrem
+      # janela, não pedem permissão e só gravam em pastas temporárias.
+      - name: App, formatação (cargo fmt)
+        run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+
+      - name: App, lint (cargo clippy)
+        run: cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: App, testes (cargo test)
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml

@@ -1,5 +1,5 @@
-# Frontend UI (`apps/desktop/ui`)
+# Interface (`apps/desktop/ui`)
 
-Placeholder para a interface React + TypeScript + Tiptap (editor de notas manuais + transcrição) + Timeline Multi-Track do Voice Studio + Conversor Markdown.
+Por enquanto, só `static/index.html`: uma página provisória, sem npm nem JavaScript, para a casca Tauri ter o que carregar.
 
-Consulte `docs/architecture/00-master-architecture-report.md` e `.agents/skills/premium-frontend-ui/SKILL.md` ao inicializar o pacote frontend.
+A interface em React + TypeScript é a T49. Ela troca o `frontendDist` de `src-tauri/tauri.conf.json` pela pasta do próprio build. Consulte `docs/architecture/00-master-architecture-report.md` e `.agents/skills/premium-frontend-ui/SKILL.md` ao iniciá-la.

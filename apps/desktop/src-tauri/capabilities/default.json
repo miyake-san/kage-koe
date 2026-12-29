@@ -1,12 +1,20 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities mínimas da janela principal do KageKoe com Content Protection ativo.",
+  "description": "O que a janela principal pode chamar: ouvir eventos e os comandos do app. Mostrar janelas, proteger conteúdo e registrar atalhos ficam só no Rust.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-content-protected"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-start-recording",
+    "allow-stop-recording",
+    "allow-add-session-bookmark",
+    "allow-list-sessions",
+    "allow-get-session-detail",
+    "allow-search-sessions",
+    "allow-save-manual-notes",
+    "allow-panic-hide",
+    "allow-get-session-state",
+    "allow-get-runtime-permissions-status"
   ]
 }

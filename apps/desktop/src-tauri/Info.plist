@@ -4,13 +4,15 @@
 <dict>
   <key>LSUIElement</key>
   <true/>
+  <key>NSSupportsAutomaticTermination</key>
+  <false/>
+  <key>NSSupportsSuddenTermination</key>
+  <false/>
   <key>NSMicrophoneUsageDescription</key>
   <string>KageKoe precisa do microfone para capturar sua voz localmente durante reuniões e ditado.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>KageKoe precisa capturar o áudio do sistema localmente via Core Audio Process Tap para transcrever reuniões sem bots.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>KageKoe usa o Apple Speech on-device para transcrição local de baixa latência.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key>
-  <string>KageKoe lê eventos do calendário local para preencher título, participantes e automatizar gravações.</string>
 </dict>
 </plist>
