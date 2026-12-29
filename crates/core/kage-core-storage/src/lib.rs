@@ -32,6 +32,7 @@ mod db;
 pub mod migrations;
 mod paths;
 pub mod pipeline_jobs;
+mod reconcile;
 pub mod recovery;
 pub mod router_jobs;
 mod session_detail;
