@@ -475,6 +475,29 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
 - **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
 
+### Lote 11 (aprovado pelo mantenedor em 2026-12-29, começando pela T52): a casca
+
+**Ordem:** T52 primeiro; depois T47 e T48 ([`plano-app.md`](plano-app.md)). A T47 espera a T52 e a aprovação das dependências do Tauri; as fichas da T47 e da T48 são escritas ao abrir cada uma. Base: `miyake-san/onda2-lote11`, âncora `onda2-lote11-base`.
+
+### T52: Recuperação com outro processo ativo · Marco 1 (app)
+
+- **Status:** 🔵 em andamento · **Lote 11** · **Depende de:** nada. **Bloqueia:** a T47 chamar `recover_on_startup` ao abrir.
+- **Problema:** a recuperação só reconhece uma sessão viva pelo `.part` recente. Uma sessão de outro processo sem `.part` (transcrição final, conversão para FLAC, `transcribe`) é fechada como `recovered`. Além disso, `recover_session` apaga os temporários da pasta **antes** de ler o `metadata.json`: some o `.audio.flac.tmp.*` de uma conversão em curso, ou o temporário de um `metadata.json`, `notes.md` ou `summary.md` que outro processo está gravando.
+- **Área:** `crates/core/kage-core-storage/src/`; na `kage-core-cli`, `recording.rs`, `session_actor.rs`, `transcription.rs` e o `doctor` do `main.rs`, só para segurar e soltar a trava, mostrar as sessões em uso e corrigir as mensagens que mandam rodar o `doctor`.
+- **Exceções:** nenhuma. Sem dependência nova (`File::try_lock` da std, como em `bookmarks.rs`), sem migração do SQLite, sem mudar o `kage-core-bus`.
+- **Ler:** `session_store.rs` (`create_session`, `finalize_inner`, `recover_session`, `replace_transcript_inner`, `clean_temp_files`), `reconcile.rs`, `bookmarks.rs` (a trava que já existe), `atomic.rs`, `recording.rs`, `session_actor.rs` (`finish`, `rescue`), `transcription.rs`.
+- **Critérios de aceite:**
+  1. Quem grava ou transcreve segura uma trava de "sessão em uso" desde antes de a sessão ficar visível para a recuperação até a finalização terminar. O sistema a solta se o processo morrer.
+  2. A recuperação não altera, não finaliza e não limpa uma sessão travada por outro, e a informa num campo novo do relatório (`#[serde(default)]`); o `doctor` a mostra. Enquanto trata uma sessão, a própria recuperação segura a trava: duas recuperações, ou uma recuperação e uma retranscrição, não se atropelam.
+  3. **A trava também é solta sem o processo morrer.** O app fica aberto depois de uma falha (`AudioIncomplete`, erro ao iniciar, erro no meio do `transcribe`, ator largado) e precisa recuperar a sessão no mesmo processo, com o mesmo store. Nenhum caminho de erro pode deixá-la presa até o app fechar. Enquanto a ingestão ainda escreve no `.part`, a proteção por data recente continua valendo.
+  4. Uma pasta ainda sem `metadata.json` (sessão sendo criada) e os temporários recentes de notas, resumo e metadados gravados por outro processo não são apagados. Temporários órfãos continuam sendo limpos.
+  5. **A trava nunca impede nem atrasa uma gravação.** Se ela não puder ser criada, a gravação segue. A recuperação, na dúvida, não mexe na sessão e a informa.
+  6. Arquivos de trava não se acumulam sem limite, ou o relatório justifica o custo. Se forem apagados, um teste prova que dois donos nunca seguram a trava ao mesmo tempo.
+  7. Os workers filhos (Whisper) não herdam a trava.
+  8. Testes com **dois processos de verdade**: sessão viva sem `.part`, conversão para FLAC em curso, processo morto com `SIGKILL` (recuperada logo depois) e recuperações simultâneas. Os testes atuais de recuperação continuam passando sem afrouxar o que verificam.
+- **Fora do escopo:** `metadata.json` ilegível, pasta de ano ou mês ilegível, código de saída do `doctor`, edição externa com data antiga, Tauri.
+- **Revisor independente:** sim (armazenamento).
+
 ### Lote 10 (aprovado pelo mantenedor em 2026-12-28): base do app
 
 Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T45 e T46 em paralelo; 10b = T44, que usa o marcador da T45 e a configuração da T46. O plano previa as quatro juntas; a T44 teria de inventar os dois contratos.
@@ -488,24 +511,13 @@ Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T
 **Correção extra no armazenamento** (`bf3e426`, `afc506d`), saída da revisão da T45: a recuperação leva ao índice o que só chegou ao disco, sem apagar frases que só existem no índice; uma sessão com erro não impede as outras (`RecoveryReport::failed_sessions`); salvar notas ou resumo não recria uma pasta apagada. A correção final (`afc506d`) foi conferida pelo orquestrador, sem nova rodada do revisor.
 
 **Pendências do lote 10:**
-- **Recuperação com outro processo ativo: T52** (abaixo), antes de o app chamar `recover_on_startup`.
+- **Recuperação com outro processo ativo: T52** (lote 11), antes de o app chamar `recover_on_startup`.
 - **Recuperação:** `metadata.json` ilegível é ignorado em silêncio; uma pasta de ano ou mês ilegível ainda derruba a recuperação inteira; o `doctor` sai com 0 mesmo listando falhas. Uma edição externa com o mesmo tamanho e data antiga não chega à busca (o detalhe lê o disco).
 - **Notas, resumo e marcadores** são recusados se a pasta do ano ou do mês for um link para outro disco (limite aceito). Resta uma janela curta entre conferir o SHA e gravar as notas.
 - **Ator:** iniciar e parar o Core Audio não têm prazo; uma ingestão que termina sem erro antes do `stop` não é tratada como falha; `live_session.rs` e o caminho de falha do `record` não rodaram em hardware.
 - **Textos da CLI:** `record.rs` (2º Ctrl+C) e `transcription.rs` mandam rodar o `doctor` sem avisar para esperar outra gravação terminar.
 - **Configuração:** um `OnceLock` no `main.rs` guarda o VAD do Whisper; o `language_hint` da sessão vence o `config.toml` nos dois canais.
 - **Teste intermitente do lote 9:** há uma causa provável, mas ninguém reproduziu a falha.
-
-### T52: Recuperação com outro processo ativo · Marco 1 (app)
-
-- **Status:** ⬜ proposta, primeira do lote 11 · **Depende de:** nada. **Bloqueia:** a T47 chamar `recover_on_startup` ao abrir.
-- **Problema:** a recuperação só reconhece uma sessão viva pelo `.part` recente. Uma sessão de outro processo sem `.part` (transcrição final, conversão para FLAC, `transcribe`) é fechada como `recovered`, e o temporário `.audio.flac.tmp.*` dela pode ser apagado.
-- **Área:** `crates/core/kage-core-storage/src/`; na `kage-core-cli`, só o necessário para segurar a trava.
-- **Critérios de aceite:**
-  1. Quem grava ou transcreve segura uma trava de "sessão em uso" até a finalização; o sistema a solta se o processo morrer.
-  2. A recuperação não altera nem limpa uma sessão travada, e a informa no relatório. Sem a trava, recupera como hoje.
-  3. Testes com dois processos: sessão viva sem `.part`, conversão em curso e processo morto.
-- **Revisor independente:** sim (armazenamento).
 
 ### T43: Assinatura e instalação · Marco 1 (app)
 
