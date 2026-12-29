@@ -477,7 +477,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### Lote 11 (aprovado pelo mantenedor em 2026-12-29, começando pela T52): a casca
 
-**Ordem:** T52 primeiro; depois T47 e T48 ([`plano-app.md`](plano-app.md)). A T47 espera a T52 e a aprovação das dependências do Tauri; as fichas da T47 e da T48 são escritas ao abrir cada uma. Base: `miyake-san/onda2-lote11`, âncora `onda2-lote11-base`.
+**Ordem:** T52 primeiro; depois T47 e T48 ([`plano-app.md`](plano-app.md)). As dependências do Tauri foram aprovadas em 2026-12-29. Base: `miyake-san/onda2-lote11`, âncora `onda2-lote11-base`.
 
 ### T52: Recuperação com outro processo ativo · Marco 1 (app)
 
@@ -532,6 +532,32 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
   7. `swift build --package-path native/macos-bridge` sem avisos novos, e `./scripts/verify-boundaries.sh` verde. Testes sem abrir janela na tela do mantenedor nem pedir permissão.
   8. O relatório traz um roteiro curto de hardware para juntar ao aceite da T51 e diz o que só o app real prova.
 - **Fora do escopo:** `apps/desktop`, `build.rs`, atalhos, tray, texto da legenda (T50), Windows e Linux.
+
+### T47: Casca Tauri do app · Marco 1 (app)
+
+- **Status:** 🔵 em andamento · **Lote 11** · **Depende de:** T44, T45, T46, T48, T52 (todas integradas).
+- **Dependências aprovadas pelo mantenedor (2026-12-29), versões exatas:** `tauri = "=2.13.1"` (feature `tray-icon`), `tauri-build = "=2.8.1"`, `tauri-plugin-global-shortcut = "=2.4.1"`. As crates que o workspace já usa podem entrar no app na mesma versão do `Cargo.lock` da raiz. Qualquer outra dependência nova: parar e perguntar.
+- **Área:** `apps/desktop/src-tauri/**` (com um `Cargo.lock` próprio, versionado), `apps/desktop/ui/` (só uma página estática provisória, sem npm), `apps/desktop/README.md`, `justfile` (só receitas de checagem) e o job macOS de `.github/workflows/ci.yml`.
+- **Exceções:** nenhuma. `crates/**`, `native/**`, `scripts/**`, `entitlements*.plist` e o `Cargo.toml` da raiz não mudam: o app **continua fora do workspace**, para o CI do Linux não exigir WebKitGTK. Se faltar algo no core, parar e relatar.
+- **Ler:** `plano-app.md` ("O que o lote 10 deixou para os próximos", T47); a documentação no topo de `session_actor.rs`; `live_session.rs`, `config.rs`, `logging.rs`; `SessionStore` e `reconcile.rs`; `kage_mac_stealth.h`; o `build.rs` de `kage-core-audio` (como compila e liga a ponte); RFC 01 §3.4.1; RFC 07 §2.4; RFC 06 §4.4, §4.5 e §4.7 com as correções de `validation-and-improvements.md` §3.1 e §3.6, que prevalecem sobre as RFCs.
+- **Critérios de aceite:**
+  1. **Abrir:** `Accessory`, sem janela visível, só o ícone na barra de menus. Abre o store, roda `recover_on_startup`, depois inicia o ator com `mac_session_planner`. Guarda o `CommandBus` e o `SessionHandle` até sair. Falha ao abrir o store ou na recuperação não fecha o app em silêncio: aparece no menu e no log. Uma recuperação demorada não congela a barra de menus.
+  2. **Gravar:** `Cmd+Shift+R` e o item do menu iniciam ou param conforme `SessionState`. Apertar várias vezes seguidas não abre duas sessões nem perde o pedido de parar. "Livre" é `Idle`, não `SessionCompleted`.
+  3. **Esconder:** `Cmd+Shift+H` chama `kage_stealth_hide_all` direto, sem depender do ator, do store ou da interface, e a gravação continua. Nada reaparece sozinho.
+  4. **Marcar:** `Cmd+Shift+M` grava um marcador no instante atual da sessão; sem sessão, não faz nada.
+  5. Um atalho já ocupado por outro app não impede abrir nem os demais atalhos: vira aviso no menu.
+  6. **Discrição:** o ícone é monocromático e **igual** gravando ou não; o estado só aparece dentro do menu. Nenhuma notificação do sistema.
+  7. **Janela:** protegida com `kage_stealth_protect_window`; fechar só esconde. Ao mostrar: observador ligado antes, `share_state` consultado, e não mostra se houver compartilhamento provável. O callback esconde tudo. Observador desligado sem janelas visíveis. O HUD é criado escondido; a T50 o preenche e decide quando mostrá-lo.
+  8. **Sair** (menu, `Cmd+Q`, fim de sessão do macOS que o Tauri entregar): segura a saída, espera `shutdown()` com prazo acima de 40 s sem travar a thread principal, e só então encerra. Pedir de novo não corta a espera. O relatório diz quais caminhos de saída (logout, `SIGTERM`) não passam por aí.
+  9. **Permissões:** `get_runtime_permissions_status` só **consulta** microfone e fala, sem abrir pedido; o áudio do sistema aparece como "não consultável" se não houver API pública. O pedido de fala acontece por ação explícita do usuário, fora do início da gravação. O menu avisa o que falta.
+  10. **Comandos:** `start_recording`, `stop_recording`, `add_session_bookmark`, `list_sessions`, `get_session_detail`, `search_sessions`, `save_manual_notes`, `panic_hide`, `get_session_state` e o de permissões. Erros tipados e serializáveis, sem caminho absoluto nem conteúdo no log. `save_manual_notes` exige o `expected_sha256` (vazio = "não havia notas"): a interface não consegue sobrescrever sem conferir. Limites de tamanho e quantidade nas entradas.
+  11. **Eventos:** `kage://core-event` repassa os `CoreEvent`; um assinante atrasado (`Lagged`) avisa a interface para reler, sem derrubar o repasse. `kage://session-state` leva o `SessionState`.
+  12. **Segurança:** CSP com `media-src` e `connect-src` só para o IPC (sem `127.0.0.1:*`, que nada usa ainda), `object-src 'none'`, `base-uri 'self'`. `assetProtocol` limitado aos áudios das sessões: o escopo é o caminho que o store devolveu, liberado em tempo de execução, nunca `**` nem a pasta pessoal. Capabilities sem permissões de atalho nem de proteção de conteúdo para a WebView, e só os comandos usados. `Info.plist` com `NSSupportsAutomaticTermination` e `NSSupportsSuddenTermination` em `false`; sem chaves de permissão que o app não usa.
+  13. **Testes** da lógica (decisão dos atalhos, saída com prazo, porteiro da janela, conversão de erros e eventos, validação das entradas) sem abrir janela, com store temporário e o backend mock. Nada grava em `~/Meetings`.
+  14. **Checagens:** com `--manifest-path apps/desktop/src-tauri/Cargo.toml`: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings` e `cargo fmt --check`, todas com `--locked` onde couber; mais a suíte do workspace. O `justfile` ganha as receitas do app e o `swift test`; o job macOS do CI ganha `swift test` e o clippy e os testes do app. O relatório traz o tamanho do que o CI passa a compilar.
+- **⚠️ Proibido executar o app** (`cargo run`, `cargo tauri`, abrir o binário): ele pede permissões, registra atalhos globais e abre `~/Meetings`. Quem abre é o mantenedor.
+- **Fora do escopo:** interface em React (T49), texto da legenda (T50), bundle, assinatura e `externalBin` (T51), modelos, calendário, resumo, instância única, Windows e Linux.
+- **Revisor independente:** sim (ciclo de vida da gravação e segurança da ponte IPC).
 
 ### Lote 10 (aprovado pelo mantenedor em 2026-12-28): base do app
 

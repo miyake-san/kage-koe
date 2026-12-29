@@ -10,7 +10,7 @@
 
 ## Estado atual (2026-12-29)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11** foi aprovado em 2026-12-29: **T52 e T48 integradas** (T48 ⏳ hardware com o app); a T47 ainda espera a aprovação das dependências do Tauri. HUD decidido: **nativo em Swift**.
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11** foi aprovado em 2026-12-29: **T52 e T48 integradas** (T48 ⏳ hardware com o app); **T47 em andamento** (dependências do Tauri aprovadas em 2026-12-29). HUD decidido: **nativo em Swift**.
 - **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
   - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
@@ -95,7 +95,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | A T47 espera a aprovação de `tauri` 2.13.1, `tauri-build` 2.8.1 e `tauri-plugin-global-shortcut` 2.4.1. |
+| T47 | subagente em worktree, a partir de `miyake-san/onda2-lote11` | 2026-12-29 | Dependências aprovadas: `tauri` 2.13.1, `tauri-build` 2.8.1, `tauri-plugin-global-shortcut` 2.4.1. |
 
 **Branches do lote 11 mantidas** (worktrees já removidos; âncora `onda2-lote11-base`): `worktree-agent-af0f7704cb4f7fa90` (T52 `e2c5038`, `e6b9995`), `worktree-agent-a0fd71153e7380548` (T48 `8d1c9c9`).
 
