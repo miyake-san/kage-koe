@@ -479,6 +479,8 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 **Ordem:** T52 primeiro; depois T47 e T48 ([`plano-app.md`](plano-app.md)). As dependências do Tauri foram aprovadas em 2026-12-29. Base: `miyake-san/onda2-lote11`, âncora `onda2-lote11-base`.
 
+**Lote 11 integrado em 2026-12-29** (T52, T48, T47). Checagens na branch: fmt, testes do workspace (0 falhas), clippy, clippy `macos-live`, fronteira, `swift test` (27) e, no app, 70 testes, clippy e fmt. O CI novo ainda não rodou no GitHub.
+
 ### T52: Recuperação com outro processo ativo · Marco 1 (app)
 
 - **Status:** ✅ concluída · commits `34e4f4a`, `4c172c0` · **Lote 11** · **Depende de:** nada. Revisor independente em 2 rodadas: a 1ª achou 2 importantes (teste de disputa intermitente; cancelar a finalização soltava a trava com a conversão rodando), corrigidos e re-revisados.
@@ -510,7 +512,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 - **Status:** ⏳ hardware, junto com o app (lógica testada, nada visto numa tela real) · commit `e582e0c` · **Lote 11** · **Depende de:** nada. A T47 consome a C-ABI; a T50 preenche a legenda. Diff lido pelo orquestrador, sem revisor independente (não mexe em áudio nem armazenamento).
 - **Limites da detecção de compartilhamento:** os sinais (processo `CptHost` do Zoom, barra do Chromium, moldura do Teams, `screencaptureui`) vêm de conhecimento geral, **não de compartilhamentos reais observados**; o do Teams é o mais incerto. Não reconhece Safari, Firefox, OBS, Slack, Discord, AirPlay nem o Compartilhamento de Tela do macOS. Reage em até ~1,1 s. O ajuste fica só em `ScreenShareRule.swift`.
-- **Pendência:** o CI e o `justfile` só rodam `swift build`; acrescentar `swift test --package-path native/macos-bridge` (não abre janela nem pede permissão).
+- **CI:** o `swift test` entrou no CI e no `justfile` com a T47. Um teste exigia monitor aceso e falhava com a tela apagada (corrigido em `e260e46`).
 - **Roteiro para juntar ao aceite da T51:**
   1. Com a janela principal e o HUD abertos, usar o atalho de esconder: tudo some, o ícone da barra fica, e nada volta em 30 s gravando.
   2. Com outro app em tela cheia, mostrar o HUD enquanto digita num editor: ele aparece por cima e a digitação não para.
@@ -535,7 +537,29 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T47: Casca Tauri do app · Marco 1 (app)
 
-- **Status:** 🔵 em andamento · **Lote 11** · **Depende de:** T44, T45, T46, T48, T52 (todas integradas).
+- **Status:** ⏳ hardware, no aceite da T51 (o app **nunca foi aberto**; a ligação com o Tauri só compila e passa no clippy) · commits `823c65b`, `e7bd8b5`, `e260e46` · **Lote 11** · **Depende de:** T44, T45, T46, T48, T52 (todas integradas). Revisor independente em 2 rodadas: a 1ª achou 2 importantes (reabrir em menos de 30 s após uma queda deixava a sessão presa em `recording`; `SIGTERM` do instalador cortava a gravação), corrigidos e re-revisados. O `e260e46` fecha um menor da 2ª e foi conferido só pelo orquestrador.
+- **Contrato para a T49:** em [`plano-app.md`](plano-app.md) ("O que o lote 11 deixou").
+- **Decisões tomadas:** sem permissão de fala, grava só o áudio, com aviso (o pedido sai pelo menu); menu padrão do Tauri trocado, porque o "Quit" dele pula a saída segura; atalhos no texto do menu, não como aceleradores; evento extra `kage://core-events-lost`; `NSCalendarsFullAccessUsageDescription` fora do `Info.plist` até haver calendário; feature `protocol-asset` do `tauri`, exigida pelo `assetProtocol`.
+- **Pendências (nenhuma impede o uso):**
+  - **Decisão do mantenedor:** `⌘⇧R` enquanto a gravação anterior é salva só avisa no menu; a alternativa é guardar o pedido e iniciar quando ficar livre.
+  - Logout, desligar e "quit" por Apple Event: o Tauri 2.13 não deixa segurar a saída; o app espera bloqueando a thread principal, e o macOS pode matá-lo antes. "Forçar encerrar" não espera. A gravação é recuperada ao abrir.
+  - Suspeita: `SIGTERM` com o menu aberto pode adiar o fim do processo até o menu fechar (a gravação já estaria fechada).
+  - Suspeita: o macOS pode aceitar um atalho já usado por outro app, sem erro; aí o aviso não aparece.
+  - Sem teste que pegue: ligar o tratador de `SIGTERM` no `main.rs`, pedir recuperação após `SessionFailed`, esconder ao compartilhar e avisar do atalho ignorado (mutações passaram). Vão no roteiro abaixo.
+  - Um erro da própria recuperação só avisa, sem nova tentativa. Sem instância única: duas cópias abertas disputam atalhos.
+- **Roteiro para juntar ao aceite da T51** (app assinado):
+  1. Abrir: só o ícone na barra, nada no Dock nem no Cmd+Tab. O menu mostra "Pronto".
+  2. Escolher "Permitir reconhecimento de fala…" e aceitar; o item some.
+  3. `⌘⇧R`: aceitar microfone e áudio do sistema. O ícone não muda; o menu, mesmo aberto, passa a mostrar "Gravando desde…".
+  4. `⌘⇧M` e depois `⌘⇧R`: conferir áudio, transcrição e marcador na pasta da sessão.
+  5. `⌘⇧R` duas vezes bem rápido: nenhuma gravação sobra. Apertar enquanto uma gravação longa é salva: o aviso aparece no menu e some na próxima gravação.
+  6. Abrir a janela e apertar `⌘⇧H` gravando: ela some e a gravação segue. Uma captura de tela com a janela aberta não a mostra.
+  7. Compartilhar a tela no Zoom, no Meet e no Teams: a janela some, não abre pelo menu e não volta sozinha.
+  8. Gravando, "Sair"; em outra gravação, `⌘Q`: o app espera e a sessão fica concluída.
+  9. Gravando, rodar o instalador, uma vez com o menu aberto: o app fecha a gravação e sai. Acima de 10 s, o instalador desiste sem trocar nada.
+  10. Gravando, forçar o encerramento e reabrir em menos de 30 s: em cerca de 35 s a sessão aparece recuperada, sem reabrir.
+  11. Gravando, encerrar a sessão do macOS: anotar se ele esperou; reabrir e conferir.
+  12. Ocupar `⌘⇧M` com outro app, abrir o KageKoe e anotar se o aviso aparece.
 - **Dependências aprovadas pelo mantenedor (2026-12-29), versões exatas:** `tauri = "=2.13.1"` (feature `tray-icon`), `tauri-build = "=2.8.1"`, `tauri-plugin-global-shortcut = "=2.4.1"`. As crates que o workspace já usa podem entrar no app na mesma versão do `Cargo.lock` da raiz. Qualquer outra dependência nova: parar e perguntar.
 - **Área:** `apps/desktop/src-tauri/**` (com um `Cargo.lock` próprio, versionado), `apps/desktop/ui/` (só uma página estática provisória, sem npm), `apps/desktop/README.md`, `justfile` (só receitas de checagem) e o job macOS de `.github/workflows/ci.yml`.
 - **Exceções:** nenhuma. `crates/**`, `native/**`, `scripts/**`, `entitlements*.plist` e o `Cargo.toml` da raiz não mudam: o app **continua fora do workspace**, para o CI do Linux não exigir WebKitGTK. Se faltar algo no core, parar e relatar.

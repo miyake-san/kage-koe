@@ -10,7 +10,7 @@
 
 ## Estado atual (2026-12-29)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11** foi aprovado em 2026-12-29: **T52 e T48 integradas** (T48 ⏳ hardware com o app); **T47 em andamento** (dependências do Tauri aprovadas em 2026-12-29). HUD decidido: **nativo em Swift**.
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47 e T48 ⏳ hardware no aceite da T51. Contrato para a interface em `plano-app.md`, "O que o lote 11 deixou". HUD decidido: **nativo em Swift**.
 - **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
   - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
@@ -95,9 +95,9 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T47 | subagente em worktree, a partir de `miyake-san/onda2-lote11` | 2026-12-29 | Dependências aprovadas: `tauri` 2.13.1, `tauri-build` 2.8.1, `tauri-plugin-global-shortcut` 2.4.1. |
+| (nenhuma) | | | Próximo: lote 12 (T49 e T50), só com pedido do mantenedor e com as dependências da interface aprovadas. |
 
-**Branches do lote 11 mantidas** (worktrees já removidos; âncora `onda2-lote11-base`): `worktree-agent-af0f7704cb4f7fa90` (T52 `e2c5038`, `e6b9995`), `worktree-agent-a0fd71153e7380548` (T48 `8d1c9c9`).
+**Branches do lote 11 mantidas** (worktrees já removidos; âncora `onda2-lote11-base`): `worktree-agent-af0f7704cb4f7fa90` (T52 `e2c5038`, `e6b9995`), `worktree-agent-a0fd71153e7380548` (T48 `8d1c9c9`), `worktree-agent-a6eb50002de6503d3` (T47 `a16497a`, `04ddfe8`).
 
 **Branches do lote 10 mantidas** (worktrees já removidos; âncora `onda2-lote10-base`): `worktree-agent-ab34d8a1a78aed4d2` (T43 `d46907f`, `efec507`), `worktree-agent-a15200b934f0ba4e2` (T46 `e6dd370`), `worktree-agent-adba64726a56d6d87` (T45 `7ee0c01`, `9e1f71a`), `worktree-agent-ab903a46b02359855` (recuperação `0c4a174`, `be1b2e1`), `worktree-agent-a7ac44efad72935a5` (T44 `e7b0406`, `47cad78`, `7463988`). Podem ser apagadas depois do push.
 
@@ -151,6 +151,7 @@
 
 ## Armadilhas que já pegaram agentes
 
+- **App desktop:** fora do workspace; `cargo test --workspace` não o cobre. Use `just lint-desktop` e `just test-desktop`. Agentes nunca abrem o app (pede permissões e abre `~/Meetings`).
 - **Bash:** um comando por chamada, sem `&&` nem `;` (política da organização). Pipes são permitidos.
 - **Blocos para o mantenedor colar:** sem comentários `#` (o zsh dele rejeita). Explique fora do bloco e lembre que o `export` só vale no mesmo terminal.
 - **Apple Speech on-device:** só uma tarefa de reconhecimento por processo; uma segunda cancela a primeira (`erro 301`). Use `SequentialRecognizer`.
@@ -163,6 +164,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-29 | T47 `823c65b`,`e7bd8b5`,`e260e46` (lote 11 integrado) | **Casca Tauri:** barra de menus, atalhos, janela com porteiro, saída segura (menu, `⌘Q`, `SIGTERM`), comandos e eventos para a interface. 2 rodadas de revisão. App nunca aberto. | Claude (orquestrador) |
 | 2026-12-29 | push da `miyake-san/onda2-lote10`; T52 `34e4f4a`,`4c172c0`; T48 `e582e0c` | **Lote 11 aberto.** T52 integrada depois de 2 rodadas de revisão: trava de sessão em uso, mantida até o fim da conversão mesmo se quem chamou cancelar. T48: esconder tudo, HUD nativo vazio e observador de compartilhamento (heurística, sem calibração real). | Claude (orquestrador) |
 | 2026-12-29 | T43 `805002e`,`5febf05`; T46 `b7ffc97`; T45 `e3ff19a`,`9ffdcde`,`bf3e426`,`afc506d`; T44 `7098781`,`c181900`,`7a5bbe3` (lote 10 integrado e consolidado) | **Lote 10 da onda 2: base do app.** Assinatura e instalação, configuração, detalhe e marcadores, ator de sessão. As revisões expuseram defeitos antigos, corrigidos: disco cheio sem aviso, transcrição travada prendendo o encerramento, índice desatualizado depois de uma falha. Tarefa nova T52. | Claude (orquestrador) |
 | 2026-12-28 | (docs) | **Lote 9 validado em hardware** (três gravações com o WH-1000XM5, 0 frames descartados): mic e saída seguem o dispositivo padrão nos dois sentidos e quando o fone é desligado. Push da branch, lote 10 e HUD nativo aprovados pelo mantenedor. | Claude (orquestrador) |

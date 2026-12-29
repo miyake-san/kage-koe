@@ -3,7 +3,7 @@
 > **Para que serve:** dizer o que já existe, o que falta e em que ordem fazer para ter o `KageKoe.app` instalado e em uso no macOS. Escrito em 2026-12-24 a partir da leitura do código, não só das RFCs.
 >
 > - **Canônico:** [RFC 07 §5, Marco 1](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Este plano recorta e ordena; o que ele adia está dito abaixo.
-> - **Status:** lote 10 integrado em 2026-12-29 (fichas em [`tarefas.md`](tarefas.md)); os lotes 11 a 13 aguardam o "pode seguir" do mantenedor, um de cada vez.
+> - **Status:** lotes 10 e 11 integrados em 2026-12-29 (fichas em [`tarefas.md`](tarefas.md)); os lotes 12 e 13 aguardam o "pode seguir" do mantenedor, um de cada vez.
 
 ## 1. O que é a primeira versão
 
@@ -31,7 +31,7 @@ O app está pronto para uso diário quando:
 | Ator de sessão: iniciar, parar, marcar, encerrar ao sair | ⏳ T44, testado com áudio simulado; hardware só com o app | `kage-core-cli/src/session_actor.rs` e `live_session.rs` |
 | Detalhe da sessão e marcadores | ✅ T45 | `SessionStore::get_session_detail`, `add_bookmark` |
 | Configuração (`config.toml`) | ✅ T46 | `kage-core-cli/src/config.rs`; `kage-core status` mostra os valores |
-| Casca Tauri | 🟡 esqueleto: `Accessory` e janela oculta, sem tray, atalhos nem comandos | `apps/desktop/src-tauri` (fora do workspace) |
+| Casca Tauri: barra de menus, atalhos, saída segura, comandos e eventos | ⏳ T47, lógica testada; nunca aberta | `apps/desktop/src-tauri` (fora do workspace) |
 | `KageMacStealth`: esconder tudo, HUD vazio, observador de compartilhamento | ⏳ T48, lógica testada; na tela, só com o app | `native/macos-bridge/Sources/KageMacStealth` |
 | Interface | ⬜ só um README | `apps/desktop/ui` |
 | Scripts de assinatura e instalação | ⏳ T43 pronta; falta o mantenedor executar | `scripts/` |
@@ -94,6 +94,36 @@ Depois da T51, o mantenedor roda o aceite da seção 5. Com ele verde, o Marco 1
 - O `fetch-vad-assets.sh` baixa por padrão para `~/kage-teste`; o app procura em `~/Meetings/_system`. O `models download` não traz a ONNX Runtime.
 - O link `/usr/local/bin/kage-core` pode impedir que a CLI ache o worker do Whisper ao lado do binário real (`locate_worker` não resolve links). A verificar.
 - O `kage` não tem `Info.plist` embutido.
+
+### O que o lote 11 deixou para os próximos
+
+O app compila e tem testes, mas **nunca foi aberto**. Checagens: `just lint-desktop` e `just test-desktop`. Ele tem `Cargo.lock` próprio: ao atualizar uma crate partilhada, atualize os dois.
+
+**T49 (janela): contrato com o Rust.** Argumentos em `snake_case`; `?` = opcional.
+
+| Comando | Entrada | Saída |
+|---|---|---|
+| `start_recording` | `mode?` (padrão `MeetingDualTrack`), `title?` (≤ 200) | id da sessão |
+| `stop_recording` | `session_id` | `{session_id, status, ended_at, segment_count, warnings}` |
+| `add_session_bookmark` | `session_id`, `timestamp_ms?`, `label?` (≤ 200) | `Bookmark`; só na sessão ativa |
+| `list_sessions` | `limit?` (1–200, padrão 50), `offset?` | `SessionSummary[]` |
+| `get_session_detail` | `session_id` | `SessionDetail`; libera o `audio_path` para `asset:` |
+| `search_sessions` | `query` (≤ 500), `limit?` (1–100, padrão 30) | `SearchHit[]` |
+| `save_manual_notes` | `session_id`, `markdown` (≤ 2 MiB), `expected_sha256` (obrigatório; `""` = não havia notas) | SHA-256 novo |
+| `panic_hide` | nenhuma | nada |
+| `get_session_state` | nenhuma | `SessionState` |
+| `get_runtime_permissions_status` | nenhuma | `{microphone, speech_recognition, system_audio}` |
+
+- **Erro:** `{code, message}`; os códigos estão em `apps/desktop/src-tauri/src/error.rs`. Argumento ausente ou de tipo errado chega como **string** do Tauri.
+- **Eventos:** `kage://core-event`, `kage://session-state` e `kage://core-events-lost` (`{missed}`: releia tudo).
+- **Ao abrir:** ouça os eventos primeiro, depois chame `get_session_state`; com `not_ready`, espere `kage://session-state`.
+- Uma sessão interrompida pode virar `recovered` com o app aberto, **sem evento**: releia a lista ao focar a janela.
+- Mostrar a janela e pedir permissões só pelo menu. Um comando novo entra em `ipc.rs`, `main.rs`, `build.rs` e `capabilities/default.json`; um teste confere os quatro.
+- Trocar o `frontendDist` (`../ui/static`, página provisória) e **filtrar a navegação da WebView**: hoje um link nas notas pode tirar a janela da interface.
+
+**T50 (legenda):** o HUD já nasce escondido em `set_up` (`main.rs`). Inclua a visibilidade dele em `WindowGuard::stop_if_unused`, senão o observador desliga com a legenda na tela.
+
+**T51 (bundle):** o binário se chama `kage-koe-desktop`; decidir se o nome final é `KageKoe` (o instalador lê o nome do bundle e procura os dois). Só há `icons/icon.png`, sem `.icns`. O roteiro de aceite junta os da T47 e da T48.
 
 ## 4. Decisões do mantenedor
 
