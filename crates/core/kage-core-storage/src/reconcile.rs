@@ -8,12 +8,11 @@
 //! nasce na finalização. O índice pode ter frases que o disco não tem, então o disco só os fornece
 //! quando o índice não tem nenhum.
 //!
-//! [`disk_changes`] é barata e roda para toda sessão, com as linhas de [`load_all`]. Só quando ela
-//! acha diferença [`apply`] abre uma transação `IMMEDIATE` e **relê disco e índice** dentro dela.
+//! [`disk_changes`] é barata e roda para toda sessão, com a linha de [`load`]. Só quando ela acha
+//! diferença [`apply`] abre uma transação `IMMEDIATE` e **relê disco e índice** dentro dela.
 //! Nos arquivos gravados antes do índice, o que outro processo confirmar depois desta transação é
 //! mais novo do que o que foi lido aqui, então nada dele se perde.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -50,11 +49,11 @@ struct IndexedText {
 }
 
 // `octet_length` não carrega o texto.
-const SELECT_INDEXED: &str = "SELECT id, dir_path, status, ended_at, duration_ms, audio_rel_path,
+const SELECT_INDEXED: &str = "SELECT dir_path, status, ended_at, duration_ms, audio_rel_path,
         audio_sha256, notes_sha256, summary_sha256, updated_at,
         octet_length(notes_md) AS notes_bytes, octet_length(summary_md) AS summary_bytes,
         EXISTS (SELECT 1 FROM transcript_segments t WHERE t.session_id = sessions.id) AS has_segments
-     FROM sessions";
+     FROM sessions WHERE id = ?1";
 
 impl IndexedSession {
     fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
@@ -89,11 +88,12 @@ impl IndexedSession {
     }
 }
 
-/// Todas as sessões do índice, por id: uma consulta só para a recuperação inteira.
-pub(crate) fn load_all(c: &Connection) -> Result<HashMap<String, IndexedSession>, StorageError> {
-    let mut stmt = c.prepare(SELECT_INDEXED)?;
-    let rows = stmt.query_map([], |r| Ok((r.get("id")?, IndexedSession::from_row(r)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+/// A linha de uma sessão, ou `None` se ela não está no índice. Na recuperação, leia só depois de
+/// pegar a trava da sessão: antes disso o dono dela ainda pode mudar tudo.
+pub(crate) fn load(c: &Connection, id: &str) -> Result<Option<IndexedSession>, StorageError> {
+    Ok(c.prepare_cached(SELECT_INDEXED)?
+        .query_row(params![id], IndexedSession::from_row)
+        .optional()?)
 }
 
 /// O que falta levar do disco para o índice.
@@ -202,13 +202,7 @@ pub(crate) fn apply(
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let meta = read_metadata(dir)?;
     let id = meta.session_id.to_string();
-    let indexed = tx
-        .query_row(
-            &format!("{SELECT_INDEXED} WHERE id = ?1"),
-            params![id],
-            IndexedSession::from_row,
-        )
-        .optional()?;
+    let indexed = load(&tx, &id)?;
     let changes = disk_changes(files, dir, rel_dir, &meta, indexed.as_ref());
     if changes.is_empty() {
         return Ok(false);

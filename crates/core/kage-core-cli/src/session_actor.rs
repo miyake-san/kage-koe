@@ -49,7 +49,7 @@ use kage_core_bus::{
     AudioChannelSource, CaptureMode, CoreCommand, CoreEvent, EventBus, SessionId, SessionMetadata,
     StopReason,
 };
-use kage_core_storage::{Bookmark, FinalizedSession, SessionStore};
+use kage_core_storage::{Bookmark, FinalizedSession, SessionLease, SessionStore};
 use kage_core_stt::RecognizerMonitor;
 use serde::Serialize;
 use thiserror::Error;
@@ -512,6 +512,7 @@ impl Actor {
             messages: self.messages_tx.clone(),
             stop: stop_rx,
             last_recognizer: Arc::clone(&self.last_recognizer),
+            lease: None,
         };
         std::thread::Builder::new()
             .name("kage-session".into())
@@ -641,6 +642,9 @@ struct SessionJob {
     messages: mpsc::UnboundedSender<Message>,
     stop: watch::Receiver<bool>,
     last_recognizer: LastRecognizer,
+    /// Além do que a gravação guarda: cobre o [`rescue`], que roda depois de ela ser largada. É
+    /// solto antes do [`Message::Ended`], então quem recebe a falha já pode recuperar a sessão.
+    lease: Option<SessionLease>,
 }
 
 fn run_session(job: SessionJob) {
@@ -766,13 +770,15 @@ async fn start(job: &mut SessionJob) -> Result<(ActiveRecording, Duration), Sess
         },
         backend_events: Some(backend_warnings(job.bus.clone(), job.id)),
     };
-    let started = catch_panic(recording::start_with_languages(
+    job.lease = recording::hold_session(job.store.as_ref(), job.id);
+    let started = catch_panic(recording::start_held(
         Arc::clone(&job.store),
         job.bus.clone(),
         plan.backend,
         request,
         transcription,
-        plan.languages,
+        Some(plan.languages),
+        job.lease.clone(),
     ))
     .await;
     match started {
@@ -894,7 +900,7 @@ async fn rescue(job: &SessionJob, ended_at: DateTime<Utc>) -> Result<FinalizedSe
     while part.exists() {
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "o áudio está em {} (sem outra gravação em andamento, rode `kage-core doctor`)",
+                "o áudio está em {} (depois de 30 s, rode `kage-core doctor`)",
                 part.display()
             ));
         }
@@ -905,7 +911,7 @@ async fn rescue(job: &SessionJob, ended_at: DateTime<Utc>) -> Result<FinalizedSe
         .await
         .map_err(|e| {
             format!(
-                "{e}; a sessão está em {} (sem outra gravação em andamento, rode `kage-core doctor`)",
+                "{e}; a sessão está em {} (rode `kage-core doctor`)",
                 summary.dir_path.display()
             )
         })
@@ -1066,10 +1072,28 @@ mod tests {
         bookmark_gate: tokio::sync::Mutex<()>,
     }
 
+    impl TestStore {
+        /// Todo teste do ator confere: a sessão está travada ao ser criada e ao ser finalizada,
+        /// inclusive quando o encerramento é refeito.
+        fn assert_held(&self, session_id: SessionId) {
+            assert!(self.is_held(session_id), "sessão sem a trava de uso");
+        }
+
+        fn is_held(&self, session_id: SessionId) -> bool {
+            matches!(
+                self.inner.hold_session(session_id),
+                Err(StorageError::Conflict(_))
+            )
+        }
+    }
+
     #[async_trait::async_trait]
     impl SessionStore for TestStore {
         async fn recover_on_startup(&self) -> Result<RecoveryReport, StorageError> {
             self.inner.recover_on_startup().await
+        }
+        fn hold_session(&self, session_id: SessionId) -> Result<SessionLease, StorageError> {
+            self.inner.hold_session(session_id)
         }
         async fn create_session(
             &self,
@@ -1078,6 +1102,7 @@ mod tests {
             started_at: DateTime<Utc>,
             metadata: &SessionMetadata,
         ) -> Result<std::path::PathBuf, StorageError> {
+            self.assert_held(session_id);
             self.inner
                 .create_session(session_id, mode, started_at, metadata)
                 .await
@@ -1094,6 +1119,7 @@ mod tests {
             session_id: SessionId,
             ended_at: DateTime<Utc>,
         ) -> Result<FinalizedSession, StorageError> {
+            self.assert_held(session_id);
             let left = self.finalize_failures.load(Ordering::SeqCst);
             if left > 0 {
                 self.finalize_failures.store(left - 1, Ordering::SeqCst);
@@ -2032,6 +2058,50 @@ mod tests {
         assert_eq!(report.interrupted_sessions_recovered, 1);
         let detail = fx.store.get_session_detail(id).await.unwrap();
         assert!(detail.audio_path.is_some());
+    }
+
+    /// O app continua aberto: a recuperação no mesmo processo não toca na sessão em andamento, e a
+    /// trava não sobra depois de nenhum fim (normal, início negado, pânico, ator largado).
+    #[tokio::test]
+    async fn the_session_is_in_use_until_it_ends_and_never_after() {
+        let denied =
+            Misbehaving::on_start(|| Err(AudioError::PermissionOrSilence("mic negado".into())));
+        let broken = Misbehaving::on_start(|| panic!("ponte quebrada"));
+        let mut fx = Fixture::new(plans(vec![
+            plan(mic(), None),
+            plan(denied, None),
+            plan(broken, None),
+        ]));
+        let handle = fx.handle();
+        let id = fx.start().await;
+        let dir = fx.session_dir(id).await;
+        // A proteção por data está desligada no `Fixture`: só a trava segura a recuperação.
+        let report = fx.store.recover_on_startup().await.unwrap();
+        assert_eq!(report.sessions_in_use, [dir]);
+        assert_eq!(report.audio_headers_repaired, 0);
+        stopped(&handle, id).await;
+        fx.assert_saved(id).await;
+
+        for _ in 0..2 {
+            execute(&handle, start_command()).await.unwrap_err();
+        }
+        fx.completed().await;
+        let last = fx.start().await;
+        drop(handle);
+        fx.handle = None;
+        assert_eq!(fx.completed().await, last);
+        fx.commands = None;
+
+        let sessions = fx.store.list_sessions(10, 0).await.unwrap();
+        assert_eq!(sessions.len(), 4);
+        for session in sessions {
+            // O `SessionCompleted` sai um pouco antes de a thread da sessão terminar.
+            let deadline = Instant::now() + LIMIT;
+            while fx.store.is_held(session.session_id) {
+                assert!(Instant::now() < deadline, "a trava ficou presa");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
 
     #[tokio::test]

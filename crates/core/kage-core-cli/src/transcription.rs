@@ -29,7 +29,7 @@ use uuid::Uuid;
 use kage_core_audio::dsp::StreamResampler;
 
 use crate::bleed::{BleedGate, BleedGateConfig, Verdict};
-use crate::recording::ChannelLanguages;
+use crate::recording::{hold_session, ChannelLanguages};
 use crate::speech_text::has_speech;
 
 /// Erros da transcrição em lote.
@@ -352,6 +352,8 @@ pub async fn transcribe_with(
         language_hint: Some(languages.session_hint(&sources)),
         ..SessionMetadata::default()
     };
+    // Solta em qualquer saída: um erro daqui em diante deixa a sessão livre para a recuperação.
+    let _lease = hold_session(store.as_ref(), session_id);
     let dir = store
         .create_session(session_id, mode, req.started_at, &metadata)
         .await?;
@@ -442,7 +444,9 @@ pub async fn find_session_audio(
     if session.status == SessionStatus::Recording {
         return Err(TranscribeError::SessionActive(
             id,
-            "ela está em gravação (se o processo morreu, rode `kage-core doctor` antes)".into(),
+            "ela está sendo gravada ou transcrita, ou foi interrompida (neste caso, rode \
+             `kage-core doctor` antes; ele não mexe numa sessão em uso)"
+                .into(),
         ));
     }
     if let Some(part) = part_file_in(&dir)? {
@@ -1611,6 +1615,72 @@ mod tests {
             let texts: Vec<_> = file.segments.iter().map(|s| s.text.as_str()).collect();
             assert_eq!(texts, [kept]);
         }
+    }
+
+    /// Motor falso que, durante a transcrição, confere se a sessão está travada.
+    struct ChecksLock {
+        inner: Arc<FakeCollector>,
+        other: SqliteSessionStore,
+        in_use: Mutex<Option<bool>>,
+    }
+    impl SttEngine for ChecksLock {
+        fn provider_id(&self) -> &'static str {
+            "fake"
+        }
+        fn submit(&self, chunk: VadSpeechChunk) {
+            let in_use = self.other.hold_session(chunk.session_id).is_err();
+            *self.in_use.lock().unwrap() = Some(in_use);
+            self.inner.submit(chunk);
+        }
+        fn finish(&self) -> Vec<SttEvent> {
+            self.inner.finish()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_is_in_use_while_a_file_is_transcribed() {
+        let root = tempfile::tempdir().unwrap();
+        let samples = burst(16_000, 0.3, 1.5);
+        let wav = write_wav(&root.path().join("m.wav"), 16_000, 1, &[samples]);
+        let engine = Arc::new(ChecksLock {
+            inner: FakeCollector::new(),
+            other: store(root.path()),
+            in_use: Mutex::new(None),
+        });
+        let mono = AudioChannelSource::SystemAudio;
+        let out = transcribe_wav(root.path(), engine.clone(), &wav, mono)
+            .await
+            .unwrap();
+        assert_eq!(*engine.in_use.lock().unwrap(), Some(true));
+        assert!(engine.other.hold_session(out.session_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_error_halfway_leaves_the_session_free_for_the_same_store_to_recover() {
+        let root = tempfile::tempdir().unwrap();
+        let samples = burst(16_000, 0.3, 1.5);
+        let wav = write_wav(&root.path().join("m.wav"), 16_000, 1, &[samples]);
+        let store = Arc::new(store(root.path()));
+        let request = TranscribeRequest {
+            input_path: wav,
+            title: None,
+            tags: Vec::new(),
+            language: "pt-BR".into(),
+            mono_channel: AudioChannelSource::SystemAudio,
+            started_at: Utc::now(),
+        };
+        // Um VAD de um canal que o arquivo não tem: falha com a sessão já criada.
+        let vads = energy_vads(&[AudioChannelSource::LocalMic]);
+        let failed = transcribe(store.clone(), FakeCollector::new(), request, vads).await;
+        assert!(matches!(failed, Err(TranscribeError::InvalidInput(_))));
+        let sessions = store.list_sessions(10, 0).await.unwrap();
+        assert_eq!(sessions[0].status, SessionStatus::Recording);
+
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(report.interrupted_sessions_recovered, 1);
+        let sessions = store.list_sessions(10, 0).await.unwrap();
+        assert_eq!(sessions[0].status, SessionStatus::Recovered);
+        assert_eq!(sessions[0].duration_ms, 1_500);
     }
 
     #[test]

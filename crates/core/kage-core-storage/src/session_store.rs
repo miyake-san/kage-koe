@@ -3,7 +3,7 @@
 //! Ordem invariável *filesystem-first*: o arquivo é gravado atomicamente em disco antes do índice.
 //! Se o índice falhar, `recover_on_startup()` reconcilia a partir do `metadata.json`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,10 +23,11 @@ use crate::audio_codec;
 use crate::bookmarks::{self, Bookmark, BOOKMARKS_FILE};
 use crate::db::Database;
 use crate::paths::{sanitize_slug, WorkspacePaths};
-use crate::reconcile::{self, IndexedSession};
+use crate::reconcile;
 use crate::recovery::{repair_ogg_in_place, repair_wav_in_place, RepairedAudio};
 use crate::session_detail::{self, SessionDetail};
 use crate::session_files::SessionFiles;
+use crate::session_lock::{self, SessionLease};
 use crate::StorageError;
 
 pub const METADATA_SCHEMA_VERSION: u32 = 1;
@@ -48,6 +49,9 @@ pub(crate) const AUDIO_CANDIDATES: &[(&str, &str)] = &[
     ("audio.wav", "wav"),
     ("audio.opus", "opus"),
 ];
+/// Espera de [`SessionStore::replace_transcript`] por quem está com a sessão. Uma recuperação solta
+/// em milissegundos uma sessão já encerrada.
+const REPLACE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Formato final do áudio de uma sessão finalizada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -214,6 +218,10 @@ pub struct RecoveryReport {
     pub unrecoverable_parts: Vec<PathBuf>,
     /// `.part` modificados recentemente: considerados gravação ativa de outro processo e ignorados.
     pub skipped_active_parts: Vec<PathBuf>,
+    /// Pastas de sessões em uso (alguém tem o [`SessionLease`]: gravando, transcrevendo, convertendo
+    /// ou outra recuperação), deixadas como estavam.
+    #[serde(default)]
+    pub sessions_in_use: Vec<PathBuf>,
     /// Sessões que não puderam ser recuperadas; as outras foram tratadas mesmo assim. A próxima
     /// recuperação tenta de novo.
     #[serde(default)]
@@ -236,11 +244,22 @@ pub struct IndexStats {
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    /// Repara o que um crash ou uma falha do índice deixou para trás. O disco é a fonte da verdade,
-    /// e uma gravação ativa de outro processo não é tocada. Uma sessão que falha vai para
-    /// [`RecoveryReport::failed_sessions`] e não impede as outras; `Err` só quando a recuperação
-    /// inteira é impossível (índice ou `recordings/` inacessíveis).
+    /// Repara o que um crash ou uma falha do índice deixou para trás. O disco é a fonte da verdade.
+    ///
+    /// Uma sessão em uso ([`Self::hold_session`]), por este ou por outro processo, não é tocada e
+    /// vai para [`RecoveryReport::sessions_in_use`]; a que está sendo tratada fica travada. Uma que
+    /// falha, ou cuja trava não pôde ser conferida, vai para [`RecoveryReport::failed_sessions`] e
+    /// não impede as outras. `Err` só quando a recuperação inteira é impossível (índice ou
+    /// `recordings/` inacessíveis).
     async fn recover_on_startup(&self) -> Result<RecoveryReport, StorageError>;
+    /// Marca a sessão como em uso até o [`SessionLease`] (e os clones dele) ser largado, ou o
+    /// processo morrer. Nunca espera: [`StorageError::Conflict`] se outro já a tem.
+    ///
+    /// Quem grava ou transcreve chama **antes** de [`Self::create_session`] e larga depois de
+    /// [`Self::finalize_session`] ou ao desistir. Um erro aqui não deve impedir a gravação: sem a
+    /// trava, só se perde a proteção contra uma recuperação simultânea. `create_session` e
+    /// `finalize_session` não pegam a trava; [`Self::replace_transcript`] pega a própria.
+    fn hold_session(&self, session_id: SessionId) -> Result<SessionLease, StorageError>;
     async fn create_session(
         &self,
         session_id: SessionId,
@@ -311,6 +330,9 @@ pub trait SessionStore: Send + Sync {
     ///
     /// Recusa (`StorageError::Conflict`) sessão em gravação (`status = recording` ou um `*.part`
     /// na pasta) e segmentos de outra sessão. Só os segmentos `is_final` são gravados.
+    ///
+    /// Trava a sessão durante a troca, esperando até 10 s por uma recuperação que esteja com ela;
+    /// depois disso, `Conflict`. Não chame com o [`SessionLease`] da mesma sessão na mão.
     async fn replace_transcript(
         &self,
         session_id: SessionId,
@@ -407,6 +429,10 @@ impl TranscriptSnapshot {
             ))
         }
     }
+}
+
+fn in_use(session_id: SessionId) -> StorageError {
+    StorageError::Conflict(format!("a sessão {session_id} está em uso"))
 }
 
 /// Uma sessão só pode ter o transcript trocado depois de encerrada.
@@ -634,7 +660,9 @@ impl SqliteSessionStore {
         let session_id_text = session_id.to_string();
         self.db
             .write(move |c| {
-                let tx = c.transaction()?;
+                // `IMMEDIATE`: numa transação comum, isto falhou na hora com "database is locked"
+                // quando outro processo escrevia, sem esperar o `busy_timeout`.
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 upsert_session_row(&tx, &meta_for_db, &rel)?;
                 tx.execute(
                     "UPDATE sessions SET transcript_text = ?2 WHERE id = ?1",
@@ -667,21 +695,36 @@ impl SqliteSessionStore {
         &self,
         dir: &Path,
         files: &Arc<SessionFiles>,
-        indexed: &HashMap<String, IndexedSession>,
         report: &mut RecoveryReport,
     ) -> Result<(), StorageError> {
-        // Captura antes de limpar/reparar para não perder o mtime real do último flush pré-crash.
-        let pre_recovery_activity = last_activity(dir);
-        {
-            // Outro processo pode estar gravando um marcador agora: sem a trava, o temporário
-            // dele fica para a próxima vez.
-            let guard = bookmarks::try_lock(&self.paths).ok().flatten();
-            report.temp_files_cleaned += clean_temp_files(dir, guard.is_some())?;
-        }
-
-        let Ok(mut meta) = read_metadata(dir) else {
+        let Ok(before_lock) = read_metadata(dir) else {
+            // Sem id não há o que travar: pode ser uma sessão sendo criada agora.
+            report.temp_files_cleaned += self.clean_temp_files(dir, false)?;
             return Ok(());
         };
+        let session_id = before_lock.session_id;
+        let Some(_lease) = session_lock::try_hold(&self.paths, session_id).map_err(|e| {
+            StorageError::Recovery(format!(
+                "não foi possível conferir se a sessão está em uso ({e})"
+            ))
+        })?
+        else {
+            report.sessions_in_use.push(dir.to_path_buf());
+            return Ok(());
+        };
+        // O dono anterior pode ter mudado tudo antes de soltar a trava: daqui em diante só vale o
+        // que for lido com ela.
+        let mut meta = read_metadata(dir)?;
+        if meta.session_id != session_id {
+            return Err(StorageError::Conflict(format!(
+                "{} mudou de sessão durante a recuperação",
+                dir.join(METADATA_FILE).display()
+            )));
+        }
+
+        // Captura antes de limpar/reparar para não perder o mtime real do último flush pré-crash.
+        let pre_recovery_activity = last_activity(dir);
+        report.temp_files_cleaned += self.clean_temp_files(dir, true)?;
 
         let mut repaired: Option<RepairedAudio> = None;
         let mut has_active_part = false;
@@ -725,7 +768,8 @@ impl SqliteSessionStore {
             }
         }
 
-        let row = indexed.get(&meta.session_id.to_string());
+        let id = session_id.to_string();
+        let row = self.db.read(move |c| reconcile::load(c, &id)).await?;
         let rel = self
             .paths
             .relative_to_root(dir)
@@ -733,7 +777,7 @@ impl SqliteSessionStore {
             .into_owned();
         // Uma sessão que outro processo está gravando só entra aqui se faltar no índice.
         if (row.is_none() || !has_active_part)
-            && !reconcile::disk_changes(files, dir, &rel, &meta, row).is_empty()
+            && !reconcile::disk_changes(files, dir, &rel, &meta, row.as_ref()).is_empty()
         {
             let changed = self.sync_from_disk(files, dir, &rel).await?;
             report.orphaned_sessions_reindexed += usize::from(changed);
@@ -763,6 +807,41 @@ impl SqliteSessionStore {
             report.interrupted_sessions_recovered += 1;
         }
         Ok(())
+    }
+
+    /// Apaga da pasta os temporários de escritas interrompidas. Um que ainda pode estar em uso fica
+    /// para a próxima vez:
+    /// - marcador: só com a trava dos marcadores;
+    /// - áudio: com a trava da sessão (`session_locked`) é órfão, porque só o dono dela converte;
+    /// - o resto: notas e resumo são gravados sem a trava, então vale a data.
+    fn clean_temp_files(&self, dir: &Path, session_locked: bool) -> Result<usize, StorageError> {
+        let bookmarks_guard = bookmarks::try_lock(&self.paths).ok().flatten();
+        let bookmarks_temp = format!(".{BOOKMARKS_FILE}{TEMP_MARKER}");
+        let flac_temp = format!(".{FLAC_FILE}{TEMP_MARKER}");
+        let mut cleaned = 0;
+        for entry in fs::read_dir(dir)?.filter_map(Result::ok) {
+            let (name, path) = (entry.file_name(), entry.path());
+            let name = name.to_string_lossy();
+            if !(name.starts_with('.') && name.contains(TEMP_MARKER) && path.is_file()) {
+                continue;
+            }
+            let orphan = if name.starts_with(&bookmarks_temp) {
+                bookmarks_guard.is_some()
+            } else {
+                (session_locked && name.starts_with(&flac_temp))
+                    || !self.is_recently_modified(&path)
+            };
+            if !orphan {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => cleaned += 1,
+                // Quem o criou acabou de renomeá-lo.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(cleaned)
     }
 
     /// Leva uma pasta ao índice (ver [`reconcile`]). Devolve `false` se não havia o que mudar.
@@ -807,6 +886,18 @@ impl SqliteSessionStore {
         fail_at: Option<ReplaceStep>,
     ) -> Result<ReplacedTranscript, StorageError> {
         let dir = self.session_dir_of(session_id).await?;
+        // Recusa na hora uma gravação, sem esperar a trava dela.
+        ensure_not_recording(&dir, &read_metadata(&dir)?)?;
+        let paths = self.paths.clone();
+        let held =
+            blocking(move || session_lock::hold_within(&paths, session_id, REPLACE_LOCK_TIMEOUT))
+                .await;
+        let _lease = match held {
+            Ok(None) => return Err(in_use(session_id)),
+            Ok(lease) => lease,
+            // Sem trava a recuperação também não mexe na sessão, e recusar perderia a retranscrição.
+            Err(_) => None,
+        };
         let meta = read_metadata(&dir)?;
         ensure_not_recording(&dir, &meta)?;
         if let Some(other) = segments.iter().find(|s| s.session_id != session_id) {
@@ -865,7 +956,8 @@ impl SqliteSessionStore {
         let indexed = self
             .db
             .write(move |c| {
-                let tx = c.transaction()?;
+                // `IMMEDIATE` pelo mesmo motivo que em `finalize_inner`.
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
                     "DELETE FROM transcript_segments WHERE session_id = ?1",
                     params![id],
@@ -906,26 +998,25 @@ impl SessionStore for SqliteSessionStore {
     async fn recover_on_startup(&self) -> Result<RecoveryReport, StorageError> {
         let mut report = RecoveryReport::default();
 
-        // O índice é lido depois das pastas: quem já o tinha atualizado aparece nele.
         let dirs = session_dirs(&self.paths.recordings_dir)?;
         let files = Arc::new(SessionFiles::new(&self.paths)?);
-        let indexed = self.db.read(reconcile::load_all).await?;
-
         for dir in dirs {
             // Uma sessão com problema não pode impedir a recuperação das outras.
-            if let Err(e) = self
-                .recover_session(&dir, &files, &indexed, &mut report)
-                .await
-            {
+            if let Err(e) = self.recover_session(&dir, &files, &mut report).await {
                 report.failed_sessions.push(FailedSession {
                     session_dir: dir,
                     error: e.to_string(),
                 });
             }
         }
+        session_lock::sweep(&self.paths, |path| self.is_recently_modified(path));
         // Requeue de jobs `running` com lease vencido (de `router_jobs` e `pipeline_jobs`).
         report.stale_jobs_requeued += self.requeue_stale_jobs().await?;
         Ok(report)
+    }
+
+    fn hold_session(&self, session_id: SessionId) -> Result<SessionLease, StorageError> {
+        session_lock::try_hold(&self.paths, session_id)?.ok_or_else(|| in_use(session_id))
     }
 
     async fn create_session(
@@ -1372,22 +1463,6 @@ fn session_dirs(recordings: &Path) -> Result<Vec<PathBuf>, StorageError> {
         }
     }
     Ok(out)
-}
-
-fn clean_temp_files(dir: &Path, bookmarks_locked: bool) -> Result<usize, StorageError> {
-    let mut cleaned = 0;
-    let bookmarks_temp = format!(".{BOOKMARKS_FILE}{TEMP_MARKER}");
-    for entry in fs::read_dir(dir)?.filter_map(Result::ok) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !bookmarks_locked && name.starts_with(&bookmarks_temp) {
-            continue;
-        }
-        if name.starts_with('.') && name.contains(TEMP_MARKER) && entry.path().is_file() {
-            fs::remove_file(entry.path())?;
-            cleaned += 1;
-        }
-    }
-    Ok(cleaned)
 }
 
 fn existing_wav_duration_ms(dir: &Path) -> Option<u64> {
