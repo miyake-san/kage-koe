@@ -95,7 +95,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| Aceite do app (§2x) | mantenedor | 2026-12-30 | Etapas 1 e 2 ✅ (instalado; `doctor` com Silero v5 e a ONNX Runtime do bundle). Faltam as etapas 3 a 5. Lotes 9 e 10 já na `main` (PRs #4 e #5); 11 a 13 fora, PR único depois do aceite. |
+| Aceite do app (§2x) | mantenedor | 2026-12-30 | Etapas 1 a 3 ✅ em 2026-12-30 (instalado, `doctor` com Silero v5, uso essencial aprovado). Faltam a 4 (compartilhamento de tela) e a 5 (casos raros). Lotes 9 e 10 já na `main` (PRs #4 e #5); 11 a 13 fora, PR único depois do aceite. |
 
 **Branches do lote 13 mantidas** (worktree já removido; âncora `onda2-lote13-base`): `worktree-agent-acccc74074fdf72ce` (T51 `b553bf0`, `de2e9ae`, `3da924b`, `f5e45e8`, `f4d42fe`).
 

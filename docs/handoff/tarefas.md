@@ -481,10 +481,11 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T51: Bundle completo · Marco 1 (app)
 
-- **Status:** ⏳ aceite do mantenedor, etapas 3 a 5 do [`como-testar.md` §2x](como-testar.md) (etapas 1 e 2 ✅ em 2026-12-30: instalado com o certificado local; o `doctor` mostra Silero v5 e a ONNX Runtime do bundle carregada) · commits `f53dc5f`, `4f7774e`, `abed4b2`, `6d5f2d2`, `72ae2c9` · **Lote 13** · **Depende de:** T43 a T50 (integradas). Revisor independente em 1 rodada, sem nada que impeça instalar ou gravar; os 5 menores foram corrigidos em `72ae2c9`, lidos pelo orquestrador, sem nova rodada.
+- **Status:** ⏳ aceite do mantenedor, etapas 4 e 5 do [`como-testar.md` §2x](como-testar.md) (etapas 1 e 2 ✅ em 2026-12-30: instalado com o certificado local; o `doctor` mostra Silero v5 e a ONNX Runtime do bundle carregada; etapa 3 ✅ no mesmo dia, pelo relato do mantenedor: "passou") · commits `f53dc5f`, `4f7774e`, `abed4b2`, `6d5f2d2`, `72ae2c9` · **Lote 13** · **Depende de:** T43 a T50 (integradas). Revisor independente em 1 rodada, sem nada que impeça instalar ou gravar; os 5 menores foram corrigidos em `72ae2c9`, lidos pelo orquestrador, sem nova rodada.
 - **Regra final da biblioteca:** no build de bundle, a ONNX Runtime só carrega se ela e cada pasta até o `.app` forem do root, sem escrita alheia, sem ACL, sem link e no volume de `/Applications` (`library_trust.rs`). Aberta pelo inode conferido. **Sem exceção para assinatura ad hoc**: o bundle recém-montado usa o VAD de energia até ser instalado.
 - **Limite aceito pelo mantenedor em 2026-12-30:** o `setup-macos-codesign.sh` libera a chave ao `codesign`; um programa do usuário pode assinar algo com a mesma identidade e herdar a permissão do microfone. Alternativa recusada: pedir a senha da chave a cada instalação (um programa assim já lê as gravações em `~/Meetings`).
 - **Pendências (nenhuma impede o uso):**
+  - **Achado do aceite:** abrir o app pelo Finder não mostra nada além do ícone na barra, e o mantenedor achou que não tinha aberto. Proposta, à espera da decisão dele: o clique no app abre a janela principal, pelo mesmo porteiro.
   - Licenças da ONNX Runtime e do Silero fora do bundle: obrigatórias antes de distribuir o app.
   - O worker do Whisper não passa pela regra do root; o app não o usa.
   - `fetch-vad-assets.sh` baixa o Silero do `master`: um download futuro pode divergir do SHA-256 fixado (o build explica).
