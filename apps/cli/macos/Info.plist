@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Embutido no `kage` como seção Mach-O `__TEXT,__info_plist` (build.rs), para o macOS mostrar o nome
+  e o identificador certos. Sem descrições de uso: o `kage` não pede permissões.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.miyake.kagekoe.cli</string>
+    <key>CFBundleName</key>
+    <string>kage</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+</dict>
+</plist>

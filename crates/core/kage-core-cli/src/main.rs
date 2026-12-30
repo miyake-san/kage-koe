@@ -47,7 +47,8 @@ struct Cli {
 enum Command {
     /// Mostra modo de execução, caminhos resolvidos e estatísticas do índice.
     Status,
-    /// Executa a recuperação anti-crash (áudio `.part`, temporários órfãos, reindexação).
+    /// Executa a recuperação anti-crash (áudio `.part`, temporários órfãos, reindexação) e diz se a
+    /// ONNX Runtime do detector de fala carrega e de onde ela veio.
     Doctor,
     /// Lista as sessões mais recentes.
     Sessions {
@@ -184,7 +185,7 @@ pub struct TranscribeArgs {
     #[arg(long, value_name = "ID")]
     pub model: Option<String>,
     /// Binário `kage-worker-stt`. Só com `--engine whisper`. Padrão: `KAGE_WORKER_STT`, senão o
-    /// `kage-worker-stt` ao lado do `kage-core`.
+    /// `kage-worker-stt` do KageKoe.app ou ao lado do `kage-core`.
     #[arg(long, value_name = "CAMINHO")]
     pub worker: Option<PathBuf>,
     /// Título da sessão (nome da pasta e busca). Só para arquivo.
@@ -393,6 +394,18 @@ fn doctor_lines(report: &RecoveryReport) -> Vec<String> {
     lines
 }
 
+/// O detector de fala no `doctor`.
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+use kage_core_cli::live::vad_report;
+
+#[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+fn vad_report(_: &CoreConfig) -> (Vec<String>, serde_json::Value) {
+    (
+        vec!["Detector de fala: energia (este build não inclui o Silero)".to_string()],
+        serde_json::json!({ "engine": "energy", "onnxruntime": null }),
+    )
+}
+
 async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
     let store = SqliteSessionStore::open(paths.clone())?;
 
@@ -468,10 +481,13 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
         }
         Command::Doctor => {
             let report = store.recover_on_startup().await?;
+            let (vad_lines, vad) = vad_report(&config::load(&paths, &Overrides::default()));
             if cli.json {
-                return print_json(&report);
+                let mut json = serde_json::to_value(&report).map_err(StorageError::from)?;
+                json["vad"] = vad;
+                return print_json(&json);
             }
-            for line in doctor_lines(&report) {
+            for line in doctor_lines(&report).iter().chain(&vad_lines) {
                 println!("{line}");
             }
         }

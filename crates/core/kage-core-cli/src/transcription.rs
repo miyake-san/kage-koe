@@ -906,8 +906,8 @@ pub async fn transcribe_session(
 /// - **Modelo:** um id do catálogo (padrão [`DEFAULT_WHISPER_MODEL`]) em
 ///   `<models_dir>/<id>/<arquivo>`, baixado e verificado (SHA-256, `.verified.json`) pelo
 ///   `ModelManager` (`kage-core models download <id>`).
-/// - **Worker:** `--worker <caminho>`, senão `KAGE_WORKER_STT`, senão o `kage-worker-stt` ao lado
-///   do `current_exe()`.
+/// - **Worker:** `--worker <caminho>`, senão `KAGE_WORKER_STT`, senão o `kage-worker-stt` do
+///   bundle (`Contents/Helpers`) ou ao lado do executável.
 /// - **Antes de gravar qualquer coisa**, o worker sobe e carrega o modelo (um pedido de 1 s de
 ///   silêncio): worker sem a feature `whisper` ou modelo que não carrega dão erro sem criar sessão.
 /// - Cada fala vai ao worker com o idioma do seu canal (`--lang` / `--lang-remote`); o bleed gate
@@ -934,6 +934,7 @@ pub mod whisper {
         EngineInfo, RetranscribeArgs, RetranscribeOutcome, SttEngine, SttEvent, TranscribeArgs,
         TranscribeError, TranscribeOutcome,
     };
+    use crate::bundle::helper_path;
     use crate::recording::ChannelLanguages;
 
     /// Modelo padrão do `--engine whisper` (o melhor custo × qualidade do catálogo).
@@ -958,7 +959,7 @@ pub mod whisper {
         Flag,
         /// `KAGE_WORKER_STT`.
         Env,
-        /// Ao lado do `current_exe()`.
+        /// Junto do executável ([`helper_path`]).
         NextToExe,
     }
 
@@ -1013,9 +1014,10 @@ pub mod whisper {
                  worker com `{WORKER_BUILD_HINT}`"
             ),
             WorkerOrigin::NextToExe => format!(
-                "não achei o `{WORKER_BIN_NAME}` ao lado do kage-core ({path}); compile-o com \
-                 `{WORKER_BUILD_HINT}` e rode o kage-core do mesmo diretório (`target/release`), \
-                 ou aponte `{WORKER_ENV}` (ou `--worker`) para o binário"
+                "não achei o `{WORKER_BIN_NAME}` em {path}; se o kage-core é o do KageKoe.app, \
+                 instale o app de novo; senão, compile o worker com `{WORKER_BUILD_HINT}` e \
+                 deixe-o ao lado do kage-core (`target/release`), ou aponte `{WORKER_ENV}` (ou \
+                 `--worker`) para ele"
             ),
         }
     }
@@ -1029,8 +1031,8 @@ pub mod whisper {
             .collect()
     }
 
-    /// Caminho do binário do worker: `flag`, senão `env` (se não vazio), senão
-    /// `<pasta do current_exe>/kage-worker-stt`. O caminho escolhido precisa ser um arquivo.
+    /// Caminho do binário do worker: `flag`, senão `env` (se não vazio), senão o que vem junto do
+    /// `current_exe` ([`helper_path`]). O caminho escolhido precisa ser um arquivo.
     pub fn locate_worker(
         flag: Option<&Path>,
         env: Option<&OsStr>,
@@ -1042,9 +1044,8 @@ pub mod whisper {
             (PathBuf::from(env), WorkerOrigin::Env)
         } else {
             let name = format!("{WORKER_BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
-            let path = current_exe
-                .and_then(Path::parent)
-                .map_or_else(|| PathBuf::from(&name), |dir| dir.join(&name));
+            let path =
+                current_exe.map_or_else(|| PathBuf::from(&name), |exe| helper_path(exe, &name));
             (path, WorkerOrigin::NextToExe)
         };
         if path.is_file() {
@@ -2772,6 +2773,26 @@ mod tests {
                 locate_worker(None, None, Some(&exe)).unwrap(),
                 (sibling, WorkerOrigin::NextToExe)
             );
+        }
+
+        /// O instalador põe um link em `/usr/local/bin`, e o `current_exe()` do macOS o devolve.
+        #[cfg(unix)]
+        #[test]
+        fn the_worker_of_the_bundle_is_found_through_the_link() {
+            let root = tempfile::tempdir().unwrap();
+            let contents = crate::bundle::tests::fake_bundle(root.path());
+            let link = root.path().join("kage-core");
+            let exe = contents.join("MacOS/kage-core");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            for exe in [&exe, &link] {
+                assert_eq!(
+                    locate_worker(None, None, Some(exe)).unwrap(),
+                    (
+                        contents.join("Helpers/kage-worker-stt"),
+                        WorkerOrigin::NextToExe
+                    )
+                );
+            }
         }
 
         #[test]

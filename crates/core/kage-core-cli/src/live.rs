@@ -5,7 +5,8 @@
 use std::path::Path;
 use std::sync::mpsc::{channel, Sender};
 
-use crate::config::VadPaths;
+use crate::bundle::Location;
+use crate::config::{CoreConfig, VadPaths};
 use crate::recording::{sessions_by_channel, ChannelLanguages};
 use kage_core_bus::AudioChannelSource;
 use kage_core_router::ProviderFailure;
@@ -51,9 +52,25 @@ pub struct OpenedVad {
 /// Silero v5 com os caminhos de [`crate::config::CoreConfig::vad_paths`]; sem eles, ou se o Silero
 /// não abrir, energia. Não imprime nada: o aviso vai no resultado.
 pub fn open_vad(config: &VadConfig, paths: Option<&VadPaths>) -> OpenedVad {
+    open_vad_at(&Location::current(), config, paths)
+}
+
+/// O único caminho até o `init_runtime`: a regra do bundle vale mesmo que `dylib` não venha da
+/// configuração.
+fn load_runtime(location: &Location, dylib: &Path) -> Result<(), VadError> {
+    if !location.may_load(dylib) {
+        return Err(VadError::ModelNotLoaded(format!(
+            "{}: não é a ONNX Runtime do KageKoe.app",
+            dylib.display()
+        )));
+    }
+    init_runtime(dylib)
+}
+
+fn open_vad_at(location: &Location, config: &VadConfig, paths: Option<&VadPaths>) -> OpenedVad {
     let mut warning = None;
     if let Some(paths) = paths {
-        match init_runtime(&paths.onnxruntime_dylib)
+        match load_runtime(location, &paths.onnxruntime_dylib)
             .and_then(|_| SileroOnnxVad::open(&paths.silero_model, config.speech_threshold))
         {
             Ok(v) => {
@@ -73,6 +90,93 @@ pub fn open_vad(config: &VadConfig, paths: Option<&VadPaths>) -> OpenedVad {
         name: "energia",
         warning,
     }
+}
+
+/// O motivo do macOS para recusar `dylib`: a mensagem do `ort` diz só "dlopen failed", e é aqui que
+/// uma assinatura sem o entitlement aparece. `None` se ela abre.
+fn dlopen_error(dylib: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = std::ffi::CString::new(dylib.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` termina em NUL e vive durante a chamada; o texto do `dlerror` é copiado antes
+    // de outra chamada de `dl*` nesta thread. Uma biblioteca que abra fica aberta, como no `ort`.
+    unsafe {
+        if !libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL).is_null() {
+            return None;
+        }
+        let message = libc::dlerror();
+        (!message.is_null()).then(|| {
+            std::ffi::CStr::from_ptr(message)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+}
+
+/// O que o `kage-core doctor` conta sobre o detector de fala: linhas e JSON. Carrega a ONNX Runtime
+/// de verdade, sem gravar nem pedir permissão.
+pub fn vad_report(config: &CoreConfig) -> (Vec<String>, serde_json::Value) {
+    let runtime = config.onnxruntime_dylib.as_ref().map(|dylib| {
+        let location = Location::current();
+        let error = load_runtime(&location, &dylib.value).err().map(|e| {
+            let reason = Some(&dylib.value)
+                .filter(|path| location.may_load(path))
+                .and_then(|path| dlopen_error(path));
+            reason.unwrap_or_else(|| e.to_string())
+        });
+        (dylib, error)
+    });
+    let vad = open_vad(&VadConfig::meeting_default(), config.vad_paths().as_ref());
+
+    let mut lines = vec![format!("Detector de fala: {}", vad.name)];
+    lines.push(match &runtime {
+        None => "ONNX Runtime: não encontrada".to_string(),
+        Some((dylib, error)) => format!(
+            "ONNX Runtime: {} ({}): {}",
+            if error.is_none() {
+                "carregada"
+            } else {
+                "NÃO carregou"
+            },
+            dylib.source.label(),
+            error.clone().unwrap_or(dylib.value.display().to_string())
+        ),
+    });
+    lines.push(match &config.silero_model {
+        None => "Modelo Silero: não encontrado".to_string(),
+        Some(model) => format!(
+            "Modelo Silero: {} ({})",
+            model.value.display(),
+            model.source.label()
+        ),
+    });
+    // Com a biblioteca carregada, o que falta explicar é o modelo.
+    let runtime_failed = runtime.as_ref().is_some_and(|(_, error)| error.is_some());
+    let model_warning = vad.warning.as_ref().filter(|_| !runtime_failed);
+    lines.extend(
+        config
+            .warnings
+            .iter()
+            .chain(model_warning)
+            .map(|w| format!("  ⚠ {w}")),
+    );
+
+    let json = serde_json::json!({
+        "engine": match vad.detector {
+            AnyVad::Silero(_) => "silero",
+            AnyVad::Energy(_) => "energy",
+        },
+        "onnxruntime": runtime.map(|(dylib, error)| serde_json::json!({
+            "path": dylib.value,
+            "source": dylib.source,
+            "loaded": error.is_none(),
+            "error": error,
+        })),
+        "silero_model": config.silero_model,
+        "warning": vad.warning,
+        "config_warnings": config.warnings,
+    });
+    (lines, json)
 }
 
 /// [`open_vad`] para os comandos de terminal: o aviso vai para o stderr, uma vez por processo
@@ -528,6 +632,30 @@ mod tests {
             analyzer,
             legacy,
         }
+    }
+
+    #[test]
+    fn a_library_from_outside_the_bundle_is_never_opened() {
+        let paths = VadPaths {
+            silero_model: "/x/silero_vad.onnx".into(),
+            onnxruntime_dylib: "/x/libonnxruntime.dylib".into(),
+        };
+        let config = VadConfig::meeting_default();
+        let vad = open_vad_at(&Location::Inside(None), &config, Some(&paths));
+        assert!(matches!(vad.detector, AnyVad::Energy(_)));
+        let warning = vad.warning.unwrap();
+        // A mensagem é a da recusa, não a do `dlopen` de um arquivo que não existe.
+        assert!(warning.contains("não é a ONNX Runtime do KageKoe.app"));
+    }
+
+    #[test]
+    fn the_reason_of_a_refused_library_comes_from_the_system() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("texto.dylib");
+        std::fs::write(&file, "não é uma biblioteca").unwrap();
+        let reason = dlopen_error(&file).unwrap();
+        assert!(reason.contains("texto.dylib"), "{reason}");
+        assert_eq!(dlopen_error(Path::new("/usr/lib/libSystem.B.dylib")), None);
     }
 
     #[test]

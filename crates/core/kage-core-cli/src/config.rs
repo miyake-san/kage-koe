@@ -8,6 +8,8 @@
 //!   [`ORT_DYLIB_ENV`]), e só os campos de `[recording]` têm opção na linha de comando.
 //! - **Sem vazamento:** os avisos citam o campo ou a posição, nunca o valor nem trechos do arquivo.
 //!   Ele é editado à mão e pode ter um segredo no lugar errado.
+//! - **Dentro do `KageKoe.app`** ([`crate::bundle`]), a ONNX Runtime é só a do app: a variável, o
+//!   arquivo e o workspace são ignorados, com aviso. O modelo do app vem antes do do workspace.
 //! - Seções e chaves desconhecidas são aceitas: os outros módulos usam o mesmo arquivo.
 
 use std::ffi::OsString;
@@ -19,6 +21,7 @@ use kage_core_storage::{AppRuntimeDirs, OsBaseDirs, WorkspacePaths};
 use serde::Serialize;
 use toml::{Table, Value};
 
+use crate::bundle::Location;
 use crate::recording::ChannelLanguages;
 
 /// Idioma usado quando nada o define.
@@ -48,6 +51,8 @@ pub enum Source {
     File,
     /// Arquivo encontrado num dos lugares conhecidos do workspace.
     Workspace,
+    /// Arquivo que veio no `KageKoe.app`.
+    Bundle,
     Default,
 }
 
@@ -58,6 +63,7 @@ impl Source {
             Self::Env => "variável de ambiente",
             Self::File => "config.toml",
             Self::Workspace => "encontrado no workspace",
+            Self::Bundle => "do KageKoe.app",
             Self::Default => "padrão",
         }
     }
@@ -248,11 +254,23 @@ pub fn parse_locale(s: &str) -> Option<String> {
 pub fn load(paths: &WorkspacePaths, overrides: &Overrides) -> CoreConfig {
     let file =
         OsBaseDirs::detect().map(|os| AppRuntimeDirs::from_workspace(paths, &os).config_file());
-    load_with(paths, file, &|name| std::env::var_os(name), overrides)
+    let env = |name: &str| std::env::var_os(name);
+    load_at(&Location::current(), paths, file, &env, overrides)
 }
 
-/// [`load`] com o caminho do arquivo e o ambiente injetados (testável sem mexer no processo).
+/// [`load`] fora do bundle, com o caminho do arquivo e o ambiente injetados (testável sem mexer no
+/// processo).
 pub fn load_with(
+    paths: &WorkspacePaths,
+    file: Option<PathBuf>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    overrides: &Overrides,
+) -> CoreConfig {
+    load_at(&Location::Outside, paths, file, env, overrides)
+}
+
+fn load_at(
+    location: &Location,
     paths: &WorkspacePaths,
     file: Option<PathBuf>,
     env: &dyn Fn(&str) -> Option<OsString>,
@@ -291,20 +309,39 @@ pub fn load_with(
     );
     let bleed_gate = pick(overrides.bleed_gate, values.bleed_gate, true);
 
+    let from_bundle = location
+        .silero_model()
+        .map(|path| Setting::new(path, Source::Bundle));
+    let from_workspace = SILERO_MODEL_PLACES
+        .map(|place| Setting::new(paths.models_dir.join(place), Source::Workspace));
+    let model_places: Vec<_> = from_bundle.into_iter().chain(from_workspace).collect();
     let silero_model = find_asset(
         env(SILERO_MODEL_ENV),
         values.silero_model,
         "[vad].silero_model",
-        &SILERO_MODEL_PLACES.map(|place| paths.models_dir.join(place)),
+        &model_places,
         &mut warnings,
     );
-    let onnxruntime_dylib = find_asset(
-        env(ORT_DYLIB_ENV),
-        values.onnxruntime_dylib,
-        "[vad].onnxruntime_dylib",
-        &[paths.system_dir.join(ORT_DYLIB_PLACE)],
-        &mut warnings,
-    );
+    let ort_in_workspace = paths.system_dir.join(ORT_DYLIB_PLACE);
+    let onnxruntime_dylib = if *location == Location::Outside {
+        find_asset(
+            env(ORT_DYLIB_ENV),
+            values.onnxruntime_dylib,
+            "[vad].onnxruntime_dylib",
+            &[Setting::new(ort_in_workspace, Source::Workspace)],
+            &mut warnings,
+        )
+    } else {
+        let ignored = [
+            (env(ORT_DYLIB_ENV).is_some(), ORT_DYLIB_ENV),
+            (
+                values.onnxruntime_dylib.is_some(),
+                "[vad].onnxruntime_dylib do config.toml",
+            ),
+            (ort_in_workspace.exists(), "a de _system/runtimes"),
+        ];
+        bundled_onnxruntime(location, &ignored, &mut warnings)
+    };
     // Quem configurou só metade no arquivo espera o Silero: diz o que falta.
     let from_file = |s: &Option<Setting<PathBuf>>| {
         s.as_ref()
@@ -346,13 +383,40 @@ fn pick<T>(cli: Option<T>, file: Option<T>, default: T) -> Setting<T> {
     }
 }
 
+/// A ONNX Runtime do bundle, e nenhuma outra. `ignored`: o que mais foi definido, e o nome.
+fn bundled_onnxruntime(
+    location: &Location,
+    ignored: &[(bool, &str)],
+    warnings: &mut Vec<String>,
+) -> Option<Setting<PathBuf>> {
+    let ignored: Vec<&str> = ignored
+        .iter()
+        .filter_map(|(defined, name)| defined.then_some(*name))
+        .collect();
+    if !ignored.is_empty() {
+        warnings.push(format!(
+            "no KageKoe.app só vale a ONNX Runtime do próprio app; ignorado: {}",
+            ignored.join(", ")
+        ));
+    }
+    let own = location.onnxruntime();
+    if own.is_none() {
+        warnings.push(
+            "a ONNX Runtime do KageKoe.app não foi encontrada; usando o VAD de energia (instale o \
+             app de novo)"
+                .to_string(),
+        );
+    }
+    own.map(|path| Setting::new(path, Source::Bundle))
+}
+
 /// Variável de ambiente (sem conferir: se o arquivo não abrir, o `make_vad` avisa, como sempre),
-/// `config.toml` e, por fim, os lugares conhecidos do workspace.
+/// `config.toml` e, por fim, os lugares conhecidos, na ordem.
 fn find_asset(
     env: Option<OsString>,
     file: Option<PathBuf>,
     key: &str,
-    places: &[PathBuf],
+    places: &[Setting<PathBuf>],
     warnings: &mut Vec<String>,
 ) -> Option<Setting<PathBuf>> {
     if let Some(path) = env {
@@ -363,13 +427,10 @@ fn find_asset(
             return Some(Setting::new(path, Source::File));
         }
         warnings.push(format!(
-            "config.toml: o arquivo de {key} não foi encontrado; procurando no workspace"
+            "config.toml: o arquivo de {key} não foi encontrado; procurando nos lugares conhecidos"
         ));
     }
-    places
-        .iter()
-        .find(|path| path.is_file())
-        .map(|path| Setting::new(path.clone(), Source::Workspace))
+    places.iter().find(|place| place.value.is_file()).cloned()
 }
 
 /// Lê e interpreta o arquivo. `Ok(None)` = não existe; `Err` = motivo, sem conteúdo do arquivo.
@@ -540,6 +601,7 @@ impl<'a> FieldReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::tests::fake_bundle;
     use kage_core_storage::RuntimeMode;
 
     const SECRET: &str = "sk-ant-FAKE-nao-pode-vazar-0123456789";
@@ -573,6 +635,15 @@ mod tests {
         }
 
         fn load_with(&self, vars: &[(&str, &Path)], overrides: &Overrides) -> CoreConfig {
+            self.load_at(&Location::Outside, vars, overrides)
+        }
+
+        fn load_at(
+            &self,
+            location: &Location,
+            vars: &[(&str, &Path)],
+            overrides: &Overrides,
+        ) -> CoreConfig {
             let env = |name: &str| {
                 if name == "HOME" {
                     return Some(self.root.path().as_os_str().to_owned());
@@ -581,7 +652,7 @@ mod tests {
                     .find(|(var, _)| *var == name)
                     .map(|(_, value)| value.as_os_str().to_owned())
             };
-            load_with(&self.paths, Some(self.file()), &env, overrides)
+            super::load_at(location, &self.paths, Some(self.file()), &env, overrides)
         }
     }
 
@@ -944,6 +1015,70 @@ mod tests {
         ] {
             assert!(script.contains(text), "{text}");
         }
+    }
+
+    #[test]
+    fn the_bundle_needs_no_configuration() {
+        let fixture = Fixture::new();
+        let contents = fake_bundle(fixture.root.path());
+        let location = Location::Inside(Some(contents.clone()));
+        let config = fixture.load_at(&location, &[], &Overrides::default());
+        assert_eq!(
+            config.vad_paths(),
+            Some(VadPaths {
+                silero_model: contents.join("Resources/silero_vad.onnx"),
+                onnxruntime_dylib: contents.join("Frameworks/libonnxruntime.dylib"),
+            })
+        );
+        assert_eq!(config.onnxruntime_dylib.unwrap().source, Source::Bundle);
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
+    #[test]
+    fn nothing_replaces_the_library_of_the_bundle() {
+        let fixture = Fixture::with("[vad]\nonnxruntime_dylib = \"~/f/ort.dylib\"\n");
+        touch(&fixture.root.path().join("f/ort.dylib"));
+        touch(&fixture.paths.system_dir.join(ORT_DYLIB_PLACE));
+        let planted = touch(&fixture.root.path().join("env.dylib"));
+        let vars = [(ORT_DYLIB_ENV, planted.as_path())];
+        let none = Overrides::default();
+
+        let contents = fake_bundle(fixture.root.path());
+        let own = contents.join("Frameworks/libonnxruntime.dylib");
+        let location = Location::Inside(Some(contents));
+        let config = fixture.load_at(&location, &vars, &none);
+        assert_eq!(
+            config.onnxruntime_dylib,
+            Some(Setting::new(own.clone(), Source::Bundle))
+        );
+        assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
+        for name in [ORT_DYLIB_ENV, "config.toml", "_system"] {
+            assert!(config.warnings[0].contains(name), "{:?}", config.warnings);
+        }
+
+        // Sem a do bundle, ou sem saber onde está, nenhuma: VAD de energia.
+        std::fs::remove_file(own).unwrap();
+        for location in [location, Location::Inside(None)] {
+            let config = fixture.load_at(&location, &vars, &none);
+            assert_eq!(config.vad_paths(), None);
+            assert_eq!(config.warnings.len(), 2, "{:?}", config.warnings);
+        }
+    }
+
+    /// O modelo não é código: a escolha do usuário continua valendo no bundle.
+    #[test]
+    fn a_configured_model_wins_over_the_one_in_the_bundle() {
+        let fixture = Fixture::with("[vad]\nsilero_model = \"~/f/modelo.onnx\"\n");
+        let configured = touch(&fixture.root.path().join("f/modelo.onnx"));
+        touch(&fixture.paths.models_dir.join(SILERO_MODEL_PLACES[0]));
+        let location = Location::Inside(Some(fake_bundle(fixture.root.path())));
+        let load = || fixture.load_at(&location, &[], &Overrides::default());
+        assert_eq!(
+            load().silero_model,
+            Some(Setting::new(configured.clone(), Source::File))
+        );
+        std::fs::remove_file(configured).unwrap();
+        assert_eq!(load().silero_model.unwrap().source, Source::Bundle);
     }
 
     #[test]
