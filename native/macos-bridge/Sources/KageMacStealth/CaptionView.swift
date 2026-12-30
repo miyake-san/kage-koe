@@ -26,6 +26,8 @@ final class CaptionView: NSView {
     private static let noticeHeight: CGFloat = 17
 
     private var texts: [CaptionField: String] = [:]
+    /// O último desenho não é o do texto atual.
+    private(set) var isStale = false
 
     override var isFlipped: Bool { true }
     override func isAccessibilityElement() -> Bool { false }
@@ -38,12 +40,14 @@ final class CaptionView: NSView {
     func set(_ field: CaptionField, _ text: String) -> Bool {
         guard text != self.text(field) else { return false }
         texts[field] = text
+        isStale = true
         needsDisplay = true
         return true
     }
 
     func clear() {
         texts.removeAll()
+        isStale = true
         needsDisplay = true
     }
 
@@ -73,6 +77,7 @@ final class CaptionView: NSView {
     // MARK: Desenho
 
     override func draw(_ dirtyRect: NSRect) {
+        isStale = false
         // Fundo quase opaco: o contraste não depende do que está atrás.
         let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
         NSColor(white: 0.07, alpha: 0.86).setFill()

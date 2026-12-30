@@ -70,10 +70,9 @@ impl Lane {
         }
     }
 
+    /// Vazio = a fala em andamento deu em nada (uma tosse). As frases prontas seguem no prazo delas.
     fn set_partial(&mut self, text: String) {
-        if text.is_empty() {
-            self.finals.clear();
-        } else {
+        if !text.is_empty() {
             self.silent_since = None;
         }
         self.partial = text;
@@ -139,9 +138,9 @@ impl Caption {
         }
     }
 
-    /// `true` se o evento diz respeito à legenda.
+    /// `true` se a legenda pode ter mudado.
     pub fn on_event(&mut self, event: &CoreEvent, now: Instant) -> bool {
-        self.forget_expired(now);
+        let forgot = self.forget_expired(now);
         match event {
             CoreEvent::SessionStarted { session_id, .. } => {
                 if self.ended != Some(*session_id) && self.session != Some(*session_id) {
@@ -187,7 +186,7 @@ impl Caption {
                 self.analysis_off = true;
                 self.notify("A transcrição parou; o áudio continua gravando", now);
             }
-            _ => return false,
+            _ => return forgot,
         }
         true
     }
@@ -216,8 +215,9 @@ impl Caption {
         }
     }
 
-    /// Quando algo some sozinho, se nenhum evento chegar antes.
-    pub fn next_change(&self, now: Instant) -> Option<Instant> {
+    /// O primeiro instante depois de `drawn_at` em que algo some sozinho. Pode já ter passado: é o que
+    /// o desenho feito em `drawn_at` ainda mostra.
+    pub fn next_change(&self, drawn_at: Instant) -> Option<Instant> {
         let lanes = [&self.you, &self.meeting];
         let finals = lanes
             .iter()
@@ -230,7 +230,7 @@ impl Caption {
         finals
             .chain(silences)
             .chain(self.notice.as_ref().map(|(_, until)| *until))
-            .filter(|at| *at > now)
+            .filter(|at| *at > drawn_at)
             .min()
     }
 
@@ -242,7 +242,8 @@ impl Caption {
     }
 
     fn notify(&mut self, text: &str, now: Instant) {
-        self.notice = Some((one_line(text), now + NOTICE_HOLD));
+        // Limpo depois de esconder os caminhos, que terminam numa quebra de linha.
+        self.notice = Some((plain(&one_line(text)), now + NOTICE_HOLD));
     }
 
     /// Apaga tudo o que era da sessão anterior.
@@ -268,12 +269,16 @@ impl Caption {
         }
     }
 
-    fn forget_expired(&mut self, now: Instant) {
+    /// `true` se esqueceu algo, que ainda pode estar na tela.
+    fn forget_expired(&mut self, now: Instant) -> bool {
+        let mut forgot = false;
         for lane in [&mut self.you, &mut self.meeting] {
-            if lane.expired(now) {
+            if lane.expired(now) && !lane.finals.is_empty() {
                 lane.finals.clear();
+                forgot = true;
             }
         }
+        forgot
     }
 
     fn audio_only(&self) -> bool {
@@ -325,9 +330,8 @@ fn state_session(state: &SessionState) -> Option<SessionId> {
     }
 }
 
-/// Uma linha só, sem caracteres de controle nem marcas que invertem a direção do texto à força, e
-/// com o fim da frase se ela for grande demais.
-fn clean(text: &str) -> String {
+/// Uma linha só, sem caracteres de controle nem marcas que invertem a direção do texto à força.
+fn plain(text: &str) -> String {
     let forced_direction = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
     let mut line = String::new();
     for c in text.chars().filter(|c| !forced_direction(*c)) {
@@ -338,6 +342,12 @@ fn clean(text: &str) -> String {
         }
     }
     line.truncate(line.trim_end().len());
+    line
+}
+
+/// O texto de uma fala: [`plain`], e só o fim se for grande demais.
+fn clean(text: &str) -> String {
+    let line = plain(text);
     let extra = line.chars().count().saturating_sub(MAX_CHARS);
     let cut = extra.div_ceil(CUT_CHARS) * CUT_CHARS;
     match line.char_indices().nth(cut) {
@@ -393,9 +403,12 @@ impl CaptionFeed {
         visible: impl Fn() -> bool,
         mut draw: impl FnMut() -> F,
     ) {
+        // Tomado antes de desenhar: o que vence durante o desenho ou a pausa redesenha em seguida. Não
+        // vira laço ocupado, porque cada desenho avança este instante além do que já venceu.
+        let mut drawn_at = Instant::now();
         loop {
             let next = match visible() {
-                true => self.lock().next_change(Instant::now()),
+                true => self.lock().next_change(drawn_at),
                 false => None,
             };
             let changed = self.changed.notified();
@@ -404,6 +417,7 @@ impl CaptionFeed {
                 None => changed.await,
             }
             if visible() {
+                drawn_at = Instant::now();
                 draw().await;
                 tokio::time::sleep(DRAW_INTERVAL).await;
             }
@@ -597,13 +611,24 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_partial_clears_only_its_channel() {
+    fn an_empty_partial_clears_only_the_unfinished_phrase_of_its_channel() {
         let mut fx = Fixture::new(true);
         fx.partial(MIC, "hum");
         fx.partial(SYSTEM, "olá");
         fx.partial(MIC, "");
         assert_eq!(fx.view().you, LaneView::default());
         assert_eq!(fx.view().meeting, lane("", "olá…"));
+
+        // Uma tosse depois da frase: ela fica até o prazo dela.
+        fx.phrase(MIC, "Fechado.");
+        let gone = fx.now + FINAL_HOLD;
+        fx.now += Duration::from_secs(1);
+        fx.partial(MIC, "a");
+        fx.partial(MIC, "");
+        assert_eq!(fx.view().you, lane("Fechado.", ""));
+        assert_eq!(fx.caption.next_change(fx.now), Some(gone));
+        fx.now = gone;
+        assert_eq!(fx.view().you, LaneView::default());
     }
 
     #[test]
@@ -685,6 +710,11 @@ mod tests {
         assert_eq!(view.you, lane("", "falando…"));
         assert!(view.notice.starts_with("falhou em <caminho>: xxx"));
         assert!(view.notice.chars().count() < 150, "{}", view.notice);
+        fx.send(warning(
+            fx.id,
+            "mic\u{202E}\u{7}\tcaiu\u{2066} em /Users/ana/x\nde novo",
+        ));
+        assert_eq!(fx.view().notice, "mic caiu em <caminho> de novo");
 
         let gone = fx.now + NOTICE_HOLD;
         assert_eq!(fx.caption.next_change(fx.now), Some(gone));
@@ -880,6 +910,66 @@ mod tests {
         assert_eq!(drawn.len(), 2);
         assert_eq!(drawn[0].you.settled, "tchau");
         assert_eq!(drawn[1].you, LaneView::default());
+    }
+
+    /// Dois vencimentos dentro da pausa entre desenhos, sem mais nenhum evento.
+    #[tokio::test(start_paused = true)]
+    async fn phrases_that_expire_together_all_leave_the_screen() {
+        for gap in [0, 1, 50, 99, 100, 101] {
+            let (feed, id) = (CaptionFeed::new(), Uuid::new_v4());
+            feed.on_event(&started(id));
+            let talk = async {
+                feed.on_event(&phrase(id, MIC, "um"));
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+                feed.on_event(&phrase(id, SYSTEM, "dois"));
+            };
+            let drawn = draw_for(&feed, &Cell::new(true), FINAL_HOLD * 3, talk).await;
+            let last = drawn.last().unwrap();
+            assert_eq!(last.you, LaneView::default(), "{gap} ms");
+            assert_eq!(last.meeting, LaneView::default(), "{gap} ms");
+            assert!(drawn.len() <= 5, "laço ocupado: {} desenhos", drawn.len());
+        }
+    }
+
+    /// Um desenho por outro motivo logo antes do vencimento não o faz passar em branco.
+    #[tokio::test(start_paused = true)]
+    async fn a_draw_just_before_the_deadline_does_not_skip_it() {
+        for (is_notice, hold) in [(false, FINAL_HOLD), (true, NOTICE_HOLD)] {
+            for before in [1, 50, 99] {
+                let (feed, id) = (CaptionFeed::new(), Uuid::new_v4());
+                feed.on_event(&started(id));
+                let talk = async {
+                    feed.on_event(&match is_notice {
+                        true => warning(id, "aviso"),
+                        false => phrase(id, MIC, "tchau"),
+                    });
+                    tokio::time::sleep(hold - Duration::from_millis(before)).await;
+                    feed.on_event(&partial(id, SYSTEM, "outro assunto"));
+                };
+                let drawn = draw_for(&feed, &Cell::new(true), hold * 3, talk).await;
+                let last = drawn.last().unwrap();
+                assert_eq!(last.you, LaneView::default(), "{before} ms");
+                assert_eq!(last.notice, "", "{before} ms");
+                assert_eq!(last.meeting.partial, "outro assunto…");
+                assert!(drawn.len() <= 5, "laço ocupado: {} desenhos", drawn.len());
+            }
+        }
+    }
+
+    /// Um evento sem relação com a legenda esquece a frase vencida antes de ela sair da tela.
+    #[tokio::test(start_paused = true)]
+    async fn an_unrelated_event_after_the_deadline_does_not_leave_the_phrase_behind() {
+        let (feed, id) = (CaptionFeed::new(), Uuid::new_v4());
+        feed.on_event(&started(id));
+        let talk = async {
+            feed.on_event(&phrase(id, MIC, "tchau"));
+            tokio::time::sleep(FINAL_HOLD - Duration::from_millis(50)).await;
+            feed.on_event(&partial(id, SYSTEM, "outro"));
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            feed.on_event(&warning(Uuid::new_v4(), "de outra sessão"));
+        };
+        let drawn = draw_for(&feed, &Cell::new(true), FINAL_HOLD * 3, talk).await;
+        assert_eq!(drawn.last().unwrap().you, LaneView::default());
     }
 
     #[tokio::test(start_paused = true)]

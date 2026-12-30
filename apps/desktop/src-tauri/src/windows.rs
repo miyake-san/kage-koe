@@ -6,6 +6,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::caption::CaptionView;
+
 /// Última leitura do observador de compartilhamento.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareState {
@@ -20,7 +22,8 @@ pub trait WindowPort {
     fn protect(&self) -> Result<(), String>;
     fn show_main(&self) -> Result<(), String>;
     fn hide_main(&self) -> Result<(), String>;
-    /// Mostra o HUD já com a legenda de agora.
+    /// Troca o texto do HUD, sem mostrá-lo.
+    fn fill_hud(&self, view: &CaptionView) -> Result<(), String>;
     fn show_hud(&self) -> Result<(), String>;
     fn hide_hud(&self) -> Result<(), String>;
     /// Esconde tudo, inclusive o HUD.
@@ -53,9 +56,22 @@ impl WindowGuard {
         self.show(port, &self.main_visible, || port.show_main())
     }
 
-    /// Mostra a legenda, com as mesmas regras.
-    pub fn show_hud(&self, port: &impl WindowPort) -> Result<(), Refusal> {
-        self.show(port, &self.hud_visible, || port.show_hud())
+    /// Mostra a legenda, com as mesmas regras. O texto só chega ao painel depois de o porteiro deixar,
+    /// e antes de ele aparecer.
+    pub fn show_hud(&self, port: &impl WindowPort, view: &CaptionView) -> Result<(), Refusal> {
+        self.show(port, &self.hud_visible, || {
+            port.fill_hud(view)?;
+            port.show_hud()
+        })
+    }
+
+    /// Troca o texto, se a legenda ainda estiver na tela: ela pode ter saído entre o pedido de desenho
+    /// e agora.
+    pub fn redraw_hud(&self, port: &impl WindowPort, view: &CaptionView) -> Result<(), String> {
+        if !self.hud_visible() {
+            return Ok(());
+        }
+        port.fill_hud(view)
     }
 
     /// Pode ser lida de qualquer thread; fora da principal, só como indício.
@@ -139,13 +155,15 @@ impl WindowGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
 
-    struct FakePort {
+    pub struct FakePort {
         calls: RefCell<Vec<&'static str>>,
+        /// O texto no painel.
+        pub filled: RefCell<CaptionView>,
         share: Cell<ShareState>,
         protect_fails: bool,
         watcher_fails: bool,
@@ -156,9 +174,10 @@ mod tests {
     }
 
     impl FakePort {
-        fn new(share: ShareState) -> Self {
+        pub fn new(share: ShareState) -> Self {
             Self {
                 calls: RefCell::default(),
+                filled: RefCell::default(),
                 share: Cell::new(share),
                 protect_fails: false,
                 watcher_fails: false,
@@ -168,7 +187,7 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<&'static str> {
+        pub fn calls(&self) -> Vec<&'static str> {
             self.calls.take()
         }
 
@@ -191,6 +210,10 @@ mod tests {
         }
         fn hide_main(&self) -> Result<(), String> {
             self.call("hide_main", self.hide_fails.get() || self.hide_main_fails)
+        }
+        fn fill_hud(&self, view: &CaptionView) -> Result<(), String> {
+            self.filled.replace(view.clone());
+            self.call("fill", false)
         }
         fn show_hud(&self) -> Result<(), String> {
             self.call("show_hud", self.show_fails)
@@ -318,13 +341,13 @@ mod tests {
             WindowGuard::default(),
             FakePort::new(ShareState::NotDetected),
         );
-        guard.show_hud(&port).unwrap();
+        guard.show_hud(&port, &CaptionView::default()).unwrap();
         assert!(guard.hud_visible());
-        assert_eq!(port.calls(), ["watch", "share", "show_hud"]);
+        assert_eq!(port.calls(), ["watch", "share", "fill", "show_hud"]);
 
         for share in [ShareState::Likely, ShareState::Unknown] {
             let (guard, port) = (WindowGuard::default(), FakePort::new(share));
-            let refusal = guard.show_hud(&port).unwrap_err();
+            let refusal = guard.show_hud(&port, &CaptionView::default()).unwrap_err();
             assert_eq!(refusal == Refusal::Sharing, share == ShareState::Likely);
             assert!(!guard.hud_visible());
             assert_eq!(port.calls(), ["watch", "share", "unwatch"]);
@@ -335,9 +358,12 @@ mod tests {
             ..FakePort::new(ShareState::NotDetected)
         };
         let guard = WindowGuard::default();
-        assert!(guard.show_hud(&port).is_err());
+        assert!(guard.show_hud(&port, &CaptionView::default()).is_err());
         assert!(!guard.hud_visible());
-        assert_eq!(port.calls(), ["watch", "share", "show_hud", "unwatch"]);
+        assert_eq!(
+            port.calls(),
+            ["watch", "share", "fill", "show_hud", "unwatch"]
+        );
     }
 
     #[test]
@@ -346,7 +372,7 @@ mod tests {
             WindowGuard::default(),
             FakePort::new(ShareState::NotDetected),
         );
-        guard.show_hud(&port).unwrap();
+        guard.show_hud(&port, &CaptionView::default()).unwrap();
         guard.show_main(&port).unwrap();
         port.calls();
         guard.close_main(&port).unwrap();
@@ -360,11 +386,11 @@ mod tests {
         assert_eq!(port.calls(), ["hide_hud", "unwatch"]);
 
         guard.show_main(&port).unwrap();
-        guard.show_hud(&port).unwrap();
+        guard.show_hud(&port, &CaptionView::default()).unwrap();
         port.calls();
         guard.hide_hud(&port).unwrap();
         assert_eq!(port.calls(), ["hide_hud"], "a janela continua na tela");
-        guard.show_hud(&port).unwrap();
+        guard.show_hud(&port, &CaptionView::default()).unwrap();
         port.calls();
         guard.hide_all(&port).unwrap();
         assert!(!guard.hud_visible());
@@ -377,7 +403,7 @@ mod tests {
             WindowGuard::default(),
             FakePort::new(ShareState::NotDetected),
         );
-        guard.show_hud(&port).unwrap();
+        guard.show_hud(&port, &CaptionView::default()).unwrap();
         port.calls();
         port.hide_fails.set(true);
         assert!(guard.hide_hud(&port).is_err());
@@ -394,7 +420,7 @@ mod tests {
             ..FakePort::new(ShareState::NotDetected)
         };
         let guard = WindowGuard::default();
-        guard.show_hud(&port).unwrap();
+        guard.show_hud(&port, &CaptionView::default()).unwrap();
         guard.show_main(&port).unwrap();
         port.calls();
         guard.close_main(&port).unwrap();

@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 /// Painel flutuante da legenda, que nunca recebe foco nem ativa o app. Nasce escondido e vazio.
 class HudPanel: NSPanel {
@@ -26,6 +27,8 @@ class HudPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
+        // O AppKit só criaria a camada na primeira exibição, e sem ela `drawNow` não desenha.
+        caption.wantsLayer = true
         contentView = caption
     }
 
@@ -36,6 +39,14 @@ class HudPanel: NSPanel {
         guard !isOnScreen, let area = NSScreen.main?.visibleFrame else { return }
         setFrameOrigin(NSPoint(x: area.midX - frame.width / 2, y: area.minY + 48))
         isPlaced = true
+    }
+
+    /// Desenha o texto atual mesmo com o painel fora da tela, para ele não aparecer com o da última vez.
+    /// O `displayIfNeeded` da janela não desenha nada enquanto ela está escondida; o da vista, sim.
+    /// O `flush` entrega o desenho antes de o painel ser mostrado.
+    func drawNow() {
+        caption.displayIfNeeded()
+        CATransaction.flush()
     }
 }
 
@@ -59,8 +70,7 @@ final class HudController {
     func show() -> Bool {
         guard let panel else { return false }
         panel.placeIfOffscreen()
-        // Desenha antes de aparecer, para não piscar o desenho da última vez.
-        panel.displayIfNeeded()
+        panel.drawNow()
         panel.orderFrontRegardless()
         return true
     }
@@ -73,12 +83,13 @@ final class HudController {
         return true
     }
 
-    /// Esconde e só então esquece o texto: quem mostrar de novo o preenche antes.
+    /// Esconde e só então esquece o texto, inclusive o desenho dele: quem mostrar de novo preenche antes.
     @discardableResult
     func hide() -> Bool {
         guard let panel else { return false }
         panel.orderOut(nil)
         panel.caption.clear()
+        panel.drawNow()
         return true
     }
 

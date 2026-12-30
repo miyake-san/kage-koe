@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::caption::CaptionView;
-use crate::desktop::{self, Desktop};
+use crate::desktop;
 use crate::windows::{ShareState, WindowPort};
 
 pub const MAIN_WINDOW: &str = "main";
@@ -76,7 +76,7 @@ pub fn create_hud() -> Result<(), String> {
 }
 
 /// Troca o texto do painel. Nunca o mostra. O erro só leva o código, nunca o texto.
-pub fn set_caption(view: &CaptionView) -> Result<(), String> {
+fn set_caption(view: &CaptionView) -> Result<(), String> {
     for (field, text) in fields(view) {
         // SAFETY: a ponte copia os `len` bytes antes de voltar.
         check("a legenda não foi atualizada", unsafe {
@@ -138,9 +138,11 @@ impl WindowPort for MacWindows<'_> {
         self.main()?.hide().map_err(|e| e.to_string())
     }
 
+    fn fill_hud(&self, view: &CaptionView) -> Result<(), String> {
+        set_caption(view)
+    }
+
     fn show_hud(&self) -> Result<(), String> {
-        // Só depois de o porteiro deixar: recusado, o texto não chega ao painel.
-        set_caption(&self.0.state::<Desktop>().caption.view())?;
         // SAFETY: sem argumentos.
         check("o painel da legenda não apareceu", unsafe {
             kage_stealth_hud_show()

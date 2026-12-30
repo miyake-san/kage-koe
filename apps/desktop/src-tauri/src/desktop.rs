@@ -19,11 +19,11 @@ use crate::error::{hide_paths, CommandError, ErrorCode};
 use crate::events::{self, Relayed};
 use crate::exit::{close_in_background, ExitGate, ExitStep, SHUTDOWN_LIMIT};
 use crate::menu::{Action, CoreView, Entry, MenuView, Notice};
-use crate::permissions;
+use crate::permissions::{self, Permissions};
 use crate::sessions::{Core, Toggled};
-use crate::stealth::{self, MacWindows};
+use crate::stealth::MacWindows;
 use crate::tray;
-use crate::windows::{Refusal, WindowGuard};
+use crate::windows::{Refusal, WindowGuard, WindowPort};
 
 /// Espera antes de cada recuperação com o app aberto: um `.part` escrito há menos de 30 s é tratado
 /// como gravação ativa.
@@ -49,7 +49,7 @@ pub struct Desktop {
     menu: Mutex<MenuState>,
     gate: Arc<ExitGate>,
     pub windows: WindowGuard,
-    pub caption: CaptionFeed,
+    caption: CaptionFeed,
 }
 
 impl Desktop {
@@ -133,6 +133,42 @@ impl Desktop {
         menu.shown = entries;
         changed
     }
+
+    /// O que o Core contou, para a legenda e para o menu. `true` se o menu ficou diferente.
+    fn on_relayed(&self, relayed: &Relayed) -> bool {
+        match relayed {
+            Relayed::Event(event) => {
+                self.caption.on_event(event);
+                self.change(|view| view.on_core_event(event))
+            }
+            Relayed::Lost(_) => {
+                self.caption.on_lost();
+                false
+            }
+        }
+    }
+
+    /// Idem, para o estado da sessão.
+    fn on_state(&self, state: SessionState, permissions: Permissions) -> bool {
+        self.caption.on_state(state.clone());
+        self.change(|view| {
+            view.set_state(state);
+            view.permissions = Some(permissions);
+        })
+    }
+
+    /// Mostra a legenda, se o porteiro deixar.
+    fn show_caption(&self, port: &impl WindowPort) -> Result<(), Refusal> {
+        self.windows.show_hud(port, &self.caption.view())?;
+        // Arma o relógio das falas que somem sozinhas.
+        self.caption.wake();
+        Ok(())
+    }
+
+    /// O texto é o deste instante, para o de uma sessão que acabou não chegar ao painel.
+    fn draw_caption(&self, port: &impl WindowPort) -> Result<(), String> {
+        self.windows.redraw_hud(port, &self.caption.view())
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -141,9 +177,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Muda o que o menu mostra. Pode ser chamada de qualquer thread; não espera a principal.
 pub fn update(app: &AppHandle, change: impl FnOnce(&mut MenuView)) {
-    if !app.state::<Desktop>().change(change) {
-        return;
+    if app.state::<Desktop>().change(change) {
+        refresh_menu(app);
     }
+}
+
+fn refresh_menu(app: &AppHandle) {
     let main = app.clone();
     let queued = app.run_on_main_thread(move || {
         let entries = main.state::<Desktop>().entries();
@@ -246,13 +285,8 @@ async fn draw_caption(app: &AppHandle) {
     let main = app.clone();
     let queued = app.run_on_main_thread(move || {
         let _done = done;
-        let desktop = main.state::<Desktop>();
-        // Esconder também roda aqui: entre o pedido e agora, o painel pode ter saído. O texto é o
-        // deste instante, para o de uma sessão que acabou não chegar ao painel.
-        if desktop.windows.hud_visible() {
-            if let Err(e) = stealth::set_caption(&desktop.caption.view()) {
-                tracing::error!(error = %e, "legenda");
-            }
+        if let Err(e) = main.state::<Desktop>().draw_caption(&MacWindows(&main)) {
+            tracing::error!(error = %e, "legenda");
         }
     });
     match queued {
@@ -263,18 +297,17 @@ async fn draw_caption(app: &AppHandle) {
 }
 
 fn forward_event(app: &AppHandle, relayed: Relayed) {
-    let caption = &app.state::<Desktop>().caption;
+    if app.state::<Desktop>().on_relayed(&relayed) {
+        refresh_menu(app);
+    }
     match relayed {
         Relayed::Event(event) => {
-            caption.on_event(&event);
             emit(app, events::CORE_EVENT, &event);
-            update(app, |view| view.on_core_event(&event));
             if matches!(event, CoreEvent::SessionFailed { .. }) {
                 request_recovery(app);
             }
         }
         Relayed::Lost(lost) => {
-            caption.on_lost();
             emit(app, events::EVENTS_LOST, &lost);
             // Um `SessionFailed` pode estar entre os perdidos.
             request_recovery(app);
@@ -289,14 +322,12 @@ fn request_recovery(app: &AppHandle) {
 }
 
 fn forward_state(app: &AppHandle, state: SessionState) {
-    app.state::<Desktop>().caption.on_state(state.clone());
     emit(app, events::SESSION_STATE, &state);
     // A primeira gravação é que pede o microfone: a resposta muda o que o menu avisa.
     let current = permissions::query();
-    update(app, |view| {
-        view.set_state(state);
-        view.permissions = Some(current);
-    });
+    if app.state::<Desktop>().on_state(state, current) {
+        refresh_menu(app);
+    }
 }
 
 fn emit(app: &AppHandle, name: &str, payload: &impl serde::Serialize) {
@@ -430,12 +461,10 @@ fn toggle_caption(app: &AppHandle) {
     if desktop.gate.is_closing() {
         return;
     }
-    let refusal = desktop.windows.show_hud(&MacWindows(app)).err();
+    let refusal = desktop.show_caption(&MacWindows(app)).err();
     if let Some(refusal) = &refusal {
         tracing::warn!(?refusal, "a legenda não foi mostrada");
     }
-    // Arma o relógio das falas que somem sozinhas.
-    desktop.caption.wake();
     update(app, |view| {
         view.caption_visible = refusal.is_none();
         match refusal {
@@ -511,10 +540,17 @@ fn close(app: &AppHandle, gate: &Arc<ExitGate>, core: Option<Arc<Core>>) {
 mod tests {
     use std::sync::mpsc;
 
+    use chrono::Utc;
+    use kage_core_bus::{AudioChannelSource, SessionId};
     use kage_core_storage::{SessionStatus, SessionStore};
+    use uuid::Uuid;
 
     use super::*;
+    use crate::events::EventsLost;
+    use crate::permissions::Permission;
     use crate::testing::{self, Child, Fixture};
+    use crate::windows::tests::FakePort;
+    use crate::windows::ShareState;
 
     #[test]
     fn commands_say_why_the_core_cannot_be_used() {
@@ -632,6 +668,117 @@ mod tests {
         let detail = testing::block_on(store.get_session_detail(id)).unwrap();
         assert_eq!(detail.metadata.status, SessionStatus::Completed);
         assert!(detail.audio_path.is_some());
+    }
+
+    const PERMISSIONS: Permissions = Permissions {
+        microphone: Permission::Authorized,
+        speech_recognition: Permission::Authorized,
+        system_audio: Permission::NotQueryable,
+    };
+
+    fn said(session_id: SessionId, text: &str) -> Relayed {
+        Relayed::Event(CoreEvent::TranscriptPartial {
+            session_id,
+            channel: AudioChannelSource::LocalMic,
+            text: text.into(),
+        })
+    }
+
+    /// Um app gravando `session_id`, com a legenda escondida.
+    fn recording(session_id: SessionId) -> Desktop {
+        let desktop = Desktop::new();
+        let state = SessionState::Recording {
+            session_id,
+            started_at: Utc::now(),
+            transcribing: true,
+        };
+        assert!(desktop.on_state(state, PERMISSIONS), "o menu também muda");
+        desktop
+    }
+
+    #[test]
+    fn the_caption_follows_the_state_the_events_and_their_loss() {
+        let id = Uuid::new_v4();
+        let desktop = recording(id);
+        assert_eq!(desktop.caption.view().status, "Ouvindo…");
+        assert!(!desktop.on_relayed(&said(id, "bom dia")));
+        assert_eq!(desktop.caption.view().you.partial, "bom dia…");
+        desktop.on_relayed(&Relayed::Lost(EventsLost { missed: 1 }));
+        assert_eq!(desktop.caption.view().you.partial, "");
+        assert!(
+            desktop.on_relayed(&Relayed::Event(CoreEvent::SessionWarning {
+                session_id: id,
+                message: "aviso".into(),
+            }))
+        );
+        assert_eq!(desktop.caption.view().notice, "aviso");
+    }
+
+    #[test]
+    fn the_caption_is_filled_before_it_shows_and_never_after_it_hides() {
+        let id = Uuid::new_v4();
+        let desktop = recording(id);
+        let port = FakePort::new(ShareState::NotDetected);
+        desktop.on_relayed(&said(id, "um"));
+        // Escondida, nem um desenho atrasado mexe no painel.
+        desktop.draw_caption(&port).unwrap();
+        assert!(port.calls().is_empty());
+
+        desktop.show_caption(&port).unwrap();
+        assert_eq!(port.calls(), ["watch", "share", "fill", "show_hud"]);
+        assert_eq!(port.filled.borrow().you.partial, "um…");
+        desktop.on_relayed(&said(id, "um dois"));
+        desktop.draw_caption(&port).unwrap();
+        assert_eq!(port.filled.borrow().you.partial, "um dois…");
+
+        // "Esconder tudo" entre o pedido de desenho e o desenho.
+        desktop.windows.hide_all(&port).unwrap();
+        port.calls();
+        desktop.on_relayed(&said(id, "segredo"));
+        desktop.draw_caption(&port).unwrap();
+        assert!(port.calls().is_empty());
+        assert_eq!(port.filled.borrow().you.partial, "um dois…");
+    }
+
+    #[test]
+    fn a_refused_caption_never_gets_the_text() {
+        let id = Uuid::new_v4();
+        let desktop = recording(id);
+        desktop.on_relayed(&said(id, "segredo"));
+        let port = FakePort::new(ShareState::Likely);
+        assert_eq!(desktop.show_caption(&port), Err(Refusal::Sharing));
+        assert_eq!(port.calls(), ["watch", "share", "unwatch"]);
+    }
+
+    /// Mostrada no meio do prazo de uma frase, sem mais nenhum evento: o prazo vale.
+    #[tokio::test(start_paused = true)]
+    async fn showing_the_caption_arms_the_clock() {
+        let id = Uuid::new_v4();
+        let desktop = recording(id);
+        let port = FakePort::new(ShareState::NotDetected);
+        let drawing = desktop.caption.keep_drawn(
+            || desktop.windows.hud_visible(),
+            || {
+                desktop.draw_caption(&port).unwrap();
+                std::future::ready(())
+            },
+        );
+        let using = async {
+            desktop.on_relayed(&said(id, "a"));
+            desktop.on_relayed(&Relayed::Event(CoreEvent::SessionWarning {
+                session_id: id,
+                message: "aviso".into(),
+            }));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            desktop.show_caption(&port).unwrap();
+            assert_eq!(port.filled.borrow().notice, "aviso");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        };
+        tokio::select! {
+            () = drawing => unreachable!(),
+            () = using => {}
+        }
+        assert_eq!(port.filled.borrow().notice, "");
     }
 
     #[test]

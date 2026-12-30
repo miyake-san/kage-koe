@@ -21,7 +21,12 @@ private final class FakeWindow: NSWindow {
 private final class FakeHud: HudPanel {
     private var shown = false
     override var isVisible: Bool { shown }
-    override func orderFrontRegardless() { shown = true }
+    /// O desenho estava atrasado em relação ao texto quando o painel apareceu.
+    private(set) var wasStaleWhenShown: Bool?
+    override func orderFrontRegardless() {
+        shown = true
+        wasStaleWhenShown = caption.isStale
+    }
     override func orderOut(_ sender: Any?) { shown = false }
 }
 
@@ -172,6 +177,19 @@ final class StealthFFITests: XCTestCase {
             XCTAssertEqual(caption.text(.youFinal), "segredo")
             XCTAssertEqual(hide(), StealthStatus.ok.rawValue)
             XCTAssertTrue(CaptionField.allCases.allSatisfy { caption.text($0).isEmpty })
+        }
+    }
+
+    func testTheTextIsDrawnBeforeShowingAndErasedAfterHiding() throws {
+        XCTAssertEqual(kage_stealth_hud_create(), StealthStatus.ok.rawValue)
+        let panel = try XCTUnwrap(HudController.shared.panel as? FakeHud)
+        for text in ["primeiro", "segundo"] {
+            XCTAssertEqual(setText(.youFinal, text), StealthStatus.ok.rawValue)
+            XCTAssertTrue(panel.caption.isStale)
+            XCTAssertEqual(kage_stealth_hud_show(), StealthStatus.ok.rawValue)
+            XCTAssertEqual(panel.wasStaleWhenShown, false)
+            XCTAssertEqual(kage_stealth_hide_all(), StealthStatus.ok.rawValue)
+            XCTAssertFalse(panel.caption.isStale, "o desenho antigo continua no painel")
         }
     }
 
