@@ -25,7 +25,7 @@
 
 **1º passo (o que falta):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status).
 1. **Troca de saída em hardware (§4.0):** ✅ validada em 2026-12-24 (sessão `5680cb95`). **O Marco 0 está fechado.**
-2. **Onda 2:** os lotes 4 a 8 estão na `main` (PR #3); os **lotes 9** (T40–T42, validado em hardware em 2026-12-28), **10** (T43–T46, base do app), **11** (T47, T48 e T52, a casca do app), **12** (T49 e T50, a interface) e **13** (T51, o app instalável) estão integrados na branch `miyake-san/onda2-lote13`; ver [`tarefas.md`](tarefas.md). Falta em hardware o bleed gate (T16, §2n).
+2. **Onda 2:** os lotes 4 a 10 estão na `main` (PRs #3, #4 e #5); os lotes **11** (T47, T48 e T52, a casca do app), **12** (T49 e T50, a interface) e **13** (T51, o app instalável) estão integrados na branch `miyake-san/onda2-lote13`; ver [`tarefas.md`](tarefas.md). Falta em hardware o bleed gate (T16, §2n).
 3. **Próximo: finalizar o app.** O que existe, o que falta, a ordem dos lotes e as decisões necessárias estão em [`plano-app.md`](plano-app.md). `kage summarize`, o consumidor das filas e o motor de workflows (RFC 08) vêm depois.
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
