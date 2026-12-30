@@ -483,7 +483,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 - **Status:** ⏳ instalação e aceite do mantenedor ([`como-testar.md` §2x](como-testar.md)) · commits `f53dc5f`, `4f7774e`, `abed4b2`, `6d5f2d2`, `72ae2c9` · **Lote 13** · **Depende de:** T43 a T50 (integradas). Revisor independente em 1 rodada, sem nada que impeça instalar ou gravar; os 5 menores foram corrigidos em `72ae2c9`, lidos pelo orquestrador, sem nova rodada.
 - **Regra final da biblioteca:** no build de bundle, a ONNX Runtime só carrega se ela e cada pasta até o `.app` forem do root, sem escrita alheia, sem ACL, sem link e no volume de `/Applications` (`library_trust.rs`). Aberta pelo inode conferido. **Sem exceção para assinatura ad hoc**: o bundle recém-montado usa o VAD de energia até ser instalado.
-- **Limite aceito enquanto o mantenedor não decidir outra coisa:** o `setup-macos-codesign.sh` libera a chave ao `codesign`; um programa do usuário pode assinar algo com a mesma identidade e herdar a permissão do microfone. Alternativa: pedir a senha da chave a cada instalação.
+- **Limite aceito pelo mantenedor em 2026-12-30:** o `setup-macos-codesign.sh` libera a chave ao `codesign`; um programa do usuário pode assinar algo com a mesma identidade e herdar a permissão do microfone. Alternativa recusada: pedir a senha da chave a cada instalação (um programa assim já lê as gravações em `~/Meetings`).
 - **Pendências (nenhuma impede o uso):**
   - Licenças da ONNX Runtime e do Silero fora do bundle: obrigatórias antes de distribuir o app.
   - O worker do Whisper não passa pela regra do root; o app não o usa.
