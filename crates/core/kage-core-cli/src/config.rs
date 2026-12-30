@@ -15,6 +15,7 @@
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kage_core_audio::MicDeviceSelection;
 use kage_core_storage::{AppRuntimeDirs, OsBaseDirs, WorkspacePaths};
@@ -41,6 +42,9 @@ const SILERO_MODEL_PLACES: [&str; 2] = [
 ];
 /// Onde o `scripts/fetch-vad-assets.sh` deixa a ONNX Runtime, a partir de `_system`.
 const ORT_DYLIB_PLACE: &str = "runtimes/onnxruntime/libonnxruntime.dylib";
+
+/// Este processo já avisou que ignora outra ONNX Runtime? O app relê a configuração a cada gravação.
+static IGNORED_RUNTIME_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// De onde veio um valor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -255,7 +259,14 @@ pub fn load(paths: &WorkspacePaths, overrides: &Overrides) -> CoreConfig {
     let file =
         OsBaseDirs::detect().map(|os| AppRuntimeDirs::from_workspace(paths, &os).config_file());
     let env = |name: &str| std::env::var_os(name);
-    load_at(&Location::current(), paths, file, &env, overrides)
+    load_at(
+        &Location::current(),
+        &IGNORED_RUNTIME_TOLD,
+        paths,
+        file,
+        &env,
+        overrides,
+    )
 }
 
 /// [`load`] fora do bundle, com o caminho do arquivo e o ambiente injetados (testável sem mexer no
@@ -266,11 +277,13 @@ pub fn load_with(
     env: &dyn Fn(&str) -> Option<OsString>,
     overrides: &Overrides,
 ) -> CoreConfig {
-    load_at(&Location::Outside, paths, file, env, overrides)
+    let told = AtomicBool::new(false);
+    load_at(&Location::Outside, &told, paths, file, env, overrides)
 }
 
 fn load_at(
     location: &Location,
+    ignored_told: &AtomicBool,
     paths: &WorkspacePaths,
     file: Option<PathBuf>,
     env: &dyn Fn(&str) -> Option<OsString>,
@@ -340,7 +353,7 @@ fn load_at(
             ),
             (ort_in_workspace.exists(), "a de _system/runtimes"),
         ];
-        bundled_onnxruntime(location, &ignored, &mut warnings)
+        bundled_onnxruntime(location, &ignored, ignored_told, &mut warnings)
     };
     // Quem configurou só metade no arquivo espera o Silero: diz o que falta.
     let from_file = |s: &Option<Setting<PathBuf>>| {
@@ -383,17 +396,19 @@ fn pick<T>(cli: Option<T>, file: Option<T>, default: T) -> Setting<T> {
     }
 }
 
-/// A ONNX Runtime do bundle, e nenhuma outra. `ignored`: o que mais foi definido, e o nome.
+/// A ONNX Runtime do bundle, e nenhuma outra. `ignored`: o que mais foi definido, e o nome; o aviso
+/// sai uma vez, marcado em `told`.
 fn bundled_onnxruntime(
     location: &Location,
     ignored: &[(bool, &str)],
+    told: &AtomicBool,
     warnings: &mut Vec<String>,
 ) -> Option<Setting<PathBuf>> {
     let ignored: Vec<&str> = ignored
         .iter()
         .filter_map(|(defined, name)| defined.then_some(*name))
         .collect();
-    if !ignored.is_empty() {
+    if !ignored.is_empty() && !told.swap(true, Ordering::Relaxed) {
         warnings.push(format!(
             "no KageKoe.app só vale a ONNX Runtime do próprio app; ignorado: {}",
             ignored.join(", ")
@@ -610,6 +625,7 @@ mod tests {
     struct Fixture {
         root: tempfile::TempDir,
         paths: WorkspacePaths,
+        told: AtomicBool,
     }
 
     impl Fixture {
@@ -617,7 +633,11 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let paths =
                 WorkspacePaths::from_root(RuntimeMode::Portable, root.path().join("workspace"));
-            Self { root, paths }
+            Self {
+                root,
+                paths,
+                told: AtomicBool::new(false),
+            }
         }
 
         fn with(content: impl AsRef<[u8]>) -> Self {
@@ -652,7 +672,14 @@ mod tests {
                     .find(|(var, _)| *var == name)
                     .map(|(_, value)| value.as_os_str().to_owned())
             };
-            super::load_at(location, &self.paths, Some(self.file()), &env, overrides)
+            super::load_at(
+                location,
+                &self.told,
+                &self.paths,
+                Some(self.file()),
+                &env,
+                overrides,
+            )
         }
     }
 
@@ -1056,12 +1083,18 @@ mod tests {
             assert!(config.warnings[0].contains(name), "{:?}", config.warnings);
         }
 
+        // O aviso sai uma vez por processo; a regra continua valendo.
+        let again = fixture.load_at(&location, &vars, &none);
+        assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+        assert_eq!(again.onnxruntime_dylib, config.onnxruntime_dylib);
+
         // Sem a do bundle, ou sem saber onde está, nenhuma: VAD de energia.
         std::fs::remove_file(own).unwrap();
         for location in [location, Location::Inside(None)] {
             let config = fixture.load_at(&location, &vars, &none);
             assert_eq!(config.vad_paths(), None);
-            assert_eq!(config.warnings.len(), 2, "{:?}", config.warnings);
+            assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
+            assert!(config.warnings[0].contains("não foi encontrada"));
         }
     }
 

@@ -11,8 +11,8 @@
 //! O caminho vem do kernel, não do `current_exe()`, que no macOS repete o caminho usado para abrir o
 //! programa: um link simbólico, que poderia ser trocado depois. Na dúvida, nenhuma biblioteca.
 //!
-//! **O que isto não impede:** uma cópia do bundle inteiro, em outra pasta, com a biblioteca trocada.
-//! A assinatura do executável copiado continua válida, e aqui não se confere a da biblioteca.
+//! Aqui se decide só o lugar. Uma cópia do bundle inteiro com a biblioteca trocada passa por esta
+//! regra; quem a recusa é o módulo `library_trust`, que confere quem pode ter escrito o arquivo.
 
 use std::path::{Path, PathBuf};
 

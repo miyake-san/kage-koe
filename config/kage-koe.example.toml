@@ -16,6 +16,7 @@ bleed_gate = true
 # `scripts/fetch-vad-assets.sh` e o `kage-core models download` o deixam); sem Silero, vale o VAD de
 # energia. As variáveis KAGE_SILERO_MODEL e ORT_DYLIB_PATH valem mais.
 # silero_model = "~/kage-teste/_system/models/silero-vad/silero_vad.onnx"
+# Ignorado no app instalado (e no kage-core que vem nele), como ORT_DYLIB_PATH: lá só vale a do app.
 # onnxruntime_dylib = "~/kage-teste/_system/runtimes/onnxruntime/libonnxruntime.dylib"
 
 [storage]

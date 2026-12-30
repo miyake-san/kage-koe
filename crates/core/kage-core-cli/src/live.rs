@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, Sender};
 
 use crate::bundle::Location;
 use crate::config::{CoreConfig, VadPaths};
+use crate::library_trust::openable;
 use crate::recording::{sessions_by_channel, ChannelLanguages};
 use kage_core_bus::AudioChannelSource;
 use kage_core_router::ProviderFailure;
@@ -56,23 +57,22 @@ pub fn open_vad(config: &VadConfig, paths: Option<&VadPaths>) -> OpenedVad {
 }
 
 /// O único caminho até o `init_runtime`: a regra do bundle vale mesmo que `dylib` não venha da
-/// configuração.
-fn load_runtime(location: &Location, dylib: &Path) -> Result<(), VadError> {
-    if !location.may_load(dylib) {
-        return Err(VadError::ModelNotLoaded(format!(
-            "{}: não é a ONNX Runtime do KageKoe.app",
-            dylib.display()
-        )));
-    }
-    init_runtime(dylib)
+/// configuração. Num bundle, abre pelo inode conferido; as mensagens mostram o nome.
+fn load_runtime(location: &Location, dylib: &Path) -> Result<(), String> {
+    let path = openable(location, dylib)?;
+    init_runtime(&path).map_err(|e| {
+        let reason = dlopen_error(&path).unwrap_or_else(|| e.to_string());
+        reason.replace(&path.display().to_string(), &dylib.display().to_string())
+    })
 }
 
 fn open_vad_at(location: &Location, config: &VadConfig, paths: Option<&VadPaths>) -> OpenedVad {
     let mut warning = None;
     if let Some(paths) = paths {
-        match load_runtime(location, &paths.onnxruntime_dylib)
-            .and_then(|_| SileroOnnxVad::open(&paths.silero_model, config.speech_threshold))
-        {
+        match load_runtime(location, &paths.onnxruntime_dylib).and_then(|_| {
+            SileroOnnxVad::open(&paths.silero_model, config.speech_threshold)
+                .map_err(|e| e.to_string())
+        }) {
             Ok(v) => {
                 return OpenedVad {
                     detector: AnyVad::Silero(Box::new(v)),
@@ -118,12 +118,7 @@ fn dlopen_error(dylib: &Path) -> Option<String> {
 pub fn vad_report(config: &CoreConfig) -> (Vec<String>, serde_json::Value) {
     let runtime = config.onnxruntime_dylib.as_ref().map(|dylib| {
         let location = Location::current();
-        let error = load_runtime(&location, &dylib.value).err().map(|e| {
-            let reason = Some(&dylib.value)
-                .filter(|path| location.may_load(path))
-                .and_then(|path| dlopen_error(path));
-            reason.unwrap_or_else(|| e.to_string())
-        });
+        let error = load_runtime(&location, &dylib.value).err();
         (dylib, error)
     });
     let vad = open_vad(&VadConfig::meeting_default(), config.vad_paths().as_ref());

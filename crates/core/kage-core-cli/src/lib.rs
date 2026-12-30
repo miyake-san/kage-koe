@@ -3,6 +3,8 @@
 pub mod bleed;
 pub mod bundle;
 pub mod config;
+#[cfg(all(target_os = "macos", any(feature = "macos-live", test)))]
+mod library_trust;
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
 pub mod live;
 #[cfg(all(target_os = "macos", feature = "macos-live"))]
