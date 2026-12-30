@@ -10,6 +10,11 @@ build = "build.rs"
 # as crates partilhadas nas mesmas versões do lock da raiz.
 [workspace]
 
+[features]
+# O que o `scripts/build-macos.sh` liga. Sem `custom-protocol`, o Tauri se considera em
+# desenvolvimento; `kage-core-cli/bundle` prende a ONNX Runtime à do próprio app.
+bundle = ["tauri/custom-protocol", "kage-core-cli/bundle"]
+
 [build-dependencies]
 tauri-build = { version = "=2.8.1", features = [] }
 

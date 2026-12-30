@@ -3,7 +3,7 @@
 # shellcheck disable=SC2329
 set -euo pipefail
 
-# Testa scripts/lib e confere os scripts de assinatura e instalação sem executá-los.
+# Testa scripts/lib e confere os scripts de montagem, assinatura e instalação sem executá-los.
 # Não usa Keychain, codesign, sudo nem /Applications. Uso: just test-scripts
 # Os arquivos de teste ficam em target/script-tests (fora do git; `cargo clean` apaga).
 
@@ -13,6 +13,8 @@ REPO_DIR="$(dirname "${SCRIPTS_DIR}")"
 source "${SCRIPTS_DIR}/lib/macos-codesign.sh"
 # shellcheck source=scripts/lib/macos-install.sh
 source "${SCRIPTS_DIR}/lib/macos-install.sh"
+# shellcheck source=scripts/lib/macos-bundle.sh
+source "${SCRIPTS_DIR}/lib/macos-bundle.sh"
 
 mkdir -p "${REPO_DIR}/target/script-tests"
 WORK="$(mktemp -d "${REPO_DIR}/target/script-tests/run.XXXXXX")"
@@ -193,9 +195,20 @@ test_signing_profile() {
   tab="$(printf '\t')"
   assert_eq "perfil do app" "app${tab}dev.miyake.kagekoe" "$(kk_signing_profile "${app}" "${app}")"
   assert_eq "perfil do kage-core" "cli${tab}dev.miyake.kagekoe.core" "$(kk_signing_profile "${app}" "${app}/Contents/MacOS/kage-core")"
-  assert_eq "perfil do kage" "cli${tab}dev.miyake.kagekoe.cli" "$(kk_signing_profile "${app}" "${app}/Contents/MacOS/kage")"
+  assert_eq "o kage não carrega a ONNX Runtime nem usa o microfone" "none${tab}dev.miyake.kagekoe.cli" "$(kk_signing_profile "${app}" "${app}/Contents/MacOS/kage")"
   assert_eq "worker sem acesso ao microfone" "none${tab}dev.miyake.kagekoe.worker-stt" "$(kk_signing_profile "${app}" "${app}/Contents/Helpers/kage-worker-stt")"
   assert_eq "dylib sem entitlements" "none${tab}-" "$(kk_signing_profile "${app}" "${app}/Contents/Frameworks/libonnxruntime.dylib")"
+}
+
+# Um entitlement a mais, sobretudo de cs.*, afrouxa o Hardened Runtime.
+test_entitlements() {
+  local file expected="com.apple.security.cs.disable-library-validation
+com.apple.security.device.audio-input
+com.apple.security.network.client"
+  for file in entitlements.plist entitlements-cli.plist; do
+    assert_eq "chaves de ${file}" "${expected}" \
+      "$(sed -n 's/.*<key>\(.*\)<\/key>.*/\1/p' "${REPO_DIR}/apps/desktop/src-tauri/${file}" | LC_ALL=C sort)"
+  done
 }
 
 test_requirement() {
@@ -456,12 +469,191 @@ test_links() {
   assert_fails "link nosso sem binário é removido" kk_exists "${bin}/kage-core"
 }
 
+# --- T51: montagem do bundle -------------------------------------------------------------------
+
+test_assets() {
+  local d="${WORK}/assets"
+  local model="_system/models/silero-vad/silero_vad.onnx" downloaded="_system/models/silero-vad-v5/silero_vad.onnx"
+  mkdir -p "${d}/_system/models/silero-vad-v5" "${d}/_system/models/silero-vad"
+  assert_eq "sem modelo, cita o lugar do fetch-vad-assets.sh" "${d}/${model}" "$(kk_asset_path "${d}" silero)"
+  echo abc >"${d}/${downloaded}"
+  assert_eq "modelo do 'models download'" "${d}/${downloaded}" "$(kk_asset_path "${d}" silero)"
+  echo abc >"${d}/${model}"
+  assert_eq "o primeiro lugar vence" "${d}/${model}" "$(kk_asset_path "${d}" silero)"
+  assert_ok "SHA-256 certo" kk_check_sha256 "${d}/${model}" \
+    edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb
+  assert_fails "modelo trocado" kk_check_asset "${d}/${model}" silero
+  assert_fails "ONNX Runtime trocada" kk_check_asset "${d}/${model}" ort
+  assert_fails "arquivo ausente" kk_check_asset "${d}/nada" ort
+}
+
+test_info_plist() {
+  local tauri="${REPO_DIR}/apps/desktop/src-tauri" out="${WORK}/Info.plist" pair key
+  assert_ok "monta o Info.plist" kk_write_info_plist "${tauri}/Info.plist" "${tauri}/tauri.conf.json" "${out}"
+  for pair in "CFBundleIdentifier=${KK_APP_ID}" CFBundleExecutable=KageKoe CFBundleName=KageKoe \
+    CFBundlePackageType=APPL CFBundleIconFile=icon.icns LSMinimumSystemVersion=14.2 LSUIElement=true \
+    NSSupportsSuddenTermination=false; do
+    key="${pair%%=*}"
+    assert_eq "${key}" "${pair#*=}" "$(kk_plist_value "${out}" "${key}")"
+  done
+  for key in CFBundleVersion CFBundleShortVersionString; do
+    assert_eq "${key}" "$(kk_plist_value "${tauri}/tauri.conf.json" version)" "$(kk_plist_value "${out}" "${key}")"
+  done
+  for key in NSMicrophoneUsageDescription NSAudioCaptureUsageDescription NSSpeechRecognitionUsageDescription; do
+    assert_ok "${key} presente" test -n "$(kk_plist_value "${out}" "${key}")"
+  done
+  assert_fails "chave repetida no Info.plist do repositório" \
+    kk_write_info_plist "${out}" "${tauri}/tauri.conf.json" "${WORK}/repetido.plist" 2>/dev/null
+}
+
+test_icns() {
+  mkdir "${WORK}/icone"
+  assert_ok "gera o ícone" kk_make_icns "${REPO_DIR}/apps/desktop/src-tauri/icons/icon.png" "${WORK}/icon.icns" "${WORK}/icone"
+  case "$(/usr/bin/file -b "${WORK}/icon.icns")" in
+    *"icon"*) pass ;;
+    *) fail "o .icns não é um ícone" ;;
+  esac
+}
+
+# Um bundle de mentira: cada "Mach-O" é um texto, e as funções do otool leem estas variáveis.
+fake_app() {
+  local app="$1" file
+  mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Helpers" "${app}/Contents/Frameworks" "${app}/Contents/Resources"
+  while IFS= read -r file; do
+    echo "Mach-O /index.html /assets/index-abc.js" >"${app}/Contents/${file}"
+    chmod +x "${app}/Contents/${file}"
+  done <<<"${KK_BUNDLE_CODE}"
+  echo icone >"${app}/Contents/Resources/icon.icns"
+  echo modelo >"${app}/Contents/Resources/silero_vad.onnx"
+  kk_write_info_plist "${REPO_DIR}/apps/desktop/src-tauri/Info.plist" \
+    "${REPO_DIR}/apps/desktop/src-tauri/tauri.conf.json" "${app}/Contents/Info.plist"
+}
+
+# Confere o bundle $1 e espera um problema com o texto $2, e só um.
+assert_problem() {
+  local out status=0
+  out="$(kk_check_bundle "$1" "${DIST}" 2>&1)" || status=$?
+  assert_eq "o bundle com '$2' é recusado" 1 "${status}"
+  assert_eq "um problema só: $2" 1 "$(kk_count_lines "${out}")"
+  case "${out}" in
+    *"$2"*) pass ;;
+    *) fail "esperava '$2', veio: ${out}" ;;
+  esac
+}
+
+test_check_bundle() {
+  local app="${WORK}/bundle/KageKoe.app" exe
+  DIST="${WORK}/bundle/dist"
+  mkdir -p "${DIST}/assets"
+  echo x >"${DIST}/index.html"
+  echo x >"${DIST}/assets/index-abc.js"
+  fake_app "${app}"
+  exe="${app}/Contents/MacOS/kage-core"
+
+  kk_describe_file() { head -c 6 "$1"; }
+  ARCHS=arm64
+  kk_macho_archs() { echo "${ARCHS}"; }
+  LINK="" RPATH="" MINOS=14.2 PLIST_SECTION="" TARGET=kage-core
+  kk_macho_links() {
+    printf '%s:\n' "$1"
+    printf '\t%s (compatibility version 1.0.0, current version 1.0.0)\n' \
+      /usr/lib/libSystem.B.dylib "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+    if [[ "$1" == *.dylib ]]; then
+      printf '\t@rpath/libonnxruntime.1.20.1.dylib (compatibility version 0.0.0, current version 1.20.1)\n'
+    fi
+    if [[ -n "${LINK}" && "$1" == */"${TARGET}" ]]; then
+      printf '\t%s (compatibility version 1.0.0, current version 1.0.0, weak)\n' "${LINK}"
+    fi
+  }
+  kk_macho_commands() {
+    printf 'Load command 1\n      cmd LC_BUILD_VERSION\n  cmdsize 32\n platform 1\n    minos %s\n      sdk 26.0\n' "${MINOS}"
+    printf 'Load command 2\n          cmd LC_RPATH\n      cmdsize 32\n         path /usr/lib/swift (offset 12)\n'
+    if [[ "$1" == *.dylib ]]; then
+      printf '          cmd LC_RPATH\n      cmdsize 32\n         path @loader_path (offset 12)\n'
+    fi
+    if [[ -n "${RPATH}" && "$1" == */"${TARGET}" ]]; then
+      printf '          cmd LC_RPATH\n      cmdsize 32\n         path %s (offset 12)\n' "${RPATH}"
+    fi
+    if [[ -n "${PLIST_SECTION}" && "$1" == */KageKoe ]]; then echo "  sectname __info_plist"; fi
+  }
+
+  assert_ok "bundle completo" kk_check_bundle "${app}" "${DIST}"
+  for LINK in /opt/homebrew/opt/libomp/lib/libomp.dylib "${REPO_DIR}/target/release/libx y.dylib" \
+    @rpath/libonnxruntime.1.20.1.dylib @rpath/libswift_Concurrency.dylib libx.dylib; do
+    assert_problem "${app}" "MacOS/kage-core: depende de ${LINK}"
+  done
+  LINK=""
+  for RPATH in "${REPO_DIR}/target/release" @loader_path @executable_path/../Frameworks \
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.5/macosx; do
+    assert_problem "${app}" "MacOS/kage-core: rpath ${RPATH}"
+  done
+  RPATH=""
+  PLIST_SECTION=1
+  assert_problem "${app}" "sem custom-protocol"
+  PLIST_SECTION=""
+  echo x >"${DIST}/assets/index-novo.js"
+  assert_problem "${app}" "não embute /assets/index-novo.js"
+  rm -f "${DIST}/assets/index-novo.js"
+  chmod -x "${exe}"
+  assert_problem "${app}" "MacOS/kage-core: sem permissão de execução"
+  chmod +x "${exe}"
+  echo "Mach-O" >"${app}/Contents/Frameworks/libextra.dylib"
+  chmod +x "${app}/Contents/Frameworks/libextra.dylib"
+  assert_fails "biblioteca a mais" kk_check_bundle "${app}" "${DIST}"
+  rm -f "${app}/Contents/Frameworks/libextra.dylib"
+  mv "${app}/Contents/Resources/silero_vad.onnx" "${WORK}/bundle/modelo"
+  assert_problem "${app}" "falta Resources/silero_vad.onnx"
+  mv "${WORK}/bundle/modelo" "${app}/Contents/Resources/silero_vad.onnx"
+  ln -s /tmp "${app}/Contents/Resources/link"
+  assert_problem "${app}" "links simbólicos"
+  rm -f "${app}/Contents/Resources/link"
+  ARCHS="x86_64 arm64"
+  assert_fails "binário universal ou de Intel" kk_check_bundle "${app}" "${DIST}"
+  ARCHS=arm64 MINOS=15.0
+  assert_fails "exige um macOS mais novo" kk_check_bundle "${app}" "${DIST}"
+  MINOS=""
+  assert_fails "sem versão mínima" kk_check_bundle "${app}" "${DIST}"
+  MINOS=14.0
+  assert_ok "de volta ao normal" kk_check_bundle "${app}" "${DIST}"
+
+  # O que o instalador lê e assina deste bundle.
+  assert_eq "ordem de assinatura do bundle" "${app}/Contents/Frameworks/libonnxruntime.dylib
+${app}/Contents/Helpers/kage-worker-stt
+${app}/Contents/MacOS/kage
+${app}/Contents/MacOS/kage-core
+${app}" "$(kk_signing_order "${app}")"
+  kk_as_admin() { "$@"; }
+  kk_sync_links "${WORK}/bundle/bin" "${app}" >/dev/null
+  assert_eq "link do kage" "${app}/Contents/MacOS/kage" "$(readlink "${WORK}/bundle/bin/kage")"
+}
+
+test_versions() {
+  assert_ok "igual" kk_version_at_most 14.2 14.2
+  assert_ok "maior com menos dígitos" kk_version_at_most 14.2 14.10
+  assert_ok "versão principal menor" kk_version_at_most 13.3 14.2
+  assert_fails "14.3 é mais novo" kk_version_at_most 14.3 14.2
+  assert_fails "26.0 é mais novo" kk_version_at_most 26.0 14.2
+  assert_fails "vazia" kk_version_at_most "" 14.2
+}
+
+test_replace_bundle() {
+  local d="${WORK}/troca"
+  mkdir -p "${d}/tmp"
+  make_app "${d}/novo" 1
+  assert_ok "primeira montagem" kk_replace_bundle "${d}/novo" "${d}/app" "${d}/tmp"
+  make_app "${d}/novo" 2
+  assert_ok "troca" kk_replace_bundle "${d}/novo" "${d}/app" "${d}/tmp"
+  assert_eq "o novo no lugar" 2 "$(cat "${d}/app/versao")"
+  mv "${d}/tmp/anterior.app" "${d}/guardado"
+  assert_fails "sem o novo, falha" kk_replace_bundle "${d}/nao-existe" "${d}/app" "${d}/tmp"
+  assert_eq "e o anterior volta" 2 "$(cat "${d}/app/versao")"
+}
+
 # --- Critério 7: lint, sem executar os scripts -------------------------------------------------
 
 test_lint() {
   local file code
-  for file in "${SCRIPTS_DIR}/setup-macos-codesign.sh" "${SCRIPTS_DIR}/install-macos.sh" \
-    "${SCRIPTS_DIR}/lib/macos-codesign.sh" "${SCRIPTS_DIR}/lib/macos-install.sh" "${SCRIPTS_DIR}/tests/run.sh"; do
+  for file in "${SCRIPTS_DIR}"/{build,install}-macos.sh "${SCRIPTS_DIR}/setup-macos-codesign.sh" "${SCRIPTS_DIR}"/lib/*.sh "${SCRIPTS_DIR}"/tests/*.sh; do
     assert_ok "bash -n ${file}" /bin/bash -n "${file}"
     if command -v shellcheck >/dev/null 2>&1; then
       assert_ok "shellcheck ${file}" shellcheck -x -P "${REPO_DIR}" "${file}"
@@ -469,13 +661,15 @@ test_lint() {
       echo "[aviso] shellcheck ausente; ${file} não foi analisado." >&2
     fi
   done
-  code="$(grep -hv '^ *#' "${SCRIPTS_DIR}/install-macos.sh" "${SCRIPTS_DIR}/lib/macos-install.sh")"
+  code="$(grep -hv '^ *#' "${SCRIPTS_DIR}"/build-macos.sh "${SCRIPTS_DIR}"/install-macos.sh "${SCRIPTS_DIR}"/lib/*.sh)"
   assert_eq "nenhum KILL" "" "$(printf '%s\n' "${code}" | grep -E 'kill +-(KILL|9)|pkill|killall' || true)"
   assert_eq "--deep só para verificar" "" "$(printf '%s\n' "${code}" | grep -e '--deep' | grep -v -e '--verify' || true)"
   assert_eq "um único rm -rf, o protegido" 1 "$(printf '%s\n' "${code}" | grep -c 'rm -rf')"
+  assert_eq "o build não baixa nada" "" "$(grep -v '^ *#' "${SCRIPTS_DIR}/build-macos.sh" | grep -E 'curl|wget' || true)"
   if command -v plutil >/dev/null 2>&1; then
-    for file in entitlements.plist entitlements-cli.plist Info.plist; do
-      assert_ok "plutil ${file}" plutil -lint -s "${REPO_DIR}/apps/desktop/src-tauri/${file}"
+    for file in apps/desktop/src-tauri/{entitlements,entitlements-cli,Info}.plist apps/cli/macos/Info.plist \
+      crates/core/kage-core-cli/macos/Info.plist; do
+      assert_ok "plutil ${file}" plutil -lint -s "${REPO_DIR}/${file}"
     done
   fi
 }
@@ -485,12 +679,19 @@ test_cert_decision
 test_cert_name
 test_extract_pem
 test_generate_p12
+test_assets
+test_versions
+test_replace_bundle
 if command -v plutil >/dev/null 2>&1; then
+  test_info_plist
+  test_icns
+  test_check_bundle
   test_signing_order
 else
-  echo "[aviso] plutil ausente; a ordem de assinatura não foi testada." >&2
+  echo "[aviso] plutil ausente; a montagem e a ordem de assinatura não foram testadas." >&2
 fi
 test_signing_profile
+test_entitlements
 test_requirement
 test_removable_path
 test_remove_guard

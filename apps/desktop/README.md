@@ -4,6 +4,22 @@ Um ícone na barra de menus, três atalhos globais e uma janela que nasce escond
 
 O app está **fora do workspace** da raiz e tem o próprio `Cargo.lock`: assim o CI do Linux não precisa do WebKitGTK. Os comandos do Cargo levam `--manifest-path apps/desktop/src-tauri/Cargo.toml`, ou use `just lint-desktop` e `just test-desktop`. Compilar e testar não abre janela, não pede permissão e não toca em `~/Meetings`; **abrir o app** faz as três coisas.
 
+## Montar e instalar
+
+`just build-macos` monta o `KageKoe.app` em `src-tauri/target/release/bundle/macos`, sem assinar. `just install-macos` assina com o certificado local e instala em `/Applications`; ele pede a senha de administrador e exige o certificado criado uma vez por `just setup-macos-codesign`.
+
+| No bundle (`Contents/`) | O que é |
+|---|---|
+| `MacOS/KageKoe` | O app, em modo de produção, com a interface embutida |
+| `MacOS/kage-core`, `MacOS/kage` | As CLIs; o instalador cria os links em `/usr/local/bin` |
+| `Helpers/kage-worker-stt` | O worker do Whisper |
+| `Frameworks/libonnxruntime.dylib`, `Resources/silero_vad.onnx` | O detector de fala |
+
+- **O build não baixa a ONNX Runtime nem o modelo.** Eles vêm do workspace onde o `scripts/fetch-vad-assets.sh` os deixou (`~/kage-teste`, ou `just build-macos <pasta>`), e o SHA-256 de cada um está fixado em `scripts/lib/macos-bundle.sh`.
+- **A biblioteca é só a do bundle.** O app e o `kage-core` são assinados com `disable-library-validation`, porque o certificado local não tem Team ID, e uma biblioteca carregada por eles herda a permissão do microfone. Por isso eles ignoram `ORT_DYLIB_PATH`, `config.toml` e `_system/` para a ONNX Runtime, com aviso (`kage-core-cli/src/bundle.rs`). O modelo ainda pode ser trocado: não é código.
+- **Se a biblioteca não carregar**, a gravação segue com o detector por energia. `kage-core doctor` diz se ela carregou e de onde veio, sem pedir permissão.
+- `just test-bundle` assina cópias temporárias do bundle sem usar o Keychain e prova o carregamento, a recusa sem o entitlement e o worker. `just test-scripts` testa os scripts.
+
 ## Atalhos
 
 | Atalho | O que faz |

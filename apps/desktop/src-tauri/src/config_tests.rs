@@ -134,6 +134,18 @@ fn the_built_interface_fits_the_csp_and_has_no_fake_data() {
     }
 }
 
+/// O bundle depende das duas: sem a primeira, o Tauri se considera em desenvolvimento; sem a
+/// segunda, o app aceitaria uma ONNX Runtime de fora e daria a ela a permissão do microfone.
+#[test]
+fn the_bundle_is_a_production_build_locked_to_its_own_library() {
+    let manifest = include_str!("../Cargo.toml");
+    let feature = r#"bundle = ["tauri/custom-protocol", "kage-core-cli/bundle"]"#;
+    assert!(manifest.lines().any(|line| line == feature));
+    let script = include_str!("../../../../scripts/build-macos.sh");
+    assert!(script.contains("--features bundle\n"));
+    assert!(script.contains("--features macos-live,bundle\n"));
+}
+
 #[test]
 fn macos_may_not_kill_the_app_without_asking() {
     let compact: String = INFO_PLIST.split_whitespace().collect();

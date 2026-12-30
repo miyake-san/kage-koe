@@ -65,10 +65,18 @@ lint:
 setup-macos-codesign:
     ./scripts/setup-macos-codesign.sh
 
+# Monta o KageKoe.app; `workspace` é onde o fetch-vad-assets.sh deixou o Silero e a ONNX Runtime
+build-macos workspace="":
+    ./scripts/build-macos.sh "{{workspace}}"
+
+# Prova o bundle montado numa cópia com assinatura ad hoc, sem Keychain e sem abrir o app
+test-bundle app="apps/desktop/src-tauri/target/release/bundle/macos/KageKoe.app":
+    /bin/bash scripts/tests/bundle.sh "{{app}}"
+
 # Instalação idempotente do app no macOS (com permissão de admin em /Applications)
 install-macos app="apps/desktop/src-tauri/target/release/bundle/macos/KageKoe.app":
     ./scripts/install-macos.sh "{{app}}"
 
-# Testa os scripts de assinatura e instalação sem tocar no Keychain nem em /Applications
+# Testa os scripts de montagem, assinatura e instalação sem tocar no Keychain nem em /Applications
 test-scripts:
     /bin/bash scripts/tests/run.sh

@@ -170,6 +170,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-macos-
 
+      # Funções de montagem, assinatura e instalação do app, sem Keychain, sudo nem /Applications.
+      - name: Scripts do macOS (testes)
+        run: /bin/bash scripts/tests/run.sh
+
       # Compila os cinco alvos SwiftPM (KageMacFFI, Audio, Speech, Stealth, Calendar).
       - name: Ponte Swift (swift build)
         run: swift build --package-path native/macos-bridge
