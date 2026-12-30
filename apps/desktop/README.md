@@ -20,6 +20,7 @@ O app está **fora do workspace** da raiz e tem o próprio `Cargo.lock`: assim o
 | `desktop.rs` | Estado do app, abertura do Core, ações do menu e dos atalhos, saída |
 | `sessions.rs` | O Core aberto: iniciar, parar, marcar, listar, buscar, salvar notas |
 | `exit.rs`, `signals.rs` | Quando o app pode sair, e o prazo para a gravação fechar |
+| `last_notes.rs` | O que ainda pode ser salvo nas notas durante a saída, e até quando |
 | `caption.rs` | A regra da legenda ao vivo: eventos e tempo viram o texto do painel |
 | `windows.rs`, `stealth.rs` | O porteiro da janela e da legenda, e a ponte Swift `KageMacStealth` |
 | `menu.rs`, `tray.rs` | O que o menu mostra, e o menu e o ícone de verdade |
@@ -47,6 +48,16 @@ O texto e os tempos são decididos em `caption.rs`; `CaptionView.swift` só dese
 ## Saída
 
 "Sair", `⌘Q` e `SIGTERM` (o que o `install-macos.sh` manda) esperam a gravação fechar, por até 2 minutos, com o app escondido. Pedir de novo não corta a espera. O instalador espera só 10 segundos: se a gravação demorar mais para fechar, ele desiste sem forçar, e o app sai sozinho depois. No encerramento de sessão do macOS o app também espera, mas bloqueando a thread principal, porque o Tauri 2.13 não deixa adiar esse fim; o macOS pode desistir antes. "Forçar encerrar" não espera nada: a gravação é recuperada na próxima abertura.
+
+A ordem da saída:
+
+1. Todo comando passa a ser recusado, menos salvar notas e reler uma sessão.
+2. As janelas somem.
+3. A gravação começa a fechar, em outra thread.
+4. A interface é avisada e salva as notas pendentes. Ela tem 2 segundos, contados do passo 1 e em paralelo com a gravação; se responder antes, a espera acaba antes. Depois disso, tudo é recusado.
+5. Com a gravação fechada, os salvamentos já aceitos terminam e o processo sai.
+
+Nada é sobrescrito: um conflito nas notas fica sem salvar, e esse texto se perde (veja [`ui/README.md`](ui/README.md#notas)). No encerramento de sessão do macOS o passo 4 não existe, porque a thread principal está ocupada esperando.
 
 Uma gravação interrompida há menos de 30 segundos ainda parece ativa. Se o app abrir antes disso, ele tenta de novo a cada 35 segundos, até três vezes, sem precisar reabrir; se não der, avisa no menu.
 

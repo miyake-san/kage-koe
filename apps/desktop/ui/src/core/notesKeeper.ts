@@ -5,6 +5,7 @@ import { toFailure } from "./errors";
 import {
   dueAt,
   isSettled,
+  isUnsaved,
   NO_FILE,
   openNotes,
   step,
@@ -29,6 +30,7 @@ export class NotesKeeper {
   private notes: NotesById = {};
   private open: SessionId | null = null;
   private readonly timers = new Map<SessionId, () => void>();
+  private finished: (() => void) | null = null;
 
   constructor(
     private readonly api: Pick<Api, "saveNotes" | "detail">,
@@ -63,10 +65,34 @@ export class NotesKeeper {
     const [next, effect] = step(notes, event, this.clock.now());
     this.put(id, next);
     if (effect) this.run(id, effect);
+    this.pushOut();
   }
 
   flushAll(): void {
     for (const id of Object.keys(this.notes)) this.send(id, { type: "flush" });
+  }
+
+  /**
+   * O app vai sair: salva tudo já, também o que for digitado durante um salvamento, e termina quando
+   * só restar o que não adianta repetir agora (um conflito, ou um texto que o disco recusou).
+   */
+  finish(): Promise<void> {
+    return new Promise((resolve) => {
+      // Primeiro uma tentativa para cada sessão, mesmo as que tinham falhado.
+      this.flushAll();
+      this.finished = resolve;
+      this.pushOut();
+    });
+  }
+
+  private pushOut(): void {
+    if (!this.finished) return;
+    const all = Object.entries(this.notes);
+    const next = all.find(([, n]) => n.phase === "idle" && isUnsaved(n) && n.failure === null);
+    if (next) return this.send(next[0], { type: "flush" });
+    if (all.some(([, n]) => n.phase === "saving" || n.phase === "checking")) return;
+    this.finished();
+    this.finished = null;
   }
 
   private put(id: SessionId, notes: Notes): void {

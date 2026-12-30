@@ -13,6 +13,7 @@ mod events;
 mod exit;
 mod input;
 mod ipc;
+mod last_notes;
 mod menu;
 mod navigation;
 mod permissions;
@@ -79,6 +80,7 @@ fn main() {
             ipc::get_session_detail,
             ipc::search_sessions,
             ipc::save_manual_notes,
+            ipc::notes_settled,
             ipc::panic_hide,
             ipc::get_session_state,
             ipc::get_runtime_permissions_status,

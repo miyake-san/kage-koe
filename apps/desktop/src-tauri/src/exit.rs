@@ -1,22 +1,29 @@
 //! A saída segura: o app só termina depois de o ator fechar a gravação, ou de estourar o prazo.
 //!
 //! ```text
-//! menu, Cmd+Q, SIGTERM ─▶ ExitRequested ─▶ segura ─▶ thread: shutdown() ─▶ finish() ─▶ app.exit(0)
-//!                              └─ de novo: continua segurando                                │
-//! logout, Apple Event "quit" ─▶ RunEvent::Exit ─▶ a principal espera finish() ◀──────────────┘
+//! menu, Cmd+Q, SIGTERM ─▶ ExitRequested ─▶ segura ─▶ thread: shutdown() ─▶ notas ─▶ finish() ─▶ app.exit(0)
+//!                              └─ de novo: continua segurando                          │
+//! logout, Apple Event "quit" ─▶ RunEvent::Exit ─▶ a principal espera finish() ◀────────┘
 //! ```
+//!
+//! A gravação fecha primeiro. Enquanto isso a interface salva as notas pendentes, com um prazo próprio
+//! contado do pedido de saída: ver [`crate::last_notes`].
 //!
 //! O segundo caminho existe porque o Tauri 2.13 não implementa `applicationShouldTerminate`: quando
 //! o macOS manda o app sair, só dá para segurar o fim bloqueando a principal. Por isso nada do
-//! encerramento pode depender dela: `shutdown()` não chama a ponte de janelas nem o menu.
+//! encerramento pode depender dela: `shutdown()` não chama a ponte de janelas nem o menu. A interface
+//! depende: nesse caminho só terminam os salvamentos que já tinham sido aceitos.
 
+use std::future::Future;
+use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kage_core_cli::session_actor::{SessionError, SessionHandle};
 
 use crate::error::CommandError;
+use crate::last_notes::LastNotes;
 use crate::sessions::Core;
 
 /// Prazo do encerramento da gravação: 30 s para as últimas frases, até 10 s se ele for refeito, e a
@@ -95,36 +102,58 @@ pub enum Closed {
     TimedOut,
 }
 
-/// Encerra o ator, esperando no máximo `limit`. Bloqueia: chame fora da thread principal.
-///
-/// Usa um runtime próprio, para não depender das threads do Tauri.
-pub fn shutdown_within(handle: &SessionHandle, limit: Duration) -> Closed {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+/// Num runtime próprio, para não depender das threads do Tauri. Bloqueia.
+fn run<T>(future: impl Future<Output = T>) -> io::Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(e) => return Closed::Failed(SessionError::FinalizeFailed(e.to_string())),
-    };
-    let result = runtime.block_on(async { tokio::time::timeout(limit, handle.shutdown()).await });
-    match result {
-        Ok(Ok(_)) | Ok(Err(SessionError::Closed)) => Closed::Clean,
-        Ok(Err(e)) => Closed::Failed(e),
-        Err(_) => Closed::TimedOut,
+        .build()?;
+    Ok(runtime.block_on(future))
+}
+
+/// Encerra o ator, esperando no máximo `limit`. Bloqueia: chame fora da thread principal.
+pub fn shutdown_within(handle: &SessionHandle, limit: Duration) -> Closed {
+    match run(async { tokio::time::timeout(limit, handle.shutdown()).await }) {
+        Ok(Ok(Ok(_)) | Ok(Err(SessionError::Closed))) => Closed::Clean,
+        Ok(Ok(Err(e))) => Closed::Failed(e),
+        Ok(Err(_)) => Closed::TimedOut,
+        Err(e) => Closed::Failed(SessionError::FinalizeFailed(e.to_string())),
     }
 }
 
-/// Encerra o Core numa thread, marca o fim no porteiro e chama `leave`, mesmo que algo falhe. Sem
-/// Core (ainda abrindo, ou não abriu), só marca: nada foi gravado, e uma recuperação interrompida
-/// recomeça na próxima abertura.
+/// O que o primeiro pedido de saída precisa encerrar.
+pub struct Closing {
+    pub gate: Arc<ExitGate>,
+    pub notes: Arc<LastNotes>,
+    /// `None` = ainda abrindo, ou não abriu.
+    pub core: Option<Arc<Core>>,
+}
+
+/// A ordem da saída: some da tela, começa a fechar a gravação e só então chama a interface. Nada do
+/// que ela faça, ou deixe de fazer, chega à gravação.
+pub fn close(
+    closing: Closing,
+    limit: Duration,
+    hide: impl FnOnce(),
+    ask_interface: impl FnOnce(),
+    leave: impl Fn() + Send + Sync + 'static,
+) {
+    hide();
+    close_in_background(closing, limit, leave);
+    ask_interface();
+}
+
+/// Encerra o Core numa thread, espera as notas, marca o fim no porteiro e chama `leave`, mesmo que
+/// algo falhe. Sem Core, só marca: nada foi gravado, e uma recuperação interrompida recomeça na
+/// próxima abertura.
 pub fn close_in_background(
-    gate: &Arc<ExitGate>,
-    core: Option<Arc<Core>>,
+    closing: Closing,
     limit: Duration,
     leave: impl Fn() + Send + Sync + 'static,
 ) {
+    let Closing { gate, notes, core } = closing;
+    let started = Instant::now();
     let leave = Arc::new(leave);
-    let (closing, leave_later) = (Arc::clone(gate), Arc::clone(&leave));
+    let (closing, leave_later) = (Arc::clone(&gate), Arc::clone(&leave));
     let thread = std::thread::Builder::new()
         .name("kage-exit".into())
         .spawn(move || {
@@ -142,6 +171,13 @@ pub fn close_in_background(
                 }
                 Err(_) => tracing::error!("pânico no encerramento"),
             }
+            // O prazo das notas corre desde o pedido de saída: quase sempre já venceu, ou a interface
+            // já respondeu, quando a gravação acaba de fechar.
+            let left = limit.saturating_sub(started.elapsed());
+            let saved = catch_unwind(AssertUnwindSafe(|| run(notes.finish(left))));
+            if !matches!(saved, Ok(Ok(true))) {
+                tracing::error!("o app saiu com um salvamento de notas em curso");
+            }
             closing.finish();
             leave_later();
         });
@@ -154,8 +190,6 @@ pub fn close_in_background(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use kage_core_cli::session_actor::{SessionState, DEFAULT_STT_DRAIN_TIMEOUT};
     use kage_core_storage::SessionStatus;
 

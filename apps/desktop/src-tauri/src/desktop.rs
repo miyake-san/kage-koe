@@ -17,7 +17,8 @@ use tokio::sync::oneshot;
 use crate::caption::CaptionFeed;
 use crate::error::{hide_paths, CommandError, ErrorCode};
 use crate::events::{self, Relayed};
-use crate::exit::{close_in_background, ExitGate, ExitStep, SHUTDOWN_LIMIT};
+use crate::exit::{self, Closing, ExitGate, ExitStep, SHUTDOWN_LIMIT};
+use crate::last_notes::{LastNotes, Pass, NOTES_LIMIT};
 use crate::menu::{Action, CoreView, Entry, MenuView, Notice};
 use crate::permissions::{self, Permissions};
 use crate::sessions::{Core, Toggled};
@@ -48,6 +49,7 @@ pub struct Desktop {
     core: Mutex<Slot>,
     menu: Mutex<MenuState>,
     gate: Arc<ExitGate>,
+    notes: Arc<LastNotes>,
     pub windows: WindowGuard,
     caption: CaptionFeed,
 }
@@ -62,6 +64,7 @@ impl Desktop {
                 view,
             }),
             gate: Arc::new(ExitGate::new()),
+            notes: Arc::default(),
             windows: WindowGuard::default(),
             caption: CaptionFeed::new(),
         }
@@ -75,8 +78,9 @@ impl Desktop {
     }
 
     /// Um pedido de saída. `true` = ainda não pode sair. O primeiro chama `close`, que deve encerrar
-    /// o Core, se houver um; os outros não cortam a espera.
-    pub fn hold_exit(&self, close: impl FnOnce(&Arc<ExitGate>, Option<Arc<Core>>)) -> bool {
+    /// o Core, se houver um; os outros não cortam a espera. `notes` = até quando a interface ainda
+    /// pode salvar as notas; todo o resto já é recusado.
+    pub fn hold_exit(&self, notes: Duration, close: impl FnOnce(Closing)) -> bool {
         match self.gate.request() {
             ExitStep::StartClosing => {
                 // Com o porteiro fechado, um Core que fique pronto depois daqui não inicia sessões.
@@ -84,7 +88,14 @@ impl Desktop {
                     Slot::Ready(core) => Some(Arc::clone(core)),
                     Slot::Opening | Slot::Failed(_) => None,
                 };
-                close(&self.gate, core);
+                // Sem Core não há notas abertas: nada a esperar.
+                self.notes
+                    .leave(core.as_ref().map_or(Duration::ZERO, |_| notes));
+                close(Closing {
+                    gate: Arc::clone(&self.gate),
+                    notes: Arc::clone(&self.notes),
+                    core,
+                });
                 true
             }
             ExitStep::KeepWaiting => true,
@@ -94,22 +105,33 @@ impl Desktop {
 
     /// O processo termina assim que isto voltar: começa o encerramento, se ninguém começou, e espera
     /// o fim dele. `false` = o prazo estourou antes.
-    fn wait_exit(
-        &self,
-        limit: Duration,
-        close: impl FnOnce(&Arc<ExitGate>, Option<Arc<Core>>),
-    ) -> bool {
-        !self.hold_exit(close) || self.gate.wait(limit)
+    ///
+    /// Não espera notas novas: com a principal parada aqui, os pedidos da interface nem chegam.
+    fn wait_exit(&self, limit: Duration, close: impl FnOnce(Closing)) -> bool {
+        !self.hold_exit(Duration::ZERO, close) || self.gate.wait(limit)
     }
 
     /// O Core, ou por que ele ainda não pode (ou não pode mais) ser usado.
     pub fn core(&self) -> Result<Arc<Core>, CommandError> {
         if self.gate.is_closing() {
-            return Err(CommandError::new(
-                ErrorCode::Closing,
-                "o app está encerrando",
-            ));
+            return Err(closing());
         }
+        self.opened()
+    }
+
+    /// O mesmo, para salvar as notas e reler a sessão delas: vale também no começo da saída. Segure o
+    /// [`Pass`] até terminar, para o processo não sair no meio.
+    pub fn core_for_notes(&self) -> Result<(Arc<Core>, Pass), CommandError> {
+        let pass = self.notes.enter().ok_or_else(closing)?;
+        Ok((self.opened()?, pass))
+    }
+
+    /// A interface respondeu ao [`events::CLOSING`].
+    pub fn notes_settled(&self) {
+        self.notes.settled();
+    }
+
+    fn opened(&self) -> Result<Arc<Core>, CommandError> {
         match &*lock(&self.core) {
             Slot::Opening => Err(CommandError::new(
                 ErrorCode::NotReady,
@@ -169,6 +191,10 @@ impl Desktop {
     fn draw_caption(&self, port: &impl WindowPort) -> Result<(), String> {
         self.windows.redraw_hud(port, &self.caption.view())
     }
+}
+
+fn closing() -> CommandError {
+    CommandError::new(ErrorCode::Closing, "o app está encerrando")
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -512,15 +538,18 @@ pub fn terminate(app: &AppHandle) {
 /// O Tauri quer sair (`ExitRequested`). `true` = ainda não pode.
 pub fn hold_exit(app: &AppHandle) -> bool {
     let desktop = app.state::<Desktop>();
-    desktop.hold_exit(|gate, core| close(app, gate, core))
+    // Depois de sumir da tela, a interface ainda salva o que faltava das notas.
+    desktop.hold_exit(NOTES_LIMIT, |closing| {
+        close(app, closing, || emit(app, events::CLOSING, &()));
+    })
 }
 
 /// O processo vai terminar assim que isto voltar (`RunEvent::Exit`). Se o macOS mandou sair sem
 /// passar pelo `ExitRequested`, espera aqui a gravação fechar.
 pub fn finish_before_exit(app: &AppHandle) {
     let desktop = app.state::<Desktop>();
-    if !desktop.wait_exit(SHUTDOWN_LIMIT + EXIT_SLACK, |gate, core| {
-        close(app, gate, core)
+    if !desktop.wait_exit(SHUTDOWN_LIMIT + EXIT_SLACK, |closing| {
+        close(app, closing, || {});
     }) {
         tracing::error!(
             "o app saiu antes de a gravação fechar; ela é recuperada na próxima abertura"
@@ -529,11 +558,15 @@ pub fn finish_before_exit(app: &AppHandle) {
 }
 
 /// Esconde tudo, encerra o Core e, no fim, pede a saída de novo.
-fn close(app: &AppHandle, gate: &Arc<ExitGate>, core: Option<Arc<Core>>) {
-    hide_all(app);
-    update(app, |view| view.closing = true);
-    let app = app.clone();
-    close_in_background(gate, core, SHUTDOWN_LIMIT, move || app.exit(0));
+fn close(app: &AppHandle, closing: Closing, ask_interface: impl FnOnce()) {
+    let hide = || {
+        hide_all(app);
+        update(app, |view| view.closing = true);
+    };
+    let leaving = app.clone();
+    exit::close(closing, SHUTDOWN_LIMIT, hide, ask_interface, move || {
+        leaving.exit(0);
+    });
 }
 
 #[cfg(test)]
@@ -547,6 +580,7 @@ mod tests {
 
     use super::*;
     use crate::events::EventsLost;
+    use crate::exit::close_in_background;
     use crate::permissions::Permission;
     use crate::testing::{self, Child, Fixture};
     use crate::windows::tests::FakePort;
@@ -572,8 +606,8 @@ mod tests {
     /// Pede a saída como o app faz; o canal recebe quando ele poderia sair.
     fn ask_to_leave(desktop: &Desktop) -> (bool, mpsc::Receiver<()>) {
         let (tx, left) = mpsc::channel();
-        let held = desktop.hold_exit(|gate, core| {
-            close_in_background(gate, core, testing::LIMIT, move || {
+        let held = desktop.hold_exit(Duration::ZERO, |closing| {
+            close_in_background(closing, testing::LIMIT, move || {
                 let _ = tx.send(());
             });
         });
@@ -630,21 +664,19 @@ mod tests {
         let fixture = Fixture::new(testing::mic_planner());
         let desktop = Desktop::with_core(Arc::clone(&fixture.core));
         let id = testing::block_on(fixture.core.start(Default::default())).unwrap();
-        let close = |gate: &Arc<ExitGate>, core| {
-            close_in_background(gate, core, testing::LIMIT, || {});
-        };
+        let close = |closing| close_in_background(closing, testing::LIMIT, || {});
         assert!(desktop.wait_exit(testing::LIMIT, close));
         let detail = testing::block_on(fixture.core.detail(id)).unwrap();
         assert_eq!(detail.metadata.status, SessionStatus::Completed);
         // Já encerrado: volta na hora.
-        assert!(desktop.wait_exit(Duration::ZERO, |_, _| panic!("encerraria de novo")));
+        assert!(desktop.wait_exit(Duration::ZERO, |_| panic!("encerraria de novo")));
     }
 
     #[test]
     fn a_logout_during_a_stuck_exit_gives_up_at_the_limit() {
         let desktop = Desktop::new();
-        assert!(desktop.hold_exit(|_, _| {}));
-        assert!(!desktop.wait_exit(Duration::from_millis(20), |_, _| panic!("de novo")));
+        assert!(desktop.hold_exit(NOTES_LIMIT, |_| {}));
+        assert!(!desktop.wait_exit(Duration::from_millis(20), |_| panic!("de novo")));
     }
 
     /// Um `SIGTERM` de verdade, num processo com o mesmo caminho de saída do app.
@@ -668,6 +700,113 @@ mod tests {
         let detail = testing::block_on(store.get_session_detail(id)).unwrap();
         assert_eq!(detail.metadata.status, SessionStatus::Completed);
         assert!(detail.audio_path.is_some());
+        // A interface de mentira dele só salvou depois do sinal.
+        assert_eq!(detail.notes.unwrap().markdown, testing::LAST_NOTE);
+    }
+
+    /// Um app com uma sessão terminada, e a sessão.
+    fn with_a_session() -> (Fixture, Desktop, SessionId) {
+        let fixture = Fixture::new(testing::mic_planner());
+        let id = testing::block_on(fixture.core.start(Default::default())).unwrap();
+        testing::block_on(fixture.core.stop(id)).unwrap();
+        let desktop = Desktop::with_core(Arc::clone(&fixture.core));
+        (fixture, desktop, id)
+    }
+
+    fn save(desktop: &Desktop, id: SessionId, text: &str, sha: &str) -> Result<String, ErrorCode> {
+        let (core, _inside) = desktop.core_for_notes().map_err(|e| e.code)?;
+        testing::block_on(core.save_notes(id, text, sha)).map_err(|e| e.code)
+    }
+
+    #[test]
+    fn only_the_notes_get_through_during_the_exit() {
+        let (fixture, desktop, id) = with_a_session();
+        let sha = save(&desktop, id, "um", "").unwrap();
+        let (tx, left) = mpsc::channel();
+        assert!(desktop.hold_exit(testing::LIMIT, |closing| {
+            close_in_background(closing, testing::LIMIT, move || {
+                let _ = tx.send(());
+            });
+        }));
+
+        assert_eq!(desktop.core().err().unwrap().code, ErrorCode::Closing);
+        let sha = save(&desktop, id, "um dois", &sha).unwrap();
+        // O SHA esperado continua valendo: nada de fora é sobrescrito.
+        assert_eq!(save(&desktop, id, "três", ""), Err(ErrorCode::Conflict));
+        let (core, inside) = desktop.core_for_notes().unwrap();
+        assert_eq!(
+            testing::block_on(core.detail(id)).unwrap().notes.unwrap(),
+            kage_core_storage::SessionNotes {
+                markdown: "um dois".into(),
+                sha256: sha.clone(),
+            }
+        );
+
+        // A interface terminou, mas há um pedido aceito em curso. Insistir não corta a espera.
+        desktop.notes_settled();
+        assert!(desktop.hold_exit(Duration::ZERO, |_| panic!("de novo")));
+        assert!(left.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(inside);
+        left.recv_timeout(testing::LIMIT).unwrap();
+        assert_eq!(save(&desktop, id, "tarde", &sha), Err(ErrorCode::Closing));
+        assert!(!desktop.hold_exit(NOTES_LIMIT, |_| panic!("de novo")));
+        drop(fixture);
+    }
+
+    /// A interface trava ao ser chamada e nunca responde: a gravação já está fechando.
+    #[test]
+    fn the_recording_closes_without_waiting_for_the_interface() {
+        let fixture = Fixture::new(testing::mic_planner());
+        let desktop = Desktop::with_core(Arc::clone(&fixture.core));
+        let id = testing::block_on(fixture.core.start(Default::default())).unwrap();
+        let hidden = std::cell::Cell::new(false);
+        let (tx, left) = mpsc::channel();
+        let held = desktop.hold_exit(testing::LIMIT, |closing| {
+            let hide = || {
+                // Ninguém começa nada enquanto as janelas somem, e as notas já podem ser salvas.
+                assert_eq!(desktop.core().err().unwrap().code, ErrorCode::Closing);
+                assert!(desktop.core_for_notes().is_ok());
+                assert!(matches!(
+                    fixture.core.state(),
+                    SessionState::Recording { .. }
+                ));
+                hidden.set(true);
+            };
+            let ask_interface = || {
+                assert!(hidden.get());
+                testing::wait_until("a gravação fechar", || {
+                    fixture.core.state() == SessionState::Idle
+                });
+            };
+            exit::close(closing, testing::LIMIT, hide, ask_interface, move || {
+                let _ = tx.send(());
+            });
+        });
+        assert!(held);
+        let detail = testing::block_on(fixture.core.detail(id)).unwrap();
+        assert_eq!(detail.metadata.status, SessionStatus::Completed);
+        assert!(
+            left.recv_timeout(Duration::from_millis(100)).is_err(),
+            "a interface ainda pode salvar"
+        );
+        desktop.notes_settled();
+        left.recv_timeout(testing::LIMIT).unwrap();
+    }
+
+    #[test]
+    fn a_stuck_interface_does_not_hold_the_exit_beyond_its_limit() {
+        let (_fixture, desktop, _) = with_a_session();
+        let (tx, left) = mpsc::channel();
+        let limit = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        desktop.hold_exit(limit, |closing| {
+            close_in_background(closing, testing::LIMIT, move || {
+                let _ = tx.send(());
+            });
+        });
+        left.recv_timeout(testing::LIMIT).unwrap();
+        assert!(started.elapsed() >= limit);
+        assert!(started.elapsed() < testing::LIMIT / 2);
     }
 
     const PERMISSIONS: Permissions = Permissions {

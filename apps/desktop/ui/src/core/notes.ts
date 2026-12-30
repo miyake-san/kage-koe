@@ -15,7 +15,7 @@ import { normalizeEol, restoreEol } from "./eol";
 
 /** Espera depois da última tecla. */
 export const SAVE_AFTER_MS = 500;
-/** Espera máxima enquanto se digita sem parar: é o que pode se perder se o app sair. */
+/** Espera máxima enquanto se digita sem parar: é o que se perde se o app for morto. */
 export const SAVE_AT_MOST_MS = 2_000;
 const RETRY_MS = [2_000, 5_000, 15_000, 30_000];
 /** Recusas dadas antes de tocar no arquivo. */

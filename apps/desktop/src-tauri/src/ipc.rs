@@ -96,7 +96,9 @@ pub async fn get_session_detail(
     logged(
         "get_session_detail",
         async {
-            let detail = desktop.core()?.detail(session_id).await?;
+            // Na saída também: um conflito nas notas só se resolve relendo.
+            let (core, _inside) = desktop.core_for_notes()?;
+            let detail = core.detail(session_id).await?;
             if let Some(audio) = &detail.audio_path {
                 app.asset_protocol_scope().allow_file(audio).map_err(|_| {
                     CommandError::new(ErrorCode::Storage, "o áudio não pôde ser liberado")
@@ -136,12 +138,18 @@ pub async fn save_manual_notes(
     logged(
         "save_manual_notes",
         async {
-            let core = desktop.core()?;
+            let (core, _inside) = desktop.core_for_notes()?;
             core.save_notes(session_id, &markdown, &expected_sha256)
                 .await
         }
         .await,
     )
+}
+
+/// A resposta a `kage://closing`: não falta salvar mais nada das notas, ou não adianta insistir.
+#[tauri::command(rename_all = "snake_case")]
+pub fn notes_settled(desktop: State<'_, Desktop>) {
+    desktop.notes_settled();
 }
 
 /// Síncrono de propósito: assim o Tauri o roda na thread principal, sem fila.

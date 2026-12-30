@@ -13,6 +13,7 @@
     "allow-get-session-detail",
     "allow-search-sessions",
     "allow-save-manual-notes",
+    "allow-notes-settled",
     "allow-panic-hide",
     "allow-get-session-state",
     "allow-get-runtime-permissions-status"

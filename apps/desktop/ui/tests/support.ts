@@ -102,6 +102,7 @@ export class FakeApi implements Api {
   detail: Api["detail"] = (id) => this.call("detail", id);
   search: Api["search"] = (query) => this.call("search", query);
   saveNotes: Api["saveNotes"] = (id, markdown, sha) => this.call("save", id, markdown, sha);
+  notesSettled: Api["notesSettled"] = () => this.call("settled");
   hideAll: Api["hideAll"] = () => this.call("hide");
   audioUrl = (path: string) => `asset://localhost/${encodeURIComponent(path)}`;
 }

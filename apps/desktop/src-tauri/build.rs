@@ -16,6 +16,7 @@ const COMMANDS: &[&str] = &[
     "get_session_detail",
     "search_sessions",
     "save_manual_notes",
+    "notes_settled",
     "panic_hide",
     "get_session_state",
     "get_runtime_permissions_status",

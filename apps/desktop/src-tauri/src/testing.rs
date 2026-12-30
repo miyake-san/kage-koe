@@ -25,6 +25,9 @@ use crate::signals;
 const ROLE: &str = "KAGE_TEST_DESKTOP_ROLE";
 const ROOT: &str = "KAGE_TEST_DESKTOP_ROOT";
 
+/// O que o processo `terminate` salva nas notas depois do sinal.
+pub const LAST_NOTE: &str = "a última frase";
+
 /// Folga para a máquina carregada; nenhum teste chega perto disso quando passa.
 pub const LIMIT: Duration = Duration::from_secs(120);
 
@@ -164,10 +167,24 @@ fn child_process() {
             let left_tx = Mutex::new(left_tx);
             signals::on_terminate(move || {
                 let left = left_tx.lock().unwrap().clone();
-                desktop.hold_exit(|gate, core| {
-                    exit::close_in_background(gate, core, LIMIT, move || {
-                        let _ = left.send(());
-                    });
+                let interface = Arc::clone(&desktop);
+                desktop.hold_exit(LIMIT, |closing| {
+                    let answer = move || {
+                        std::thread::spawn(move || {
+                            let (core, _inside) = interface.core_for_notes().unwrap();
+                            block_on(core.save_notes(id, LAST_NOTE, "")).unwrap();
+                            interface.notes_settled();
+                        });
+                    };
+                    exit::close(
+                        closing,
+                        LIMIT,
+                        || {},
+                        answer,
+                        move || {
+                            let _ = left.send(());
+                        },
+                    );
                 });
             })
             .unwrap();

@@ -8,7 +8,7 @@ export function watchWindow(
 ): void {
   const save = () => app.notes.flushAll();
   window.addEventListener("focus", () => app.refresh());
-  // Esconder a janela tira o foco dela: é a última chance de salvar antes de o app sair.
+  // Esconder a janela também tira o foco dela.
   window.addEventListener("blur", save);
   window.addEventListener("pagehide", save);
   document.addEventListener("visibilitychange", () => {

@@ -268,6 +268,8 @@ export class FakeRust implements Api {
     return `v${session.notes.version}`;
   }
 
+  async notesSettled() {}
+
   async hideAll() {}
 
   audioUrl = (path: string) => path;

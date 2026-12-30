@@ -149,6 +149,7 @@ export class App {
           this.onState(state);
         },
         eventsLost: () => this.refresh(),
+        closing: () => void this.close(),
       });
     } catch (error) {
       this.set({ core: { kind: "unavailable", failure: toFailure(error) } });
@@ -156,6 +157,13 @@ export class App {
     }
     void this.askPermissions();
     await this.askState();
+  }
+
+  /** O app vai sair, e só espera um pouco: salva o que falta e avisa. */
+  private async close(): Promise<void> {
+    await this.notes.finish();
+    // Sem resposta, o app sai do mesmo jeito, no prazo dele.
+    await this.api.notesSettled().catch(() => {});
   }
 
   /** A janela voltou ao foco, ou eventos se perderam: relê tudo, sem mexer no que está na tela. */

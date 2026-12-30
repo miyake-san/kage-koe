@@ -367,6 +367,92 @@ describe("troca de sessão", () => {
   });
 });
 
+describe("saída do app", () => {
+  /** O app manda salvar; o relógio não anda mais. */
+  async function closing() {
+    void app.start();
+    await clock.advance(0);
+    api.listeners?.closing();
+    await clock.advance(0);
+  }
+
+  test("sem nada por salvar, responde na hora", async () => {
+    await closing();
+    expect(api.count("settled")).toBe(1);
+    api = new FakeApi();
+    app = new App(api, clock);
+    await open("a", ["um", "sha0"]);
+    await closing();
+    expect(api.count("settled")).toBe(1);
+    expect(api.log).not.toContain("save");
+  });
+
+  test("salva o que ainda esperava a pausa, em todas as sessões, e só então responde", async () => {
+    await open("a", ["", "shaA"]);
+    type("da a");
+    await open("b", null);
+    await api.fail("save", DISK_ERROR);
+    type("da b", "b");
+    await closing();
+    expect(api.args("save")).toEqual(["a", "da a", "shaA"]);
+    expect(api.count("save")).toBe(2);
+    await api.reply("save", "shaA2");
+    expect(api.count("settled")).toBe(0);
+    expect(api.args("save")).toEqual(["b", "da b", ""]);
+    await api.reply("save", "shaB");
+    expect(api.count("settled")).toBe(1);
+  });
+
+  test("o digitado durante um salvamento também vai, sem esperar o relógio", async () => {
+    await open("a", ["", "sha0"]);
+    type("um");
+    app.notes.flushAll();
+    type("um dois");
+    await closing();
+    expect(api.count("save")).toBe(1);
+    await api.reply("save", "sha1");
+    expect(api.count("settled")).toBe(0);
+    expect(api.args("save")).toEqual(["a", "um dois", "sha1"]);
+    await api.reply("save", "sha2");
+    expect(api.count("settled")).toBe(1);
+  });
+
+  test("um conflito não é sobrescrito nem segura a saída", async () => {
+    await open("a", ["", "sha0"]);
+    type("meu");
+    await closing();
+    await api.fail("save", CONFLICT);
+    expect(api.count("settled")).toBe(0);
+    await api.reply("detail", detail("a", ["de fora", "sha9"]));
+    expect(notes()).toMatchObject({ phase: "conflict", text: "meu" });
+    expect(api.count("save")).toBe(0);
+    expect(api.count("settled")).toBe(1);
+  });
+
+  test("o conflito com um salvamento nosso que tinha falhado se resolve antes de sair", async () => {
+    await open("a", ["", "sha0"]);
+    type("um");
+    app.notes.flushAll();
+    await api.fail("save", DISK_ERROR);
+    type("um dois");
+    await closing();
+    await api.fail("save", CONFLICT);
+    await api.reply("detail", detail("a", ["um", "sha1"]));
+    expect(api.args("save")).toEqual(["a", "um dois", "sha1"]);
+    await api.reply("save", "sha2");
+    expect(api.count("settled")).toBe(1);
+  });
+
+  test("um disco que recusa não segura a saída", async () => {
+    await open("a", ["", "sha0"]);
+    type("meu");
+    await closing();
+    await api.fail("save", DISK_ERROR);
+    expect(api.count("settled")).toBe(1);
+    expect(notes()?.text).toBe("meu");
+  });
+});
+
 /** Ordens ao acaso contra um disco de verdade (em memória), com outro programa escrevendo nele. */
 test("em qualquer ordem, nada de fora é sobrescrito às cegas e nada digitado some", async () => {
   let seed = 7;

@@ -13,6 +13,9 @@ pub const SESSION_STATE: &str = "kage://session-state";
 /// Eventos se perderam ([`EventsLost`]): releia a sessão e a lista.
 pub const EVENTS_LOST: &str = "kage://core-events-lost";
 
+/// O app vai sair: salve já as notas pendentes e responda com `notes_settled`.
+pub const CLOSING: &str = "kage://closing";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EventsLost {
     pub missed: u64,

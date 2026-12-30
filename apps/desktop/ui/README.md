@@ -27,8 +27,9 @@ Precisa do Node 22.12+, 24 ou 26+. As versões das dependências são exatas, e 
 
 - São salvas 500 ms depois da última tecla, no máximo a cada 2 s durante a digitação, e na hora ao trocar de sessão ou perder o foco. Nunca há dois salvamentos da mesma sessão ao mesmo tempo.
 - Cada salvamento leva o SHA do texto lido. Se o arquivo mudou por fora, nada é sobrescrito: a janela mostra as duas versões e espera a escolha.
-- Um erro não descarta o texto: ele fica na janela, e o app tenta de novo. Se `notes.md` existe e não pôde ser lido, o campo fica bloqueado.
-- Ao sair do app logo depois de digitar, o que ainda não foi salvo se perde.
+- Um erro não descarta o texto: ele fica na janela, e o app tenta de novo. Se o salvamento falhou depois de gravar o arquivo, desfazer a mudança na janela também a desfaz no disco. Se `notes.md` existe e não pôde ser lido, o campo fica bloqueado.
+- Ao sair do app (menu, `⌘Q` ou `SIGTERM`), ele manda `kage://closing`; a janela salva tudo o que falta e responde com `notes_settled`. O app espera isso por até 2 segundos.
+- **O que ainda se perde ao sair:** o texto de um conflito sem escolha, o que o disco recusou e o que não coube nos 2 segundos. Escolha ou copie antes de sair. No encerramento de sessão do macOS, só terminam os salvamentos já aceitos; ao forçar o encerramento, nem esses.
 
 ## Segurança
 

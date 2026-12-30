@@ -17,6 +17,8 @@ export interface Listeners {
   coreEvent(event: CoreEvent): void;
   sessionState(state: SessionState): void;
   eventsLost(): void;
+  /** O app vai sair. */
+  closing(): void;
 }
 
 /** Tudo o que a interface pede ao Rust. Injetado, para os testes usarem um falso. */
@@ -32,6 +34,8 @@ export interface Api {
   search(query: string): Promise<SearchHit[]>;
   /** `expectedSha` vazio = não havia notas. Devolve o SHA novo. */
   saveNotes(id: SessionId, markdown: string, expectedSha: string): Promise<string>;
+  /** A resposta a `closing`: o app não precisa mais esperar as notas. */
+  notesSettled(): Promise<void>;
   hideAll(): Promise<void>;
   audioUrl(path: string): string;
 }
@@ -42,6 +46,7 @@ export const tauriApi: Api = {
       listen<CoreEvent>("kage://core-event", (e) => on.coreEvent(e.payload)),
       listen<SessionState>("kage://session-state", (e) => on.sessionState(e.payload)),
       listen("kage://core-events-lost", () => on.eventsLost()),
+      listen("kage://closing", () => on.closing()),
     ]);
   },
   sessionState: () => invoke("get_session_state"),
@@ -54,6 +59,7 @@ export const tauriApi: Api = {
   search: (query) => invoke("search_sessions", { query, limit: 50 }),
   saveNotes: (session_id, markdown, expected_sha256) =>
     invoke("save_manual_notes", { session_id, markdown, expected_sha256 }),
+  notesSettled: () => invoke("notes_settled"),
   hideAll: () => invoke("panic_hide"),
   audioUrl: (path) => convertFileSrc(path),
 };
