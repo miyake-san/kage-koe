@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-panic-hide"
+description = "Enables the panic_hide command without any pre-configured scope."
+commands.allow = ["panic_hide"]
+
+[[permission]]
+identifier = "deny-panic-hide"
+description = "Denies the panic_hide command without any pre-configured scope."
+commands.deny = ["panic_hide"]

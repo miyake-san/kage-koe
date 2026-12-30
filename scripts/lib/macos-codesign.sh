@@ -1,6 +1,7 @@
 # shellcheck shell=bash
-# Funções de assinatura usadas por setup-macos-codesign.sh e install-macos.sh.
-# Só decidem e leem texto ou arquivos: nenhuma chama `security`, `codesign` ou `sudo`.
+# Funções de assinatura usadas por setup-macos-codesign.sh, build-macos.sh e install-macos.sh.
+# Só decidem e leem texto ou arquivos, sem `security` nem `sudo`. Só kk_sign_bundle chama `codesign`,
+# com a identidade que receber.
 # Compatível com o bash 3.2 do macOS. Testes: scripts/tests/run.sh.
 
 KK_APP_ID="dev.miyake.kagekoe"
@@ -173,7 +174,7 @@ kk_signing_profile() {
   fi
   case "${item}" in
     "${app}/Contents/MacOS/kage-core") printf 'cli\t%s.core\n' "${KK_APP_ID}" ;;
-    "${app}/Contents/MacOS/kage") printf 'cli\t%s.cli\n' "${KK_APP_ID}" ;;
+    "${app}/Contents/MacOS/kage") printf 'none\t%s.cli\n' "${KK_APP_ID}" ;;
     */kage-worker-stt) printf 'none\t%s.worker-stt\n' "${KK_APP_ID}" ;;
     *) printf 'none\t-\n' ;;
   esac
@@ -196,4 +197,26 @@ kk_signing_order() {
     find "${app}" -type d \( -name '*.framework' -o -name '*.app' -o -name '*.xpc' \
       -o -name '*.appex' -o -name '*.bundle' -o -name '*.plugin' \) -print || return 1
   } | kk_sort_deepest_first
+}
+
+# Assina o bundle $1 de dentro para fora e confere cada item. $2 e $3: entitlements do app e do
+# kage-core. O resto vai para o codesign: a identidade e, se for o caso, o Keychain.
+kk_sign_bundle() {
+  local app="$1" entitlements_app="$2" entitlements_cli="$3" order item profile args
+  shift 3
+  order="$(kk_signing_order "${app}")" || return 1
+  while IFS= read -r item; do
+    profile="$(kk_signing_profile "${app}" "${item}")" || return 1
+    args=(--force --options runtime --timestamp=none "$@")
+    case "${profile%%$'\t'*}" in
+      app) args+=(--entitlements "${entitlements_app}") ;;
+      cli) args+=(--entitlements "${entitlements_cli}") ;;
+    esac
+    if [[ "${profile#*$'\t'}" != "-" ]]; then
+      args+=(--identifier "${profile#*$'\t'}")
+    fi
+    echo "      ${item#"$(dirname "${app}")/"}"
+    codesign "${args[@]}" "${item}" || return 1
+    codesign --verify --strict "${item}" || return 1
+  done <<<"${order}"
 }

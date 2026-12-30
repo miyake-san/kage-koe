@@ -32,7 +32,7 @@ use kage_core_bus::{
     AudioChannelSource, CaptureMode, CoreEvent, EventBus, SessionId, SessionMetadata,
     TranscriptSegment,
 };
-use kage_core_storage::{FinalizedSession, SessionStore, StorageError};
+use kage_core_storage::{FinalizedSession, SessionLease, SessionStore, StorageError};
 use kage_core_stt::{SequentialRecognizer, SequentialStats, SttStreamEvent};
 use kage_core_vad::{SegmentEvent, SpeechSegmenter, VadConfig, VoiceActivityDetector};
 use thiserror::Error;
@@ -115,7 +115,7 @@ pub enum RecordError {
     /// `recording` no storage, para o `recover_on_startup` reparar o áudio.
     #[error(
         "a gravação do áudio falhou: {reason}. O que foi gravado até ali está em {}; depois de 30 s, \
-         sem outra gravação em andamento, recupere com `kage-core doctor`",
+         recupere com `kage-core doctor`",
         .part.display()
     )]
     AudioIncomplete { reason: String, part: PathBuf },
@@ -124,6 +124,18 @@ pub enum RecordError {
 /// O áudio ainda sendo gravado (ou que não pôde ser fechado) de uma sessão.
 pub(crate) fn part_path(session_dir: &Path) -> PathBuf {
     session_dir.join("audio.wav.part")
+}
+
+/// Trava a sessão contra a recuperação (chame antes do `create_session`). Se não der, a sessão segue
+/// sem a trava: gravar vale mais que a proteção.
+pub(crate) fn hold_session(
+    store: &dyn SessionStore,
+    session_id: SessionId,
+) -> Option<SessionLease> {
+    store
+        .hold_session(session_id)
+        .inspect_err(|e| tracing::warn!(%session_id, "sessão sem trava de uso: {e}"))
+        .ok()
 }
 
 /// Tira do estado "gravando" uma sessão que não chegou a começar; com o `.part` por reparar, isso
@@ -359,6 +371,8 @@ pub struct ActiveRecording {
     languages: Option<ChannelLanguages>,
     unsaved: Vec<TranscriptSegment>,
     segments_saved: usize,
+    /// Solto por último: o `Drop` fecha o áudio antes de os campos serem largados.
+    _lease: Option<SessionLease>,
 }
 
 /// Cria a sessão, liga a gravação (disco primeiro) e depois a captura.
@@ -372,7 +386,8 @@ pub async fn start(
     request: RecordingRequest,
     transcription: Option<Transcription>,
 ) -> Result<ActiveRecording, RecordError> {
-    start_inner(store, bus, backend, request, transcription, None).await
+    let lease = hold_session(store.as_ref(), request.session_id);
+    start_held(store, bus, backend, request, transcription, None, lease).await
 }
 
 /// Como [`start`], e cada segmento leva o idioma do seu canal (`languages.for_channel`): o
@@ -386,16 +401,29 @@ pub async fn start_with_languages(
     transcription: Option<Transcription>,
     languages: ChannelLanguages,
 ) -> Result<ActiveRecording, RecordError> {
-    start_inner(store, bus, backend, request, transcription, Some(languages)).await
+    let lease = hold_session(store.as_ref(), request.session_id);
+    start_held(
+        store,
+        bus,
+        backend,
+        request,
+        transcription,
+        Some(languages),
+        lease,
+    )
+    .await
 }
 
-async fn start_inner(
+/// Como [`start_with_languages`], para quem já pegou a trava da sessão ([`hold_session`]) e guarda um
+/// clone dela para além da gravação.
+pub(crate) async fn start_held(
     store: Arc<dyn SessionStore>,
     bus: EventBus,
     mut backend: Box<dyn AudioCaptureBackend>,
     request: RecordingRequest,
     transcription: Option<Transcription>,
     languages: Option<ChannelLanguages>,
+    lease: Option<SessionLease>,
 ) -> Result<ActiveRecording, RecordError> {
     let session_id = request.session_id;
     let mode = request.capture.mode;
@@ -499,6 +527,7 @@ async fn start_inner(
         languages,
         unsaved: Vec::new(),
         segments_saved: 0,
+        _lease: lease,
     })
 }
 
@@ -678,9 +707,7 @@ impl ActiveRecording {
             }
             self.warn(
                 warnings,
-                format!(
-                    "gravação: {reason} (sem outra gravação em andamento, rode `kage-core doctor`)"
-                ),
+                format!("gravação: {reason} (rode `kage-core doctor`)"),
             );
         }
 
@@ -1479,6 +1506,98 @@ mod tests {
             status(store.list_sessions(1, 0).await.unwrap()),
             SessionStatus::Recording
         );
+    }
+
+    fn one_second_of_mic() -> Box<FiniteMock> {
+        Box::new(FiniteMock(MockAudioBackend::new(
+            Some(sine(48_000, 1)),
+            None,
+            Duration::from_secs(1),
+        )))
+    }
+
+    #[tokio::test]
+    async fn the_session_stays_in_use_after_the_part_is_closed_and_is_free_at_the_end() {
+        let root = tempfile::tempdir().unwrap();
+        // Outro store sobre o mesmo workspace, como o de outro processo.
+        let other = store(root.path());
+        let mode = CaptureMode::MicOnly;
+        let rec = start(
+            store(root.path()),
+            EventBus::new(16),
+            one_second_of_mic(),
+            request(mode, "Em uso"),
+            Some(transcription(mode, Reply::Echo)),
+        )
+        .await
+        .unwrap();
+        let (id, part) = (rec.session_id, part_path(&rec.session_dir));
+        assert!(other.hold_session(id).is_err());
+
+        let checked = Mutex::new(0);
+        rec.stop(|_| {
+            // Últimas frases: o `.part` já virou `audio.wav`, e a proteção por data não existe mais.
+            assert!(!part.exists());
+            assert!(other.hold_session(id).is_err());
+            *checked.lock().unwrap() += 1;
+        })
+        .await
+        .unwrap();
+        assert!(*checked.lock().unwrap() > 0);
+        assert!(other.hold_session(id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_recording_dropped_or_never_started_is_recovered_by_the_same_store() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let mode = CaptureMode::MicOnly;
+        let failing = request(mode, "Sem permissão");
+        let failed_id = failing.session_id;
+        let bus = EventBus::new(16);
+        let failed = start(
+            store.clone(),
+            bus.clone(),
+            Box::new(FailingBackend),
+            failing,
+            None,
+        );
+        assert!(failed.await.is_err());
+        assert!(store.hold_session(failed_id).is_ok());
+
+        let dropped = request(mode, "Largada");
+        let id = dropped.session_id;
+        let rec = start(store.clone(), bus, one_second_of_mic(), dropped, None)
+            .await
+            .unwrap();
+        drop(rec);
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(report.interrupted_sessions_recovered, 1);
+        let detail = store.get_session_detail(id).await.unwrap();
+        assert_eq!(detail.metadata.status, SessionStatus::Recovered);
+        assert!(detail.audio_path.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_lock_that_cannot_be_created_does_not_stop_the_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        // Um arquivo no lugar da pasta das travas.
+        std::fs::write(root.path().join("_system/session-locks"), b"").unwrap();
+        let request = request(CaptureMode::MicOnly, "Sem trava");
+        assert!(store.hold_session(request.session_id).is_err());
+        let rec = start(
+            store.clone(),
+            EventBus::new(16),
+            one_second_of_mic(),
+            request,
+            None,
+        )
+        .await
+        .unwrap();
+        let outcome = rec.stop(|_| {}).await.unwrap();
+        assert_eq!(outcome.finalized.status, SessionStatus::Completed);
+        assert_eq!(outcome.ingest.unwrap().recording.frames, 48_000);
     }
 
     #[tokio::test]

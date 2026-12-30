@@ -503,7 +503,59 @@ security find-identity -v -p codesigning
 ```
 Esperado: a segunda execução diz "Nada a fazer", e a lista mostra **uma** `KageKoe Local Dev`. Se a liberação da chave falhar, o script para e mostra o comando para repetir só essa etapa: cole a saída aqui antes de tentar outra coisa.
 
-**O resto espera o app (T51):** instalar e atualizar em `/Applications`, instalar durante uma gravação, o Silero sem variáveis de ambiente e a gravação pelo ator de sessão. O roteiro único entra com a T51.
+**O resto está no roteiro do app, §2x.**
+
+### 2x. Aceite do app (T44, T47 a T51; pede microfone, áudio do sistema e fala)
+
+As etapas 1 a 3 dizem se o app serve para o uso diário. As etapas 4 e 5 podem ser feitas aos poucos, durante o uso. Se algo falhar, pare na etapa e mande o que apareceu.
+
+**Etapa 1: instalar (uma vez).** Na pasta do repositório. O primeiro comando cria o certificado e pede a senha do Mac duas vezes; se já o criou, ele diz "Nada a fazer". O último pede a senha de administrador.
+```bash
+cd /Users/miyake-san/orca/workspaces/kage-koe/dogfish
+just setup-macos-codesign
+just build-macos
+just install-macos
+```
+Esperado: termina com `[ok] KageKoe instalado e verificado em /Applications/KageKoe.app.`
+
+**Etapa 2: conferir a detecção de fala, antes de gravar.** Não pede permissão. Também recupera sessões interrompidas em `~/Meetings`, como o app faz ao abrir.
+```bash
+/Applications/KageKoe.app/Contents/MacOS/kage-core doctor
+```
+Esperado: `Detector de fala: Silero v5` e `ONNX Runtime: carregada (do KageKoe.app)`. Se disser `energia`, mande a saída: o app grava do mesmo jeito, com uma detecção mais simples.
+
+**Etapa 3: o essencial (cerca de 10 minutos).**
+```bash
+open /Applications/KageKoe.app
+```
+1. Aparece só o ícone na barra de menus, nada no Dock. O menu mostra "Pronto".
+2. No menu, "Permitir reconhecimento de fala…" e aceitar.
+3. Com um vídeo com fala tocando, `⌘⇧R`: aceitar microfone e áudio do sistema. O menu mostra "Gravando desde…".
+4. No menu, "Mostrar legenda": o texto aparece embaixo, sem roubar o foco, com "Você" e "Reunião".
+5. `⌘⇧M` para marcar; `⌘⇧H` esconde a legenda e a gravação continua; `⌘⇧R` para.
+6. No menu, "Abrir janela": a sessão aparece como "Sem título". Tocar o áudio, clicar numa frase e no marcador: o áudio vai ao ponto certo.
+7. Escrever uma nota e sair logo com `⌘Q`. Abrir de novo: a nota está completa.
+8. Iniciar outra gravação e escolher "Sair do KageKoe" com ela em curso. Abrir de novo: a sessão está como "Concluída", com o áudio inteiro.
+9. Rodar `just install-macos` de novo, abrir e gravar: **nenhuma permissão é pedida outra vez**.
+
+**Etapa 4: privacidade, antes de usar numa reunião de verdade.**
+1. Com a janela e a legenda abertas, compartilhar a tela numa chamada de teste no Zoom, no Meet e no Teams, um de cada vez: as duas somem em até 2 s e não voltam sozinhas. Anotar qual falhou. A detecção nunca foi calibrada com compartilhamentos reais; a garantia é `⌘⇧H`.
+2. Em chamada, sem compartilhar: a legenda continua visível.
+3. Uma captura de tela com a janela aberta: anotar se ela aparece na imagem.
+
+**Etapa 5: casos raros, quando der.**
+1. Gravar com headset e desligá-lo no meio.
+2. Forçar o encerramento durante uma gravação e reabrir em seguida: em cerca de 35 s ela aparece como recuperada.
+3. Rodar `just install-macos` durante uma gravação: ela é fechada antes da troca, ou o instalador desiste sem trocar nada.
+4. Encerrar a sessão do macOS gravando; reabrir e conferir a gravação.
+5. Mudar `notes.md` em outro editor com texto novo na janela: as duas versões aparecem para escolher.
+6. Whisper, opcional: escolher um id da lista, baixá-lo e retranscrever uma sessão com ele. Durante a execução, o `kage-worker-stt` aparece no Monitor de Atividade e some no fim.
+```bash
+/Applications/KageKoe.app/Contents/MacOS/kage-core models list
+/Applications/KageKoe.app/Contents/MacOS/kage-core sessions
+```
+
+Os roteiros completos, caso a caso, estão nas fichas T47 a T50 de [`tarefas.md`](tarefas.md).
 
 ### 2g. Transcrever um arquivo com `kage-core transcribe` (T01)
 

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-notes-settled"
+description = "Enables the notes_settled command without any pre-configured scope."
+commands.allow = ["notes_settled"]
+
+[[permission]]
+identifier = "deny-notes-settled"
+description = "Denies the notes_settled command without any pre-configured scope."
+commands.deny = ["notes_settled"]

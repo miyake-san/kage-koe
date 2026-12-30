@@ -33,7 +33,7 @@ kk_as_admin() { sudo "$@"; }
 [[ $# -le 1 ]] || die "Uso: $0 [caminho/para/KageKoe.app]"
 [[ "$(uname -s)" == "Darwin" ]] || die "Este script só funciona no macOS."
 [[ "${EUID}" -ne 0 ]] || die "Rode sem sudo: a assinatura usa o Keychain do seu usuário. O script pede a senha quando precisar."
-[[ -d "${APP_SRC}" ]] || die "Bundle não encontrado em '${APP_SRC}'. Compile o app antes ou informe o caminho."
+[[ -d "${APP_SRC}" ]] || die "Bundle não encontrado em '${APP_SRC}'. Monte-o antes com: just build-macos (ou informe o caminho)."
 for file in "${ENTITLEMENTS_APP}" "${ENTITLEMENTS_CLI}"; do
   [[ -f "${file}" ]] || die "Entitlements ausentes: ${file}"
 done
@@ -65,26 +65,6 @@ COMMITTED=0
 
 kk_trap_exit kk_finish_install
 
-# Assina o item $2 do bundle $1 com o perfil dele e confere o resultado.
-sign_item() {
-  local app="$1" item="$2" profile entitlement identifier
-  local args
-  profile="$(kk_signing_profile "${app}" "${item}")" || return 1
-  entitlement="${profile%%$'\t'*}"
-  identifier="${profile#*$'\t'}"
-  args=(--force --options runtime --timestamp=none --keychain "${LOGIN_KEYCHAIN}" --sign "${IDENTITY}")
-  case "${entitlement}" in
-    app) args+=(--entitlements "${ENTITLEMENTS_APP}") ;;
-    cli) args+=(--entitlements "${ENTITLEMENTS_CLI}") ;;
-  esac
-  if [[ "${identifier}" != "-" ]]; then
-    args+=(--identifier "${identifier}")
-  fi
-  echo "      ${item#"$(dirname "${app}")/"}"
-  codesign "${args[@]}" "${item}" || return 1
-  codesign --verify --strict "${item}" || return 1
-}
-
 # Verificação estrita do bundle inteiro, mais o requisito que mantém as permissões do macOS.
 verify_app() {
   local requirement
@@ -104,15 +84,15 @@ ditto --norsrc --noextattr --noqtn --noacl "${APP_SRC}" "${STAGE_APP}"
 chmod -R u+w,a+rX,go-w "${STAGE_APP}"
 
 echo "[2/5] Assinando de dentro para fora com '${CERT_NAME}'..."
-SIGNING_ORDER="$(kk_signing_order "${STAGE_APP}")" || die "Não consegui listar o conteúdo do bundle."
-while IFS= read -r item; do
-  sign_item "${STAGE_APP}" "${item}" || die "Falha ao assinar ${item}. Nada mudou em /Applications."
-done <<<"${SIGNING_ORDER}"
+kk_sign_bundle "${STAGE_APP}" "${ENTITLEMENTS_APP}" "${ENTITLEMENTS_CLI}" \
+  --keychain "${LOGIN_KEYCHAIN}" --sign "${IDENTITY}" \
+  || die "Falha ao assinar. Nada mudou em /Applications."
 verify_app "${STAGE_APP}" || die "A cópia assinada não passou na verificação. Nada mudou em /Applications."
 
 echo "[3/5] Copiando para /Applications (pede senha de administrador)..."
-kk_as_admin ditto "${STAGE_APP}" "${APP_NEW}"
-kk_as_admin chown -R root:wheel "${APP_NEW}"
+kk_install_copy "${STAGE_APP}" "${APP_NEW}" || die "Falha ao copiar. O app instalado não mudou."
+# De novo, agora no que ficou no destino: a pasta temporária é do usuário e pode ter mudado.
+verify_app "${APP_NEW}" || die "A cópia em /Applications não passou na verificação. O app instalado não mudou."
 
 echo "[4/5] Encerrando o KageKoe em uso (até ${STOP_TIMEOUT_SECONDS} s, para uma gravação fechar)..."
 PROCESS_NAMES="$(printf '%s\n' KageKoe kage-core kage kage-worker-stt "${MAIN_EXECUTABLE}")"

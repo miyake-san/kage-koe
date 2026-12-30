@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-manual-notes"
+description = "Enables the save_manual_notes command without any pre-configured scope."
+commands.allow = ["save_manual_notes"]
+
+[[permission]]
+identifier = "deny-save-manual-notes"
+description = "Denies the save_manual_notes command without any pre-configured scope."
+commands.deny = ["save_manual_notes"]

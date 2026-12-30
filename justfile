@@ -25,6 +25,37 @@ test:
 check-swift:
     swift build --package-path native/macos-bridge
 
+# Testa a ponte Swift do macOS
+test-swift:
+    swift test --package-path native/macos-bridge
+
+# Instala as dependências da interface, exatamente as do package-lock.json
+[private]
+ui-deps:
+    npm ci --prefix apps/desktop/ui
+
+# Confere os tipos da interface
+lint-ui: ui-deps
+    npm run lint --prefix apps/desktop/ui
+
+# Testa a interface, sem navegador
+test-ui: ui-deps
+    npm test --prefix apps/desktop/ui
+
+# Gera a interface em apps/desktop/ui/dist; o app a embute ao compilar
+build-ui: ui-deps
+    npm run build --prefix apps/desktop/ui
+
+# Formatação e lint do app (fora do workspace; só macOS)
+lint-desktop: build-ui
+    cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+    cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+# Compila e testa o app, sem abri-lo (só macOS)
+test-desktop: build-ui
+    cargo build --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+    cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
 # Formatação e lint Rust
 lint:
     cargo fmt --all -- --check
@@ -34,10 +65,18 @@ lint:
 setup-macos-codesign:
     ./scripts/setup-macos-codesign.sh
 
+# Monta o KageKoe.app; `workspace` é onde o fetch-vad-assets.sh deixou o Silero e a ONNX Runtime
+build-macos workspace="":
+    ./scripts/build-macos.sh "{{workspace}}"
+
+# Prova o bundle montado numa cópia com assinatura ad hoc, sem Keychain e sem abrir o app
+test-bundle app="apps/desktop/src-tauri/target/release/bundle/macos/KageKoe.app":
+    /bin/bash scripts/tests/bundle.sh "{{app}}"
+
 # Instalação idempotente do app no macOS (com permissão de admin em /Applications)
 install-macos app="apps/desktop/src-tauri/target/release/bundle/macos/KageKoe.app":
     ./scripts/install-macos.sh "{{app}}"
 
-# Testa os scripts de assinatura e instalação sem tocar no Keychain nem em /Applications
+# Testa os scripts de montagem, assinatura e instalação sem tocar no Keychain nem em /Applications
 test-scripts:
     /bin/bash scripts/tests/run.sh

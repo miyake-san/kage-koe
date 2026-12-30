@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-runtime-permissions-status"
+description = "Enables the get_runtime_permissions_status command without any pre-configured scope."
+commands.allow = ["get_runtime_permissions_status"]
+
+[[permission]]
+identifier = "deny-get-runtime-permissions-status"
+description = "Denies the get_runtime_permissions_status command without any pre-configured scope."
+commands.deny = ["get_runtime_permissions_status"]

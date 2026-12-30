@@ -29,7 +29,7 @@ use uuid::Uuid;
 use kage_core_audio::dsp::StreamResampler;
 
 use crate::bleed::{BleedGate, BleedGateConfig, Verdict};
-use crate::recording::ChannelLanguages;
+use crate::recording::{hold_session, ChannelLanguages};
 use crate::speech_text::has_speech;
 
 /// Erros da transcrição em lote.
@@ -352,6 +352,8 @@ pub async fn transcribe_with(
         language_hint: Some(languages.session_hint(&sources)),
         ..SessionMetadata::default()
     };
+    // Solta em qualquer saída: um erro daqui em diante deixa a sessão livre para a recuperação.
+    let _lease = hold_session(store.as_ref(), session_id);
     let dir = store
         .create_session(session_id, mode, req.started_at, &metadata)
         .await?;
@@ -442,7 +444,9 @@ pub async fn find_session_audio(
     if session.status == SessionStatus::Recording {
         return Err(TranscribeError::SessionActive(
             id,
-            "ela está em gravação (se o processo morreu, rode `kage-core doctor` antes)".into(),
+            "ela está sendo gravada ou transcrita, ou foi interrompida (neste caso, rode \
+             `kage-core doctor` antes; ele não mexe numa sessão em uso)"
+                .into(),
         ));
     }
     if let Some(part) = part_file_in(&dir)? {
@@ -902,8 +906,9 @@ pub async fn transcribe_session(
 /// - **Modelo:** um id do catálogo (padrão [`DEFAULT_WHISPER_MODEL`]) em
 ///   `<models_dir>/<id>/<arquivo>`, baixado e verificado (SHA-256, `.verified.json`) pelo
 ///   `ModelManager` (`kage-core models download <id>`).
-/// - **Worker:** `--worker <caminho>`, senão `KAGE_WORKER_STT`, senão o `kage-worker-stt` ao lado
-///   do `current_exe()`.
+/// - **Worker:** `--worker <caminho>`, senão `KAGE_WORKER_STT`, senão o `kage-worker-stt` ao lado do
+///   executável. No `KageKoe.app`, só o de `Contents/Helpers`: a opção é recusada, e a variável,
+///   ignorada com aviso.
 /// - **Antes de gravar qualquer coisa**, o worker sobe e carrega o modelo (um pedido de 1 s de
 ///   silêncio): worker sem a feature `whisper` ou modelo que não carrega dão erro sem criar sessão.
 /// - Cada fala vai ao worker com o idioma do seu canal (`--lang` / `--lang-remote`); o bleed gate
@@ -930,6 +935,7 @@ pub mod whisper {
         EngineInfo, RetranscribeArgs, RetranscribeOutcome, SttEngine, SttEvent, TranscribeArgs,
         TranscribeError, TranscribeOutcome,
     };
+    use crate::bundle::Location;
     use crate::recording::ChannelLanguages;
 
     /// Modelo padrão do `--engine whisper` (o melhor custo × qualidade do catálogo).
@@ -954,8 +960,10 @@ pub mod whisper {
         Flag,
         /// `KAGE_WORKER_STT`.
         Env,
-        /// Ao lado do `current_exe()`.
+        /// Ao lado do executável.
         NextToExe,
+        /// O do `KageKoe.app`.
+        Bundle,
     }
 
     /// Falhas ao preparar o Whisper. Todas acontecem antes de qualquer sessão ser criada.
@@ -983,6 +991,16 @@ pub mod whisper {
         #[error("{}", worker_not_found(*.origin, .path))]
         WorkerNotFound { path: PathBuf, origin: WorkerOrigin },
         #[error(
+            "`--worker` não vale no kage-core do KageKoe.app, que só usa o `{WORKER_BIN_NAME}` do \
+             próprio app; tire a opção ou use um kage-core compilado à parte"
+        )]
+        WorkerOptionInBundle,
+        #[error(
+            "não achei o `{WORKER_BIN_NAME}` do KageKoe.app (`Contents/Helpers`); instale o app de \
+             novo"
+        )]
+        BundledWorkerMissing,
+        #[error(
             "o `kage-worker-stt` em {} foi compilado sem o motor Whisper (feature `whisper`); \
              compile com `{}` e rode o kage-core de `target/release`, ou aponte `{}` para \
              `target/release/kage-worker-stt`",
@@ -1009,10 +1027,11 @@ pub mod whisper {
                  worker com `{WORKER_BUILD_HINT}`"
             ),
             WorkerOrigin::NextToExe => format!(
-                "não achei o `{WORKER_BIN_NAME}` ao lado do kage-core ({path}); compile-o com \
-                 `{WORKER_BUILD_HINT}` e rode o kage-core do mesmo diretório (`target/release`), \
-                 ou aponte `{WORKER_ENV}` (ou `--worker`) para o binário"
+                "não achei o `{WORKER_BIN_NAME}` em {path}; compile-o com `{WORKER_BUILD_HINT}` e \
+                 deixe-o ao lado do kage-core (`target/release`), ou aponte `{WORKER_ENV}` (ou \
+                 `--worker`) para ele"
             ),
+            WorkerOrigin::Bundle => WhisperSetupError::BundledWorkerMissing.to_string(),
         }
     }
 
@@ -1025,22 +1044,37 @@ pub mod whisper {
             .collect()
     }
 
-    /// Caminho do binário do worker: `flag`, senão `env` (se não vazio), senão
-    /// `<pasta do current_exe>/kage-worker-stt`. O caminho escolhido precisa ser um arquivo.
+    /// Caminho do binário do worker: `flag`, senão `env` (se não vazio), senão ao lado do
+    /// `current_exe`, seguindo links. O caminho escolhido precisa ser um arquivo. Num bundle, só o
+    /// dele ([`ignored_worker_env`] avisa da variável).
     pub fn locate_worker(
+        location: &Location,
         flag: Option<&Path>,
         env: Option<&OsStr>,
         current_exe: Option<&Path>,
     ) -> Result<(PathBuf, WorkerOrigin), WhisperSetupError> {
+        let name = format!("{WORKER_BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
+        if *location != Location::Outside {
+            if flag.is_some() {
+                return Err(WhisperSetupError::WorkerOptionInBundle);
+            }
+            return location
+                .helper(&name)
+                .map(|path| (path, WorkerOrigin::Bundle))
+                .ok_or(WhisperSetupError::BundledWorkerMissing);
+        }
         let (path, origin) = if let Some(flag) = flag {
             (flag.to_path_buf(), WorkerOrigin::Flag)
         } else if let Some(env) = env.filter(|value| !value.is_empty()) {
             (PathBuf::from(env), WorkerOrigin::Env)
         } else {
-            let name = format!("{WORKER_BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
-            let path = current_exe
-                .and_then(Path::parent)
-                .map_or_else(|| PathBuf::from(&name), |dir| dir.join(&name));
+            let path = current_exe.map_or_else(
+                || PathBuf::from(&name),
+                |exe| {
+                    let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+                    exe.with_file_name(&name)
+                },
+            );
             (path, WorkerOrigin::NextToExe)
         };
         if path.is_file() {
@@ -1048,6 +1082,14 @@ pub mod whisper {
         } else {
             Err(WhisperSetupError::WorkerNotFound { path, origin })
         }
+    }
+
+    /// O aviso de que `KAGE_WORKER_STT` está definida e não vale: num bundle, só o worker dele.
+    pub fn ignored_worker_env(location: &Location, env: Option<&OsStr>) -> Option<String> {
+        let ignored = *location != Location::Outside && env.is_some_and(|value| !value.is_empty());
+        ignored.then(|| {
+            format!("no KageKoe.app só vale o worker do próprio app; ignorado: {WORKER_ENV}")
+        })
     }
 
     /// Arquivo `ggml-*.bin` do modelo `id` em `<models_dir>/<id>/`, já baixado e verificado pelo
@@ -1107,11 +1149,23 @@ pub mod whisper {
         ) -> Result<Self, WhisperSetupError> {
             let env = std::env::var_os(WORKER_ENV);
             let exe = std::env::current_exe().ok();
-            Self::resolve_with(models_dir, model, worker, env.as_deref(), exe.as_deref())
+            let location = Location::current();
+            if let Some(warning) = ignored_worker_env(&location, env.as_deref()) {
+                eprintln!("⚠ {warning}");
+            }
+            Self::resolve_with(
+                &location,
+                models_dir,
+                model,
+                worker,
+                env.as_deref(),
+                exe.as_deref(),
+            )
         }
 
         /// Como [`WhisperSetup::resolve`], com o ambiente injetado (testes).
         pub fn resolve_with(
+            location: &Location,
             models_dir: &Path,
             model: Option<&str>,
             worker: Option<&Path>,
@@ -1120,7 +1174,7 @@ pub mod whisper {
         ) -> Result<Self, WhisperSetupError> {
             let model_id = model.unwrap_or(DEFAULT_WHISPER_MODEL).trim().to_string();
             let model_path = locate_model(models_dir, &model_id)?;
-            let (worker, worker_origin) = locate_worker(worker, env, current_exe)?;
+            let (worker, worker_origin) = locate_worker(location, worker, env, current_exe)?;
             Ok(Self {
                 model_id,
                 model_path,
@@ -1611,6 +1665,72 @@ mod tests {
             let texts: Vec<_> = file.segments.iter().map(|s| s.text.as_str()).collect();
             assert_eq!(texts, [kept]);
         }
+    }
+
+    /// Motor falso que, durante a transcrição, confere se a sessão está travada.
+    struct ChecksLock {
+        inner: Arc<FakeCollector>,
+        other: SqliteSessionStore,
+        in_use: Mutex<Option<bool>>,
+    }
+    impl SttEngine for ChecksLock {
+        fn provider_id(&self) -> &'static str {
+            "fake"
+        }
+        fn submit(&self, chunk: VadSpeechChunk) {
+            let in_use = self.other.hold_session(chunk.session_id).is_err();
+            *self.in_use.lock().unwrap() = Some(in_use);
+            self.inner.submit(chunk);
+        }
+        fn finish(&self) -> Vec<SttEvent> {
+            self.inner.finish()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_is_in_use_while_a_file_is_transcribed() {
+        let root = tempfile::tempdir().unwrap();
+        let samples = burst(16_000, 0.3, 1.5);
+        let wav = write_wav(&root.path().join("m.wav"), 16_000, 1, &[samples]);
+        let engine = Arc::new(ChecksLock {
+            inner: FakeCollector::new(),
+            other: store(root.path()),
+            in_use: Mutex::new(None),
+        });
+        let mono = AudioChannelSource::SystemAudio;
+        let out = transcribe_wav(root.path(), engine.clone(), &wav, mono)
+            .await
+            .unwrap();
+        assert_eq!(*engine.in_use.lock().unwrap(), Some(true));
+        assert!(engine.other.hold_session(out.session_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_error_halfway_leaves_the_session_free_for_the_same_store_to_recover() {
+        let root = tempfile::tempdir().unwrap();
+        let samples = burst(16_000, 0.3, 1.5);
+        let wav = write_wav(&root.path().join("m.wav"), 16_000, 1, &[samples]);
+        let store = Arc::new(store(root.path()));
+        let request = TranscribeRequest {
+            input_path: wav,
+            title: None,
+            tags: Vec::new(),
+            language: "pt-BR".into(),
+            mono_channel: AudioChannelSource::SystemAudio,
+            started_at: Utc::now(),
+        };
+        // Um VAD de um canal que o arquivo não tem: falha com a sessão já criada.
+        let vads = energy_vads(&[AudioChannelSource::LocalMic]);
+        let failed = transcribe(store.clone(), FakeCollector::new(), request, vads).await;
+        assert!(matches!(failed, Err(TranscribeError::InvalidInput(_))));
+        let sessions = store.list_sessions(10, 0).await.unwrap();
+        assert_eq!(sessions[0].status, SessionStatus::Recording);
+
+        let report = store.recover_on_startup().await.unwrap();
+        assert_eq!(report.interrupted_sessions_recovered, 1);
+        let sessions = store.list_sessions(10, 0).await.unwrap();
+        assert_eq!(sessions[0].status, SessionStatus::Recovered);
+        assert_eq!(sessions[0].duration_ms, 1_500);
     }
 
     #[test]
@@ -2281,6 +2401,7 @@ mod tests {
 
     mod whisper_engine {
         use super::*;
+        use crate::bundle::Location;
         use crate::transcription::whisper::*;
         use kage_core_router::ProviderFailure;
         use kage_core_stt::{SttLocality, SttProvider, SttRequest};
@@ -2686,20 +2807,79 @@ mod tests {
 
             let env_os = env.as_os_str();
             assert_eq!(
-                locate_worker(Some(&flag), Some(env_os), Some(&exe)).unwrap(),
+                locate_worker(&Location::Outside, Some(&flag), Some(env_os), Some(&exe)).unwrap(),
                 (flag.clone(), WorkerOrigin::Flag)
             );
             assert_eq!(
-                locate_worker(None, Some(env_os), Some(&exe)).unwrap(),
+                locate_worker(&Location::Outside, None, Some(env_os), Some(&exe)).unwrap(),
                 (env.clone(), WorkerOrigin::Env)
             );
             // Variável vazia conta como ausente.
             assert_eq!(
-                locate_worker(None, Some(OsStr::new("")), Some(&exe)).unwrap(),
+                locate_worker(&Location::Outside, None, Some(OsStr::new("")), Some(&exe)).unwrap(),
                 (sibling.clone(), WorkerOrigin::NextToExe)
             );
             assert_eq!(
-                locate_worker(None, None, Some(&exe)).unwrap(),
+                locate_worker(&Location::Outside, None, None, Some(&exe)).unwrap(),
+                (sibling, WorkerOrigin::NextToExe)
+            );
+        }
+
+        /// Nada troca o worker do bundle: a variável é ignorada com aviso, e a opção, recusada.
+        #[cfg(unix)]
+        #[test]
+        fn the_bundle_uses_only_its_own_worker() {
+            let root = tempfile::tempdir().unwrap();
+            let contents = crate::bundle::tests::fake_bundle(root.path());
+            let own = contents.join("Helpers/kage-worker-stt");
+            let other = touch(&root.path().join("outro/kage-worker-stt"));
+            let env = Some(other.as_os_str());
+            // O instalador põe um link em `/usr/local/bin`.
+            let link = root.path().join("kage-core");
+            let exe = contents.join("MacOS/kage-core");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            for exe in [&exe, &link] {
+                let location = Location::of(Some(exe), false);
+                for env in [None, env] {
+                    assert_eq!(
+                        locate_worker(&location, None, env, Some(exe)).unwrap(),
+                        (own.clone(), WorkerOrigin::Bundle)
+                    );
+                }
+                let err = locate_worker(&location, Some(&other), None, Some(exe)).unwrap_err();
+                assert!(matches!(err, WhisperSetupError::WorkerOptionInBundle));
+                assert!(err.to_string().contains("`--worker` não vale"), "{err}");
+
+                let warning = ignored_worker_env(&location, env).unwrap();
+                assert!(warning.contains(WORKER_ENV), "{warning}");
+                assert_eq!(ignored_worker_env(&location, None), None);
+                assert_eq!(ignored_worker_env(&location, Some(OsStr::new(""))), None);
+            }
+            assert_eq!(ignored_worker_env(&Location::Outside, env), None);
+
+            // Sem o do bundle, ou sem saber onde está, nenhum: nem o da variável.
+            std::fs::remove_file(own).unwrap();
+            for location in [Location::Inside(Some(contents)), Location::Inside(None)] {
+                let err = locate_worker(&location, None, env, Some(&exe)).unwrap_err();
+                assert!(
+                    matches!(err, WhisperSetupError::BundledWorkerMissing),
+                    "{err}"
+                );
+            }
+        }
+
+        /// Fora do bundle, um link para o executável leva ao worker ao lado do arquivo de verdade.
+        #[cfg(unix)]
+        #[test]
+        fn the_worker_next_to_the_exe_is_found_through_a_link() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().canonicalize().unwrap();
+            let exe = touch(&dir.join("release/kage-core"));
+            let sibling = touch(&dir.join("release/kage-worker-stt"));
+            let link = dir.join("kage-core");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            assert_eq!(
+                locate_worker(&Location::Outside, None, None, Some(&link)).unwrap(),
                 (sibling, WorkerOrigin::NextToExe)
             );
         }
@@ -2710,7 +2890,8 @@ mod tests {
             let nowhere = root.path().join("nao/existe");
             let exe = root.path().join("bin/kage-core");
 
-            let err = locate_worker(Some(&nowhere), None, Some(&exe)).unwrap_err();
+            let err =
+                locate_worker(&Location::Outside, Some(&nowhere), None, Some(&exe)).unwrap_err();
             let text = err.to_string();
             assert!(matches!(
                 err,
@@ -2725,7 +2906,13 @@ mod tests {
             );
             assert!(text.contains(WORKER_BUILD_HINT), "{text}");
 
-            let err = locate_worker(None, Some(nowhere.as_os_str()), Some(&exe)).unwrap_err();
+            let err = locate_worker(
+                &Location::Outside,
+                None,
+                Some(nowhere.as_os_str()),
+                Some(&exe),
+            )
+            .unwrap_err();
             let text = err.to_string();
             assert!(
                 text.contains(WORKER_ENV) && text.contains(WORKER_BUILD_HINT),
@@ -2734,7 +2921,7 @@ mod tests {
 
             // Uma pasta no lugar do binário também não serve.
             std::fs::create_dir_all(root.path().join("bin").join(worker_name())).unwrap();
-            let err = locate_worker(None, None, Some(&exe)).unwrap_err();
+            let err = locate_worker(&Location::Outside, None, None, Some(&exe)).unwrap_err();
             let text = err.to_string();
             assert!(
                 matches!(
@@ -2809,8 +2996,15 @@ mod tests {
             let models = root.path().join("models");
             let worker = touch(&root.path().join("kage-worker-stt"));
 
-            let err =
-                WhisperSetup::resolve_with(&models, None, Some(&worker), None, None).unwrap_err();
+            let err = WhisperSetup::resolve_with(
+                &Location::Outside,
+                &models,
+                None,
+                Some(&worker),
+                None,
+                None,
+            )
+            .unwrap_err();
             assert!(
                 err.to_string().contains(&format!(
                     "kage-core models download {DEFAULT_WHISPER_MODEL}"
@@ -2820,6 +3014,7 @@ mod tests {
 
             let model = install_tiny(&models, true);
             let setup = WhisperSetup::resolve_with(
+                &Location::Outside,
                 &models,
                 Some("whisper-tiny"),
                 Some(&worker),
@@ -2898,7 +3093,7 @@ mod tests {
                 "{err}"
             );
 
-            // Worker ausente.
+            // Worker ausente; no build do bundle, a própria opção é recusada.
             install_tiny(&models, true);
             let err = run_file(
                 store.clone(),
@@ -2909,13 +3104,16 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    TranscribeError::Whisper(WhisperSetupError::WorkerNotFound { .. })
-                ),
-                "{err}"
-            );
+            let expected = match &err {
+                TranscribeError::Whisper(WhisperSetupError::WorkerNotFound { .. }) => {
+                    !cfg!(feature = "bundle")
+                }
+                TranscribeError::Whisper(WhisperSetupError::WorkerOptionInBundle) => {
+                    cfg!(feature = "bundle")
+                }
+                _ => false,
+            };
+            assert!(expected, "{err}");
 
             // Idioma que o Whisper não conhece.
             let mut args = file_args(wav);
@@ -2972,8 +3170,15 @@ mod tests {
                 "compile antes: cargo build -p kage-worker-stt ({})",
                 worker.display()
             );
-            WhisperSetup::resolve_with(&models, Some("whisper-tiny"), Some(&worker), None, None)
-                .unwrap()
+            WhisperSetup::resolve_with(
+                &Location::Outside,
+                &models,
+                Some("whisper-tiny"),
+                Some(&worker),
+                None,
+                None,
+            )
+            .unwrap()
         }
 
         #[tokio::test]

@@ -475,6 +475,248 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
 - **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
 
+### Lote 13 (aprovado pelo mantenedor em 2026-12-30): empacotar e validar
+
+**Ordem:** só a T51. Base: `miyake-san/onda2-lote13`, âncora `onda2-lote13-base`. O aceite em hardware é do mantenedor, num roteiro único.
+
+### T51: Bundle completo · Marco 1 (app)
+
+- **Status:** ⏳ aceite do mantenedor, etapas 4 e 5 do [`como-testar.md` §2x](como-testar.md) (etapas 1 e 2 ✅ em 2026-12-30: instalado com o certificado local; o `doctor` mostra Silero v5 e a ONNX Runtime do bundle carregada; etapa 3 ✅ no mesmo dia, pelo relato do mantenedor: "passou") · commits `f53dc5f`, `4f7774e`, `abed4b2`, `6d5f2d2`, `72ae2c9` · **Lote 13** · **Depende de:** T43 a T50 (integradas). Revisor independente em 1 rodada, sem nada que impeça instalar ou gravar; os 5 menores foram corrigidos em `72ae2c9`, lidos pelo orquestrador, sem nova rodada.
+- **Regra final da biblioteca:** no build de bundle, a ONNX Runtime só carrega se ela e cada pasta até o `.app` forem do root, sem escrita alheia, sem ACL, sem link e no volume de `/Applications` (`library_trust.rs`). Aberta pelo inode conferido. **Sem exceção para assinatura ad hoc**: o bundle recém-montado usa o VAD de energia até ser instalado.
+- **Limite aceito pelo mantenedor em 2026-12-30:** o `setup-macos-codesign.sh` libera a chave ao `codesign`; um programa do usuário pode assinar algo com a mesma identidade e herdar a permissão do microfone. Alternativa recusada: pedir a senha da chave a cada instalação (um programa assim já lê as gravações em `~/Meetings`).
+- **Pendências (nenhuma impede o uso):**
+  - **Achado do aceite:** abrir o app pelo Finder não mostra nada além do ícone na barra, e o mantenedor achou que não tinha aberto. Proposta, à espera da decisão dele: o clique no app abre a janela principal, pelo mesmo porteiro.
+  - Licenças da ONNX Runtime e do Silero fora do bundle: obrigatórias antes de distribuir o app.
+  - O worker do Whisper não passa pela regra do root; o app não o usa.
+  - `fetch-vad-assets.sh` baixa o Silero do `master`: um download futuro pode divergir do SHA-256 fixado (o build explica).
+  - Sem ícone de 1024 px. O Whisper é compilado para o chip deste Mac.
+  - **Teste intermitente em `kage-core-storage`:** `recovery_leaves_corrupted_bookmarks_and_in_flight_writes_alone` falhou 1 vez em 2026-12-30 (0 temporários limpos em vez de 1) e passou em 60 repetições sozinho e 25 da suíte. Suspeita, não confirmada: um processo filho de outro teste segura a trava recém-solta por um instante. No app, o efeito seria só deixar o temporário para a próxima limpeza.
+- **Medido pelo orquestrador em 2026-12-30** (programa mínimo, assinatura ad hoc, Hardened Runtime, macOS deste Mac): sem `com.apple.security.cs.disable-library-validation`, o `dlopen` da `libonnxruntime.dylib` é **recusado** ("different Team IDs"); com o entitlement, carrega. Com o certificado local espera-se o mesmo, porque ele também não tem Team ID (a confirmar no aceite).
+- **Decidido:**
+  - Usar esse entitlement no app e no `kage-core`, os dois que carregam o Silero, e em mais nenhum binário. Em troca, **quando roda de dentro do bundle, o processo só carrega a ONNX Runtime do próprio bundle**: `ORT_DYLIB_PATH`, `config.toml` e `_system/` são ignorados para a biblioteca, com aviso. Sem isso, qualquer programa do usuário poderia plantar uma biblioteca e herdar a permissão do microfone. Fora do bundle, nada muda.
+  - Montar o `.app` com um script do repositório, sem a CLI do Tauri (seria dependência nova). **Nenhuma dependência nova**; ligar a feature `custom-protocol` do `tauri` no build de produção é permitido e necessário (sem ela, o Tauri se considera em desenvolvimento).
+  - Nome final do executável no bundle: `KageKoe`.
+- **Área:** `scripts/build-macos.sh` (novo), `scripts/lib/`, `scripts/tests/`, `scripts/install-macos.sh` e `scripts/fetch-vad-assets.sh` (só o necessário), `justfile`, `apps/desktop/src-tauri/` (`Cargo.toml` só para a feature, `tauri.conf.json`, plists, `icons/`, e `src/` se a localização dos recursos exigir), `apps/desktop/README.md`; em `crates/core/kage-core-cli/`, a localização do Silero e do worker, o `doctor` e o `build.rs`; `.github/workflows/ci.yml` só para os testes dos scripts.
+- **Exceções:** o `Cargo.lock` do app só muda se a feature exigir, sem crate nova.
+- **Ler:** `plano-app.md` (T51 em "O que o lote 10 deixou" e "O que o lote 11 deixou"; riscos); fichas T43, T47 e T49; todos os `scripts/`; `config.rs`, `live.rs`, `locate_worker` em `transcription.rs`; `kage-core-vad/src/silero.rs`; os `build.rs` do app, da CLI, do áudio e da fala; RFC 06 §4.6; o código do `tauri` 2.13.1 e do `tauri-build` 2.8.1 sobre `custom-protocol` e `Info.plist`.
+- **Critérios de aceite:**
+  1. **`just build-macos`** parte de um checkout limpo e gera `apps/desktop/src-tauri/target/release/bundle/macos/KageKoe.app`: interface, app em release com `custom-protocol`, `kage-core` (`macos-live`), `kage` e `kage-worker-stt` (`whisper-metal`). Idempotente, `set -euo pipefail`; monta numa pasta temporária e só troca o resultado no fim. Falta de ferramenta (`cmake`, Swift, Node) ou de arquivo dá erro com a instrução exata.
+  2. **Conteúdo:** `Contents/MacOS/{KageKoe,kage-core,kage}`, `Contents/Helpers/kage-worker-stt`, `Contents/Frameworks/libonnxruntime.dylib`, `Contents/Resources` com o modelo Silero e o ícone `.icns`, `Info.plist` completo (o nosso mais identificador, versão, executável, ícone e versão mínima do macOS). As licenças da ONNX Runtime e do Silero acompanham, se estiverem disponíveis sem download; senão, relatar.
+  3. **Biblioteca e modelo:** vêm de um workspace já baixado pelo `fetch-vad-assets.sh`, com caminho configurável, e são conferidos por SHA-256 **fixado no repositório** antes de entrar no bundle (calcular dos arquivos em `~/kage-teste/_system`, já usados pelo mantenedor, e dizer isso no comentário). O build nunca baixa nada. Nenhum dos dois é versionado.
+  4. **Autossuficiente:** nenhum Mach-O do bundle aponta para `target/`, Homebrew ou a pasta do usuário (`otool -L` e rpaths), e todos são arm64 com versão mínima compatível com o macOS 14.2. Um teste do script confere isso e falha se mudar.
+  5. **Silero no bundle:** o app e o `kage-core` do bundle o encontram sem variável nem configuração, e a regra de "só a do bundle" vale. Testes cobrem dentro e fora do bundle, link simbólico, e uma tentativa de trocar a biblioteca por variável, `config.toml` e `_system/`. Falha ao carregar cai no VAD de energia, com aviso, sem impedir a gravação.
+  6. **Worker:** o `kage-core` do bundle acha o `kage-worker-stt` em `Contents/Helpers`, inclusive chamado pelo link `/usr/local/bin/kage-core`.
+  7. **Diagnóstico:** o `kage-core doctor` diz se a ONNX Runtime carrega e de onde veio, sem pedir permissão. É o que prova o entitlement depois de instalar.
+  8. **Assinatura:** o `install-macos.sh` assina tudo com o perfil certo (o do `kage-core` e o do app com o entitlement novo; worker, dylib e `kage` sem ele). O entitlement de calendário sai do app, que não usa calendário. Nada mais é afrouxado. O `kage` passa a ter `Info.plist` embutido, se for simples; senão, relatar.
+  9. **Prova sem o Keychain:** numa cópia temporária do bundle, assinatura **ad hoc** (`--sign -`) com os mesmos perfis e `--options runtime`; `codesign --verify --deep --strict` passa, e o `kage-core doctor` dessa cópia, com `KAGE_KOE_DATA_DIR` temporário, mostra a ONNX Runtime do bundle carregada. O mesmo sem o entitlement mostra a recusa e o VAD de energia. O worker responde ao protocolo com o motor de mentira.
+  10. **Produção de verdade:** provar que o executável do app foi compilado em modo de produção e embute o `ui/dist`, sem abri-lo.
+  11. **Instalação:** conferir por leitura e pelos testes com stubs que o instalador aceita este bundle, inclusive o executável `KageKoe`, a parada segura durante uma gravação e os links das CLIs.
+  12. **Checagens:** a suíte completa do DoD, `just test-scripts`, `shellcheck`, `plutil -lint`, `just lint-desktop`, `just test-desktop`, `./scripts/verify-boundaries.sh`. Informar tempo de build e tamanho do bundle, por parte.
+- **⚠️ Proibido:** abrir o app; rodar `install-macos.sh` ou `setup-macos-codesign.sh` de verdade; `sudo`; `security`; `codesign` com qualquer identidade que não seja `-`; escrever em `/Applications`, `/usr/local` ou `~/Meetings`; rodar `record`, `transcribe` com Apple Speech ou qualquer probe que peça permissão.
+- **Fora do escopo:** notarização, DMG, atualização automática, instância única, Windows, Linux, abrir ao iniciar a sessão.
+- **Revisor independente:** sim (assinatura, carga de biblioteca e mudança no core).
+
+### Lote 12 (aprovado pelo mantenedor em 2026-12-30, começando pela T50): a interface
+
+**Lote 12 integrado em 2026-12-30** (T50, T49) e enviado ao GitHub na branch `miyake-san/onda2-lote12`, sem PR.
+
+**Ordem:** T50 primeiro, depois a T49 (dependências aprovadas em 2026-12-30). Base: `miyake-san/onda2-lote12`, âncora `onda2-lote12-base`.
+
+### T49: Janela principal · Marco 1 (app)
+
+- **Status:** ⏳ hardware, no aceite da T51 (vista só no Chrome headless, com dados inventados) · commits `c88f9e5`, `ac58307`, `755f448` · **Lote 12** · **Depende de:** T45, T47, T50 (integradas). Revisor independente em 2 rodadas: a 1ª achou 2 importantes (sessão sem título em branco; o último salvamento recusado ao sair), corrigidos e re-revisados.
+- **Área ampliada pelo orquestrador depois da revisão:** a saída do app (`src-tauri/src/last_notes.rs`, `exit.rs`, `desktop.rs`) e o comando `notes_settled`, para o app salvar as notas pendentes antes de sair.
+- **Escolhas que o mantenedor pode mudar:** esconder a janela pausa o áudio; gravar pela janela abre a sessão nova, pelo atalho só oferece "Ver a gravação"; notas sob a transcrição abaixo de 1000 px; botão "Esconder tudo"; menu de contexto só em campos e texto selecionado; sem escolha de modo nem texto para o marcador; `summary.md` não é mostrado.
+- **O que ainda se perde ao sair:** texto em conflito sem escolha ou recusado pelo disco (saída possível: rascunho na pasta da sessão, em `kage-core-storage`); o que não couber em 2 s com a WebView travada; no logout e no "quit" por Apple Event, só terminam os salvamentos já aceitos; encerramento forçado.
+- **Pendências (nenhuma impede o uso):**
+  - Nenhum teste liga o nome do evento `kage://closing` nos dois lados, nem os tipos em TypeScript ao `serde` do Rust: conferidos à mão.
+  - Os READMEs não citam o "quit" por Apple Event entre os limites da saída.
+  - Depois de um envio incerto, "As notas ainda não foram salvas" pode aparecer por cerca de 0,5 s sem falha real.
+  - O teste do `SIGTERM` usa uma interface de mentira: não prova o evento, a WebView nem o prazo de 2 s.
+- **Ver sem abrir o app:** `npm run dev --prefix apps/desktop/ui` e abrir `http://127.0.0.1:5173/dev/` (dados inventados).
+- **Roteiro para juntar ao aceite da T51:**
+  1. Abrir a janela pelo menu: a lista aparece, e a busca acha uma palavra dita.
+  2. Abrir uma sessão com áudio, tocar e avançar: a frase atual fica destacada. Rolar a transcrição: para de acompanhar; "Acompanhar" religa.
+  3. Clicar numa frase, num marcador e num resultado de busca: o áudio vai ao ponto certo.
+  4. Escrever uma nota e apertar `⌘⇧H` em seguida: o áudio para e a nota está em `notes.md`.
+  5. Mudar `notes.md` em outro editor e digitar na janela antes de ela reler: as duas versões aparecem. Testar as duas escolhas.
+  6. Gravar pela janela com fala nos dois lados, marcar e parar: nenhuma frase se repete.
+  7. Gravar por `⌘⇧R` com outra sessão aberta: a janela não troca sozinha, e a sessão nova aparece como "Sem título".
+  8. Digitar uma nota e sair em menos de meio segundo, por "Sair" e por `⌘Q`, com e sem gravação: ao reabrir, a nota e o áudio estão completos.
+  9. Mudar `notes.md` por fora, digitar e sair logo: o arquivo mantém a versão de fora.
+  10. Sair sem nada pendente: fecha sem demora perceptível.
+  11. Soltar um arquivo sobre a janela: nada abre.
+  12. Usar só o teclado e depois o VoiceOver na lista, no áudio e nas notas. Trocar entre claro e escuro e reduzir a janela até o mínimo.
+  13. Abrir a sessão mais longa e digitar nas notas: sem atraso.
+- **Dependências aprovadas pelo mantenedor (2026-12-30), versões exatas, sem `^` nem `~`:** `react` 19.3.1, `react-dom` 19.3.1, `@tauri-apps/api` 2.13.0; de desenvolvimento, `vite` 8.4.6, `@vitejs/plugin-react` 6.4.0, `typescript` 7.1.2, `vitest` 5.1.2, `@types/react` 19.3.4, `@types/react-dom` 19.3.0. Nada além disso como dependência direta (nem `jsdom`, Tiptap, biblioteca de estilo, de ícones ou de Markdown): se faltar algo, parar e perguntar. **Nenhuma crate nova.**
+- **npm:** usar `npm` com `package-lock.json` versionado. Não mexer em `.npmrc`, registro, idade mínima de publicação nem scripts de instalação, e não passar opções que afrouxem isso. Se a instalação for recusada, parar e relatar. Rodar só ferramentas já declaradas no `package.json`.
+- **Decidido:** notas num campo de texto simples, sem Tiptap, para o Markdown compartilhado com o Obsidian ser preservado como foi escrito.
+- **Área:** `apps/desktop/ui/**`; em `apps/desktop/src-tauri/`, `tauri.conf.json`, `capabilities/default.json` e, em `src/`, só o necessário para filtrar a navegação da WebView e ajustar os testes de configuração; `apps/desktop/README.md`; `justfile` (receitas da interface); o job macOS de `.github/workflows/ci.yml`; `.gitignore`.
+- **Exceções:** nenhuma. `crates/**`, `native/**`, `scripts/**` e entitlements não mudam. Se faltar algo no contrato dos comandos, parar e relatar em vez de criar um comando novo.
+- **Ler:** `plano-app.md` ("O que o lote 10 deixou" e "O que o lote 11 deixou", T49); em `src-tauri/src/`, `ipc.rs`, `error.rs`, `events.rs`, `sessions.rs`, `input.rs`, `windows.rs`, `config_tests.rs`; os tipos serializados do Core (`SessionState`, `SessionSummary`, `SessionDetail`, `SearchHit`, `Bookmark`, `CoreEvent`, `TranscriptSegment`): os tipos em TypeScript saem do `serde` real, não de suposição.
+- **Critérios de aceite:**
+  1. **Lista:** sessões da mais nova para a mais antiga, com título, data, duração e estado, carregadas em páginas. Estados vazio, carregando e erro têm texto próprio em pt-BR. Relê ao focar a janela, ao fim de uma gravação e em `kage://core-events-lost`, sem perder a seleção, a rolagem nem o que está sendo digitado.
+  2. **Busca:** com espera curta entre teclas; uma resposta atrasada nunca substitui a mais nova. O trecho encontrado aparece destacado, tratado como texto. Escolher um resultado abre a sessão e, se o contrato trouxer o tempo, vai até ele.
+  3. **Áudio e transcrição:** abre o áudio só por `audio_path`. O segmento tocando fica destacado; clicar num segmento ou marcador leva o áudio até ele. A rolagem automática para quando o usuário rola e pode ser religada. Sem áudio, ou com áudio que não abre, a transcrição continua legível. Uma transcrição de 3 h (milhares de segmentos) não trava: medir.
+  4. **Notas:** salvam sozinhas pouco depois de parar de digitar, ao trocar de sessão e ao perder o foco, sempre com o SHA lido (`""` quando não havia notas). Nunca há dois salvamentos simultâneos da mesma sessão, e o texto digitado durante um salvamento não se perde. A tela diz se está salvo, salvando ou com erro.
+  5. **Conflito:** se o arquivo mudou por fora, nada é sobrescrito, o salvamento automático para e o usuário escolhe entre ficar com a versão do disco ou com a sua; o texto dele fica acessível até a escolha. Um erro de rede interna ou de disco não descarta o texto. Com aviso de `notes.md`, a edição fica bloqueada e o motivo aparece.
+  6. **Trocar de sessão rápido** nunca mostra nem salva as notas de uma sessão em outra. Reler o detalhe não apaga texto ainda não salvo.
+  7. **Gravação:** botão de iniciar e parar conforme `SessionState`, com tempo decorrido e marcador. Ouve os eventos antes de chamar `get_session_state` e trata `not_ready`. "Livre" é `Idle`. Avisos da sessão aparecem; a sessão em curso mostra os finais ao vivo, sem duplicar os que já vieram no detalhe.
+  8. **Permissões:** o que falta aparece com a instrução de usar o menu da barra; a janela não pede permissão.
+  9. **Segurança:** a CSP não é afrouxada. Nada de `dangerouslySetInnerHTML`, `eval`, recurso remoto (fonte, imagem, CDN), telemetria, `localStorage` ou log com conteúdo da conversa. Título, transcrição e notas hostis aparecem como texto. A WebView só navega dentro da interface: qualquer outro endereço, janela nova ou arquivo arrastado é recusado, com teste da regra. Dados falsos e servidor de desenvolvimento não entram no build nem na configuração de produção.
+  10. **Uso:** tudo por teclado, com foco visível, nomes acessíveis, contraste AA, tema claro e escuro do sistema e movimento reduzido respeitado. Janela legível de 800 px de largura para cima. Sóbria e nativa, sem enfeite. Textos curtos, em pt-BR, sem nomes internos do código.
+  11. **Erros:** cada `code` do Rust tem texto próprio; um código desconhecido e um erro que chega como string têm texto genérico. Nenhum caminho absoluto na tela.
+  12. **Testes** (`vitest`, ambiente Node): a lógica fica em módulos puros, com IPC e relógio injetados: ordem das respostas da busca, máquina de salvamento das notas (inclusive conflito e troca de sessão), segmento ativo, junção dos finais ao vivo, estado da gravação, textos de erro. Os componentes principais são renderizados com `react-dom/server`.
+  13. **Imagens:** com dados falsos, só em desenvolvimento, capturar as telas principais (lista e detalhe, busca, conflito, vazio, gravando; claro e escuro; 800 e 1120 px) com um navegador já instalado em modo *headless* e perfil temporário. Olhar as imagens, corrigir o que estiver ruim e informar os caminhos. Sem navegador disponível, dizer isso no relatório; não instalar nada.
+  14. **Checagens:** receitas `lint-ui` (tipos), `test-ui` e `build-ui` no `justfile`. O `frontendDist` passa a ser o build (`../ui/dist`), e as receitas do app e o CI geram esse build antes de compilar o Rust, com `npm ci`. Verdes: essas três, `just lint-desktop`, `just test-desktop`, `./scripts/verify-boundaries.sh`, `cargo fmt --all --check`. Informar o tamanho do build.
+- **⚠️ Proibido executar o app** ou abrir janelas na tela do mantenedor.
+- **Fora do escopo:** resumo por LLM, calendário, exportação, editar transcrição ou título, apagar sessão, preferências, bundle (T51).
+- **Revisor independente:** sim (perda de notas e segurança da WebView).
+
+### T50: Legenda ao vivo no HUD · Marco 1 (app)
+
+- **Status:** ⏳ hardware, no aceite da T51 (nada visto numa tela real) · commits `384af2e`, `7f95f43` · **Lote 12** · **Depende de:** T44, T47, T48 (integradas). Revisor independente em 1 rodada: 1 importante (uma frase vencida podia ficar na tela), corrigido com um defeito vizinho achado pelo autor; as correções foram provadas por mutação e lidas pelo orquestrador, sem nova rodada do revisor.
+- **Escolhas que o mantenedor pode mudar:** frases prontas somem 8 s depois da última do canal; avisos, 12 s; painel fixo de 680×160 pt no centro da parte de baixo do monitor principal; frase nova abaixo da anterior; VoiceOver não lê a legenda (para não expô-la a outros apps); fechar a janela principal não a esconde.
+- **Limites:** com os dois lados falando juntos, o segundo aparece com atraso (um reconhecedor por processo). Se o `AudioAnalysisDisabled` se perder num `Lagged`, o painel segue dizendo "Ouvindo…". Avisos do Core trazem nomes internos ("transcrição (SystemAudio)"): cosmético, corrigir no Core.
+- **Ver sem abrir o app:** `KAGE_HUD_PNG_DIR=<pasta> swift test --package-path native/macos-bridge` grava as imagens.
+- **Roteiro para juntar ao aceite da T51:**
+  1. Iniciar uma gravação: a legenda não aparece sozinha. "Mostrar legenda": aparece embaixo, no centro.
+  2. Digitar num editor em tela cheia com ela visível: fica por cima, a digitação não para e os cliques passam.
+  3. Falar uma frase longa: cresce em itálico, rola para cima, fica reta ao terminar e some cerca de 8 s depois.
+  4. Tocar um vídeo com fala: aparece em "Reunião". Falar por cima e anotar o atraso do segundo canal.
+  5. Pausar o vídeo por mais de 10 s: anotar se surge "Nenhum som da reunião"; voltar a tocar: o aviso some.
+  6. `⌘⇧H` durante uma fala: some e não volta. Esperar 15 s e mostrar pelo menu: não pode piscar o texto antigo.
+  7. Parar a gravação com ela aberta: o texto some. Iniciar outra: nada da anterior aparece.
+  8. Compartilhar a tela no Zoom, no Meet e no Teams: some em até 2 s, "Mostrar legenda" é recusado com aviso e ela não volta sozinha.
+  9. Abrir a janela e a legenda, fechar só a janela e compartilhar a tela: a legenda ainda some.
+  10. Gravar sem permissão de fala: o painel diz que grava só o áudio.
+- **Área:** `native/macos-bridge/Sources/KageMacStealth/`, `native/macos-bridge/include/kage_mac_stealth.h`, `native/macos-bridge/Tests/KageMacStealth*/`, `apps/desktop/src-tauri/**` e `apps/desktop/README.md`.
+- **Exceções:** nenhuma. `crates/**`, `scripts/**`, entitlements, os `Cargo.lock` e o `Package.swift` não mudam; **sem dependência nova**. Se o Core não entregar algo necessário, parar e relatar.
+- **Ler:** `plano-app.md` ("O que o lote 11 deixou"); fichas T47 e T48; `kage_mac_stealth.h`, `HudPanel.swift`, `StealthWindow.swift`; no app, `desktop.rs`, `windows.rs`, `stealth.rs`, `menu.rs`, `events.rs`; no core, `CoreEvent` e o `Relay` de `session_actor.rs` (quando os parciais saem e quando são apagados).
+- **Critérios de aceite:**
+  1. **Conteúdo:** uma faixa por canal ("Você" e "Reunião"), com o parcial mais novo; o final substitui o parcial do canal e fica visível por alguns segundos, para dar tempo de ler. `TranscriptPartial` vazio apaga só aquele canal. Parcial e final são distinguíveis sem depender só de cor. Só entra texto da sessão atual.
+  2. **Aviso:** `AudioSilenceWarning`, `SessionWarning`, `AudioAnalysisDisabled` e `SessionFailed` aparecem numa linha própria, curta, sem caminhos, e não apagam a legenda. O de silêncio some quando o canal volta a ter fala. Se a sessão grava só áudio, o HUD diz isso em vez de ficar vazio.
+  3. **Fim da sessão:** o texto é apagado do painel e da memória da legenda. Nada da conversa vai para log, erro, título de janela ou acessibilidade de outro app além do que o AppKit exige.
+  4. **Mostrar é sempre um ato do usuário:** item do menu "Mostrar legenda"/"Esconder legenda". O HUD não aparece sozinho ao iniciar uma gravação, nem volta sozinho depois de `⌘⇧H`, de um compartilhamento ou da sessão seguinte. Sem atalho novo.
+  5. **Porteiro:** o HUD passa pelas mesmas regras da janela principal (`WindowGuard`): observador ligado antes, `share_state` consultado, recusa com aviso no menu. O observador só desliga sem **nenhuma** das duas visíveis, e esconder uma não o desliga com a outra na tela. Falha ao esconder mantém a contagem e a vigilância.
+  6. **Texto nunca mostra o painel:** atualizar o conteúdo com o HUD escondido não o traz de volta, inclusive numa corrida com o "esconder tudo".
+  7. **Não atrapalha:** não rouba foco nem cliques, aparece sobre tela cheia, não pula de lugar nem muda de tamanho a cada palavra. Texto longo mostra o **fim** da frase, em no máximo 2 linhas por canal. Legível sobre fundo claro e escuro. Aceita acentos, emoji e escrita da direita para a esquerda; texto hostil (controle, enorme, sem espaços) não trava nem deforma.
+  8. **Custo:** atualizações agrupadas (no máximo cerca de 10 por segundo), sem fila crescente na thread principal; com o HUD escondido, nenhum trabalho de desenho. Uma legenda lenta nunca atrasa a gravação nem o repasse de eventos para a interface. Depois de `Lagged`, a legenda se corrige.
+  9. **C-ABI:** função nova documentada no header, com UTF-8 e tamanho explícitos; ponteiro nulo e UTF-8 inválido devolvem erro ou são tratados sem derrubar o app; o texto é copiado antes de retornar. Threads: o contrato atual do header.
+  10. **Testes:** a regra da legenda (eventos + tempo → o que mostrar) é uma função pura no Rust, com relógio injetado. No Swift, o layout é testado **sem pôr janela na tela**. Um teste ou ferramenta de teste desenha a vista fora da tela em PNG, num diretório dado por variável de ambiente: gerar imagens de parcial, final, texto longo, aviso e só áudio, sobre fundo claro e escuro, e informar os caminhos.
+  11. **Checagens:** `just lint-desktop`, `just test-desktop`, `swift build` sem avisos novos, `swift test` (também com a tela apagada), `./scripts/verify-boundaries.sh`, `cargo fmt --all --check`.
+- **⚠️ Proibido executar o app** ou pôr janelas na tela do mantenedor.
+- **Fora do escopo:** janela principal (T49), arrastar ou redimensionar o HUD, escolha de fonte ou monitor, tradução, histórico rolável, guardar a preferência entre aberturas.
+- **Revisor independente:** sim (privacidade: o que pode aparecer num compartilhamento).
+
+### Lote 11 (aprovado pelo mantenedor em 2026-12-29, começando pela T52): a casca
+
+**Ordem:** T52 primeiro; depois T47 e T48 ([`plano-app.md`](plano-app.md)). As dependências do Tauri foram aprovadas em 2026-12-29. Base: `miyake-san/onda2-lote11`, âncora `onda2-lote11-base`.
+
+**Lote 11 integrado em 2026-12-29** (T52, T48, T47). Checagens na branch: fmt, testes do workspace (0 falhas), clippy, clippy `macos-live`, fronteira, `swift test` (27) e, no app, 70 testes, clippy e fmt. CI verde no GitHub em 2026-12-30, Linux e macOS (a 1ª tentativa no macOS caiu por falta de runner).
+
+### T52: Recuperação com outro processo ativo · Marco 1 (app)
+
+- **Status:** ✅ concluída · commits `34e4f4a`, `4c172c0` · **Lote 11** · **Depende de:** nada. Revisor independente em 2 rodadas: a 1ª achou 2 importantes (teste de disputa intermitente; cancelar a finalização soltava a trava com a conversão rodando), corrigidos e re-revisados.
+- **Contrato que ficou:** `SessionStore::hold_session` é chamado **antes** de `create_session` e largado depois do fim. Nunca chame `replace_transcript` com o lease da mesma sessão na mão. Cancelar `finalize_session` ou `recover_on_startup` é seguro: a sessão segue em uso até a conversão acabar, e a recuperação seguinte a fecha como `recovered`, sem agendar o resumo.
+- **Pendências (nenhuma impede o uso):**
+  - `ensure_flac` ainda pode apagar a última cópia do áudio com duas conversões **sem trava**, um FLAC antigo ruim e uma janela entre duas chamadas de sistema (só reproduzido com pausa artificial; a janela já existia). Correção: renomear o FLAC ruim em vez de apagar.
+  - Um FLAC reprovado passa por bom, sem aviso, se o WAV for apagado por fora durante a verificação.
+  - O `Drop` da trava pode tirar do registro a entrada de outro dono se o arquivo de trava for apagado à mão; comparar os ponteiros.
+  - `update_summary` ainda usa transação comum e pode dar "database is locked".
+  - Num volume sem suporte a trava, a gravação segue, mas a recuperação lista todas as sessões como falhas.
+  - Não compilado para Windows nem Linux; não testado com o worker real do Whisper.
+- **Problema:** a recuperação só reconhece uma sessão viva pelo `.part` recente. Uma sessão de outro processo sem `.part` (transcrição final, conversão para FLAC, `transcribe`) é fechada como `recovered`. Além disso, `recover_session` apaga os temporários da pasta **antes** de ler o `metadata.json`: some o `.audio.flac.tmp.*` de uma conversão em curso, ou o temporário de um `metadata.json`, `notes.md` ou `summary.md` que outro processo está gravando.
+- **Área:** `crates/core/kage-core-storage/src/`; na `kage-core-cli`, `recording.rs`, `session_actor.rs`, `transcription.rs` e o `doctor` do `main.rs`, só para segurar e soltar a trava, mostrar as sessões em uso e corrigir as mensagens que mandam rodar o `doctor`.
+- **Exceções:** nenhuma. Sem dependência nova (`File::try_lock` da std, como em `bookmarks.rs`), sem migração do SQLite, sem mudar o `kage-core-bus`.
+- **Ler:** `session_store.rs` (`create_session`, `finalize_inner`, `recover_session`, `replace_transcript_inner`, `clean_temp_files`), `reconcile.rs`, `bookmarks.rs` (a trava que já existe), `atomic.rs`, `recording.rs`, `session_actor.rs` (`finish`, `rescue`), `transcription.rs`.
+- **Critérios de aceite:**
+  1. Quem grava ou transcreve segura uma trava de "sessão em uso" desde antes de a sessão ficar visível para a recuperação até a finalização terminar. O sistema a solta se o processo morrer.
+  2. A recuperação não altera, não finaliza e não limpa uma sessão travada por outro, e a informa num campo novo do relatório (`#[serde(default)]`); o `doctor` a mostra. Enquanto trata uma sessão, a própria recuperação segura a trava: duas recuperações, ou uma recuperação e uma retranscrição, não se atropelam.
+  3. **A trava também é solta sem o processo morrer.** O app fica aberto depois de uma falha (`AudioIncomplete`, erro ao iniciar, erro no meio do `transcribe`, ator largado) e precisa recuperar a sessão no mesmo processo, com o mesmo store. Nenhum caminho de erro pode deixá-la presa até o app fechar. Enquanto a ingestão ainda escreve no `.part`, a proteção por data recente continua valendo.
+  4. Uma pasta ainda sem `metadata.json` (sessão sendo criada) e os temporários recentes de notas, resumo e metadados gravados por outro processo não são apagados. Temporários órfãos continuam sendo limpos.
+  5. **A trava nunca impede nem atrasa uma gravação.** Se ela não puder ser criada, a gravação segue. A recuperação, na dúvida, não mexe na sessão e a informa.
+  6. Arquivos de trava não se acumulam sem limite, ou o relatório justifica o custo. Se forem apagados, um teste prova que dois donos nunca seguram a trava ao mesmo tempo.
+  7. Os workers filhos (Whisper) não herdam a trava.
+  8. Testes com **dois processos de verdade**: sessão viva sem `.part`, conversão para FLAC em curso, processo morto com `SIGKILL` (recuperada logo depois) e recuperações simultâneas. Os testes atuais de recuperação continuam passando sem afrouxar o que verificam.
+- **Fora do escopo:** `metadata.json` ilegível, pasta de ano ou mês ilegível, código de saída do `doctor`, edição externa com data antiga, Tauri.
+- **Revisor independente:** sim (armazenamento).
+
+### T48: `KageMacStealth`, a parte nativa do app · Marco 1 (app)
+
+- **Status:** ⏳ hardware, junto com o app (lógica testada, nada visto numa tela real) · commit `e582e0c` · **Lote 11** · **Depende de:** nada. A T47 consome a C-ABI; a T50 preenche a legenda. Diff lido pelo orquestrador, sem revisor independente (não mexe em áudio nem armazenamento).
+- **Limites da detecção de compartilhamento:** os sinais (processo `CptHost` do Zoom, barra do Chromium, moldura do Teams, `screencaptureui`) vêm de conhecimento geral, **não de compartilhamentos reais observados**; o do Teams é o mais incerto. Não reconhece Safari, Firefox, OBS, Slack, Discord, AirPlay nem o Compartilhamento de Tela do macOS. Reage em até ~1,1 s. O ajuste fica só em `ScreenShareRule.swift`.
+- **CI:** o `swift test` entrou no CI e no `justfile` com a T47. Um teste exigia monitor aceso e falhava com a tela apagada (corrigido em `e260e46`).
+- **Roteiro para juntar ao aceite da T51:**
+  1. Com a janela principal e o HUD abertos, usar o atalho de esconder: tudo some, o ícone da barra fica, e nada volta em 30 s gravando.
+  2. Com outro app em tela cheia, mostrar o HUD enquanto digita num editor: ele aparece por cima e a digitação não para.
+  3. Minimizar a janela principal e usar o atalho: a miniatura some do Dock.
+  4. Com o HUD visível, compartilhar a tela inteira no Zoom, no Teams e no Meet pelo Chrome, um de cada vez: o HUD some em até 2 s. Anotar qual falhou.
+  5. Em chamada no Zoom e no Teams, **sem** compartilhar: o HUD continua visível.
+  6. Abrir o Cmd+Shift+5 e cancelar: o HUD some; anotar quanto demora para o estado voltar.
+- **Área:** `native/macos-bridge/Sources/KageMacStealth/`, `native/macos-bridge/include/kage_mac_stealth.h` (novo) e `native/macos-bridge/Package.swift` (só o alvo `KageMacStealth` e, se couber, um alvo de teste dele).
+- **Exceções:** nenhuma. `KageMacFFI`, `KageMacAudio` e `KageMacSpeech` não mudam; sem dependência externa.
+- **Decidido:** HUD como `NSPanel` nativo em Swift (2026-12-28). O ícone da barra de menus fica todo no Rust/Tauri (auditoria §3.1): sem `NSStatusItem` aqui.
+- **Ler:** RFC 01 §3.4.1 e §4 (`KageMacStealth.h`); os achados sobre `NSPanel`, tray e `ScreenShareWatcher` em `validation-and-improvements.md` §3.1; como `KageMacAudio` expõe a C-ABI (`@_cdecl`, callbacks com contexto, códigos de erro).
+- **Critérios de aceite:**
+  1. **C-ABI com header próprio**, documentada: proteger uma janela dada pelo Tauri (`sharingType = .none` e comportamento de coleção); esconder tudo; criar, mostrar, esconder e destruir o HUD; ligar e desligar o observador de compartilhamento; consultar o estado atual dele. Códigos de erro claros; ponteiro nulo não derruba o app.
+  2. **Threads:** cada função pode ser chamada de qualquer thread e faz o trabalho de AppKit na principal, sem deadlock quando já está nela. "Esconder tudo" chamado da principal já voltou com as janelas escondidas.
+  3. **Esconder tudo** cobre todas as janelas do app, inclusive o HUD e janelas auxiliares, e nenhuma volta sozinha (nem por uma atualização do HUD). Não derruba o ícone da barra de menus.
+  4. **HUD:** `NSPanel` com `.nonactivatingPanel`, que nunca vira janela principal nem de teclado, não ativa o app, aparece sobre telas cheias e em todos os espaços, com `sharingType = .none`. Nasce escondido. O conteúdo é uma área vazia que a T50 preenche.
+  5. **Observador de compartilhamento:** só metadados públicos (`CGWindowListCopyWindowInfo` sem ler `kCGWindowName`; processos ativos), sem pedir permissão de Gravação de Tela. Avisa por callback só na mudança de estado; quem decide esconder é o Rust. Intervalo e custo de CPU no relatório. Depois de desligar, nenhum callback chega, e o contexto pode ser liberado.
+  6. A regra de detecção é uma função pura sobre a lista de janelas e processos, testada com casos de exemplo (Zoom, Teams, Chrome, captura do sistema, nenhum), incluindo falsos positivos óbvios: ter o Zoom aberto não é compartilhar.
+  7. `swift build --package-path native/macos-bridge` sem avisos novos, e `./scripts/verify-boundaries.sh` verde. Testes sem abrir janela na tela do mantenedor nem pedir permissão.
+  8. O relatório traz um roteiro curto de hardware para juntar ao aceite da T51 e diz o que só o app real prova.
+- **Fora do escopo:** `apps/desktop`, `build.rs`, atalhos, tray, texto da legenda (T50), Windows e Linux.
+
+### T47: Casca Tauri do app · Marco 1 (app)
+
+- **Status:** ⏳ hardware, no aceite da T51 (o app **nunca foi aberto**; a ligação com o Tauri só compila e passa no clippy) · commits `823c65b`, `e7bd8b5`, `e260e46` · **Lote 11** · **Depende de:** T44, T45, T46, T48, T52 (todas integradas). Revisor independente em 2 rodadas: a 1ª achou 2 importantes (reabrir em menos de 30 s após uma queda deixava a sessão presa em `recording`; `SIGTERM` do instalador cortava a gravação), corrigidos e re-revisados. O `e260e46` fecha um menor da 2ª e foi conferido só pelo orquestrador.
+- **Contrato para a T49:** em [`plano-app.md`](plano-app.md) ("O que o lote 11 deixou").
+- **Decisões tomadas:** sem permissão de fala, grava só o áudio, com aviso (o pedido sai pelo menu); menu padrão do Tauri trocado, porque o "Quit" dele pula a saída segura; atalhos no texto do menu, não como aceleradores; evento extra `kage://core-events-lost`; `NSCalendarsFullAccessUsageDescription` fora do `Info.plist` até haver calendário; feature `protocol-asset` do `tauri`, exigida pelo `assetProtocol`.
+- **Pendências (nenhuma impede o uso):**
+  - **Decisão do mantenedor:** `⌘⇧R` enquanto a gravação anterior é salva só avisa no menu; a alternativa é guardar o pedido e iniciar quando ficar livre.
+  - Logout, desligar e "quit" por Apple Event: o Tauri 2.13 não deixa segurar a saída; o app espera bloqueando a thread principal, e o macOS pode matá-lo antes. "Forçar encerrar" não espera. A gravação é recuperada ao abrir.
+  - Suspeita: `SIGTERM` com o menu aberto pode adiar o fim do processo até o menu fechar (a gravação já estaria fechada).
+  - Suspeita: o macOS pode aceitar um atalho já usado por outro app, sem erro; aí o aviso não aparece.
+  - Sem teste que pegue: ligar o tratador de `SIGTERM` no `main.rs`, pedir recuperação após `SessionFailed`, esconder ao compartilhar e avisar do atalho ignorado (mutações passaram). Vão no roteiro abaixo.
+  - Um erro da própria recuperação só avisa, sem nova tentativa. Sem instância única: duas cópias abertas disputam atalhos.
+- **Roteiro para juntar ao aceite da T51** (app assinado):
+  1. Abrir: só o ícone na barra, nada no Dock nem no Cmd+Tab. O menu mostra "Pronto".
+  2. Escolher "Permitir reconhecimento de fala…" e aceitar; o item some.
+  3. `⌘⇧R`: aceitar microfone e áudio do sistema. O ícone não muda; o menu, mesmo aberto, passa a mostrar "Gravando desde…".
+  4. `⌘⇧M` e depois `⌘⇧R`: conferir áudio, transcrição e marcador na pasta da sessão.
+  5. `⌘⇧R` duas vezes bem rápido: nenhuma gravação sobra. Apertar enquanto uma gravação longa é salva: o aviso aparece no menu e some na próxima gravação.
+  6. Abrir a janela e apertar `⌘⇧H` gravando: ela some e a gravação segue. Uma captura de tela com a janela aberta não a mostra.
+  7. Compartilhar a tela no Zoom, no Meet e no Teams: a janela some, não abre pelo menu e não volta sozinha.
+  8. Gravando, "Sair"; em outra gravação, `⌘Q`: o app espera e a sessão fica concluída.
+  9. Gravando, rodar o instalador, uma vez com o menu aberto: o app fecha a gravação e sai. Acima de 10 s, o instalador desiste sem trocar nada.
+  10. Gravando, forçar o encerramento e reabrir em menos de 30 s: em cerca de 35 s a sessão aparece recuperada, sem reabrir.
+  11. Gravando, encerrar a sessão do macOS: anotar se ele esperou; reabrir e conferir.
+  12. Ocupar `⌘⇧M` com outro app, abrir o KageKoe e anotar se o aviso aparece.
+- **Dependências aprovadas pelo mantenedor (2026-12-29), versões exatas:** `tauri = "=2.13.1"` (feature `tray-icon`), `tauri-build = "=2.8.1"`, `tauri-plugin-global-shortcut = "=2.4.1"`. As crates que o workspace já usa podem entrar no app na mesma versão do `Cargo.lock` da raiz. Qualquer outra dependência nova: parar e perguntar.
+- **Área:** `apps/desktop/src-tauri/**` (com um `Cargo.lock` próprio, versionado), `apps/desktop/ui/` (só uma página estática provisória, sem npm), `apps/desktop/README.md`, `justfile` (só receitas de checagem) e o job macOS de `.github/workflows/ci.yml`.
+- **Exceções:** nenhuma. `crates/**`, `native/**`, `scripts/**`, `entitlements*.plist` e o `Cargo.toml` da raiz não mudam: o app **continua fora do workspace**, para o CI do Linux não exigir WebKitGTK. Se faltar algo no core, parar e relatar.
+- **Ler:** `plano-app.md` ("O que o lote 10 deixou para os próximos", T47); a documentação no topo de `session_actor.rs`; `live_session.rs`, `config.rs`, `logging.rs`; `SessionStore` e `reconcile.rs`; `kage_mac_stealth.h`; o `build.rs` de `kage-core-audio` (como compila e liga a ponte); RFC 01 §3.4.1; RFC 07 §2.4; RFC 06 §4.4, §4.5 e §4.7 com as correções de `validation-and-improvements.md` §3.1 e §3.6, que prevalecem sobre as RFCs.
+- **Critérios de aceite:**
+  1. **Abrir:** `Accessory`, sem janela visível, só o ícone na barra de menus. Abre o store, roda `recover_on_startup`, depois inicia o ator com `mac_session_planner`. Guarda o `CommandBus` e o `SessionHandle` até sair. Falha ao abrir o store ou na recuperação não fecha o app em silêncio: aparece no menu e no log. Uma recuperação demorada não congela a barra de menus.
+  2. **Gravar:** `Cmd+Shift+R` e o item do menu iniciam ou param conforme `SessionState`. Apertar várias vezes seguidas não abre duas sessões nem perde o pedido de parar. "Livre" é `Idle`, não `SessionCompleted`.
+  3. **Esconder:** `Cmd+Shift+H` chama `kage_stealth_hide_all` direto, sem depender do ator, do store ou da interface, e a gravação continua. Nada reaparece sozinho.
+  4. **Marcar:** `Cmd+Shift+M` grava um marcador no instante atual da sessão; sem sessão, não faz nada.
+  5. Um atalho já ocupado por outro app não impede abrir nem os demais atalhos: vira aviso no menu.
+  6. **Discrição:** o ícone é monocromático e **igual** gravando ou não; o estado só aparece dentro do menu. Nenhuma notificação do sistema.
+  7. **Janela:** protegida com `kage_stealth_protect_window`; fechar só esconde. Ao mostrar: observador ligado antes, `share_state` consultado, e não mostra se houver compartilhamento provável. O callback esconde tudo. Observador desligado sem janelas visíveis. O HUD é criado escondido; a T50 o preenche e decide quando mostrá-lo.
+  8. **Sair** (menu, `Cmd+Q`, fim de sessão do macOS que o Tauri entregar): segura a saída, espera `shutdown()` com prazo acima de 40 s sem travar a thread principal, e só então encerra. Pedir de novo não corta a espera. O relatório diz quais caminhos de saída (logout, `SIGTERM`) não passam por aí.
+  9. **Permissões:** `get_runtime_permissions_status` só **consulta** microfone e fala, sem abrir pedido; o áudio do sistema aparece como "não consultável" se não houver API pública. O pedido de fala acontece por ação explícita do usuário, fora do início da gravação. O menu avisa o que falta.
+  10. **Comandos:** `start_recording`, `stop_recording`, `add_session_bookmark`, `list_sessions`, `get_session_detail`, `search_sessions`, `save_manual_notes`, `panic_hide`, `get_session_state` e o de permissões. Erros tipados e serializáveis, sem caminho absoluto nem conteúdo no log. `save_manual_notes` exige o `expected_sha256` (vazio = "não havia notas"): a interface não consegue sobrescrever sem conferir. Limites de tamanho e quantidade nas entradas.
+  11. **Eventos:** `kage://core-event` repassa os `CoreEvent`; um assinante atrasado (`Lagged`) avisa a interface para reler, sem derrubar o repasse. `kage://session-state` leva o `SessionState`.
+  12. **Segurança:** CSP com `media-src` e `connect-src` só para o IPC (sem `127.0.0.1:*`, que nada usa ainda), `object-src 'none'`, `base-uri 'self'`. `assetProtocol` limitado aos áudios das sessões: o escopo é o caminho que o store devolveu, liberado em tempo de execução, nunca `**` nem a pasta pessoal. Capabilities sem permissões de atalho nem de proteção de conteúdo para a WebView, e só os comandos usados. `Info.plist` com `NSSupportsAutomaticTermination` e `NSSupportsSuddenTermination` em `false`; sem chaves de permissão que o app não usa.
+  13. **Testes** da lógica (decisão dos atalhos, saída com prazo, porteiro da janela, conversão de erros e eventos, validação das entradas) sem abrir janela, com store temporário e o backend mock. Nada grava em `~/Meetings`.
+  14. **Checagens:** com `--manifest-path apps/desktop/src-tauri/Cargo.toml`: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings` e `cargo fmt --check`, todas com `--locked` onde couber; mais a suíte do workspace. O `justfile` ganha as receitas do app e o `swift test`; o job macOS do CI ganha `swift test` e o clippy e os testes do app. O relatório traz o tamanho do que o CI passa a compilar.
+- **⚠️ Proibido executar o app** (`cargo run`, `cargo tauri`, abrir o binário): ele pede permissões, registra atalhos globais e abre `~/Meetings`. Quem abre é o mantenedor.
+- **Fora do escopo:** interface em React (T49), texto da legenda (T50), bundle, assinatura e `externalBin` (T51), modelos, calendário, resumo, instância única, Windows e Linux.
+- **Revisor independente:** sim (ciclo de vida da gravação e segurança da ponte IPC).
+
 ### Lote 10 (aprovado pelo mantenedor em 2026-12-28): base do app
 
 Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T45 e T46 em paralelo; 10b = T44, que usa o marcador da T45 e a configuração da T46. O plano previa as quatro juntas; a T44 teria de inventar os dois contratos.
@@ -488,24 +730,13 @@ Primeiro lote do [`plano-app.md`](plano-app.md). **Dois sublotes:** 10a = T43, T
 **Correção extra no armazenamento** (`bf3e426`, `afc506d`), saída da revisão da T45: a recuperação leva ao índice o que só chegou ao disco, sem apagar frases que só existem no índice; uma sessão com erro não impede as outras (`RecoveryReport::failed_sessions`); salvar notas ou resumo não recria uma pasta apagada. A correção final (`afc506d`) foi conferida pelo orquestrador, sem nova rodada do revisor.
 
 **Pendências do lote 10:**
-- **Recuperação com outro processo ativo: T52** (abaixo), antes de o app chamar `recover_on_startup`.
+- **Recuperação com outro processo ativo: T52** (lote 11), antes de o app chamar `recover_on_startup`.
 - **Recuperação:** `metadata.json` ilegível é ignorado em silêncio; uma pasta de ano ou mês ilegível ainda derruba a recuperação inteira; o `doctor` sai com 0 mesmo listando falhas. Uma edição externa com o mesmo tamanho e data antiga não chega à busca (o detalhe lê o disco).
 - **Notas, resumo e marcadores** são recusados se a pasta do ano ou do mês for um link para outro disco (limite aceito). Resta uma janela curta entre conferir o SHA e gravar as notas.
 - **Ator:** iniciar e parar o Core Audio não têm prazo; uma ingestão que termina sem erro antes do `stop` não é tratada como falha; `live_session.rs` e o caminho de falha do `record` não rodaram em hardware.
 - **Textos da CLI:** `record.rs` (2º Ctrl+C) e `transcription.rs` mandam rodar o `doctor` sem avisar para esperar outra gravação terminar.
 - **Configuração:** um `OnceLock` no `main.rs` guarda o VAD do Whisper; o `language_hint` da sessão vence o `config.toml` nos dois canais.
 - **Teste intermitente do lote 9:** há uma causa provável, mas ninguém reproduziu a falha.
-
-### T52: Recuperação com outro processo ativo · Marco 1 (app)
-
-- **Status:** ⬜ proposta, primeira do lote 11 · **Depende de:** nada. **Bloqueia:** a T47 chamar `recover_on_startup` ao abrir.
-- **Problema:** a recuperação só reconhece uma sessão viva pelo `.part` recente. Uma sessão de outro processo sem `.part` (transcrição final, conversão para FLAC, `transcribe`) é fechada como `recovered`, e o temporário `.audio.flac.tmp.*` dela pode ser apagado.
-- **Área:** `crates/core/kage-core-storage/src/`; na `kage-core-cli`, só o necessário para segurar a trava.
-- **Critérios de aceite:**
-  1. Quem grava ou transcreve segura uma trava de "sessão em uso" até a finalização; o sistema a solta se o processo morrer.
-  2. A recuperação não altera nem limpa uma sessão travada, e a informa no relatório. Sem a trava, recupera como hoje.
-  3. Testes com dois processos: sessão viva sem `.part`, conversão em curso e processo morto.
-- **Revisor independente:** sim (armazenamento).
 
 ### T43: Assinatura e instalação · Marco 1 (app)
 

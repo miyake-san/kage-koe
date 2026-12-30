@@ -9,6 +9,9 @@
 //!   - `bookmarks.json` (marcadores; criado no primeiro, `schema_version = 1`)
 //!   - `summary.md`, `exports/`
 //!
+//! Em `<workspace>/_system/session-locks/` fica um arquivo de trava por sessão em uso
+//! ([`SessionLease`]).
+//!
 //! Este crate é o **único** do workspace que fala SQLite diretamente (RFC 07 §1.2.1). Todas as
 //! escritas passam pelo ator escritor de [`Database`]; módulos externos recebem o handle injetado.
 //!
@@ -37,6 +40,7 @@ pub mod recovery;
 pub mod router_jobs;
 mod session_detail;
 mod session_files;
+mod session_lock;
 mod session_store;
 pub mod vault;
 
@@ -57,6 +61,7 @@ pub use paths::{
 pub use pipeline_jobs::{JobStatus, PipelineJob, PipelineJobQueue, SqlitePipelineJobQueue};
 pub use router_jobs::SqliteRouterJobQueue;
 pub use session_detail::{DetailWarning, SessionDetail, SessionNotes};
+pub use session_lock::SessionLease;
 pub use session_store::{
     AudioFileInfo, FailedSession, FinalAudioFormat, FinalizedSession, IndexStats, RecoveryReport,
     ReplacedTranscript, SearchHit, SessionMetadataFile, SessionStatus, SessionStore,

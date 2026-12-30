@@ -17,6 +17,7 @@ DerivedData/
 node_modules/
 dist/
 apps/desktop/ui/dist/
+apps/desktop/ui/dist-dev/
 apps/desktop/src-tauri/gen/
 apps/desktop/src-tauri/target/
 

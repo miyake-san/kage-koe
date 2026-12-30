@@ -78,6 +78,20 @@ kk_stop_processes() {
   done
 }
 
+# --- Cópia -------------------------------------------------------------------------------------
+
+# Copia o bundle $1 para $2 como administrador, no estado que o app exige da ONNX Runtime dele: do
+# root, sem escrita de mais ninguém e sem listas de acesso. Sem `-p`, cada arquivo já nasce de quem
+# copia. Com o `ditto`, nasceria do usuário, que poderia mantê-lo aberto para escrita depois do chown.
+kk_install_copy() {
+  local src="$1" dst="$2"
+  ! kk_exists "${dst}" || return 1
+  kk_as_admin cp -R -X "${src}" "${dst}" || return 1
+  kk_as_admin chown -R root:wheel "${dst}" || return 1
+  kk_as_admin chmod -RN "${dst}" || return 1
+  kk_as_admin chmod -R u+w,a+rX,go-w "${dst}"
+}
+
 # --- Troca -------------------------------------------------------------------------------------
 
 # $1: novo; $2: destino; $3: backup. Em caso de erro, o chamador usa kk_rollback_app.

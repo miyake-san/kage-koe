@@ -37,7 +37,14 @@ let package = Package(
         .target(
             name: "KageMacStealth",
             dependencies: ["KageMacFFI"],
-            linkerSettings: [.linkedFramework("AppKit")]
+            linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("CoreGraphics")]
+        ),
+        // Só para os testes: expõe `include/kage_mac_stealth.h` ao Swift, para que eles chamem a
+        // ponte pelo header de verdade.
+        .target(name: "KageMacStealthHeader", path: "Tests/KageMacStealthHeader"),
+        .testTarget(
+            name: "KageMacStealthTests",
+            dependencies: ["KageMacStealth", "KageMacStealthHeader"]
         ),
         .target(
             name: "KageMacCalendar",

@@ -17,7 +17,8 @@ use kage_core_cli::config::{self, CoreConfig, Overrides, VadPaths};
 use kage_core_cli::logging::{self, CommandLog, LogOptions};
 use kage_core_cli::transcription::{self, whisper::WhisperOptions, ChannelVads};
 use kage_core_storage::{
-    AppRuntimeDirs, OsBaseDirs, SessionStore, SqliteSessionStore, StorageError, WorkspacePaths,
+    AppRuntimeDirs, OsBaseDirs, RecoveryReport, SessionStore, SqliteSessionStore, StorageError,
+    WorkspacePaths,
 };
 
 pub mod models;
@@ -46,7 +47,8 @@ struct Cli {
 enum Command {
     /// Mostra modo de execução, caminhos resolvidos e estatísticas do índice.
     Status,
-    /// Executa a recuperação anti-crash (áudio `.part`, temporários órfãos, reindexação).
+    /// Executa a recuperação anti-crash (áudio `.part`, temporários órfãos, reindexação) e diz se a
+    /// ONNX Runtime do detector de fala carrega e de onde ela veio.
     Doctor,
     /// Lista as sessões mais recentes.
     Sessions {
@@ -182,8 +184,8 @@ pub struct TranscribeArgs {
     /// download <ID>`. Só com `--engine whisper`. Padrão: whisper-large-v3-turbo-q5_0.
     #[arg(long, value_name = "ID")]
     pub model: Option<String>,
-    /// Binário `kage-worker-stt`. Só com `--engine whisper`. Padrão: `KAGE_WORKER_STT`, senão o
-    /// `kage-worker-stt` ao lado do `kage-core`.
+    /// Binário `kage-worker-stt`. Só com `--engine whisper`. Padrão: `KAGE_WORKER_STT`, senão o que
+    /// está ao lado do `kage-core`. Não vale no KageKoe.app, que só usa o worker dele.
     #[arg(long, value_name = "CAMINHO")]
     pub worker: Option<PathBuf>,
     /// Título da sessão (nome da pasta e busca). Só para arquivo.
@@ -343,6 +345,67 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Saída legível do `doctor`.
+fn doctor_lines(report: &RecoveryReport) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Temporários órfãos removidos: {}",
+            report.temp_files_cleaned
+        ),
+        format!(
+            "Áudios .part reparados:       {}",
+            report.audio_headers_repaired
+        ),
+        format!(
+            "Sessões interrompidas fechadas: {}",
+            report.interrupted_sessions_recovered
+        ),
+        format!(
+            "Sessões reindexadas do disco: {}",
+            report.orphaned_sessions_reindexed
+        ),
+    ];
+    for p in &report.sessions_in_use {
+        lines.push(format!(
+            "  ⏺ em uso (gravando ou transcrevendo), não foi tocada: {}",
+            p.display()
+        ));
+    }
+    for p in &report.skipped_active_parts {
+        lines.push(format!(
+            "  ⏺ áudio gravado há pouco, não foi tocado (se nada está gravando, rode de novo em \
+             30 s): {}",
+            p.display()
+        ));
+    }
+    for p in &report.unrecoverable_parts {
+        lines.push(format!(
+            "  ⚠ não recuperável (mantido intacto): {}",
+            p.display()
+        ));
+    }
+    for f in &report.failed_sessions {
+        lines.push(format!(
+            "  ✗ sessão não recuperada: {} ({})",
+            f.session_dir.display(),
+            f.error
+        ));
+    }
+    lines
+}
+
+/// O detector de fala no `doctor`.
+#[cfg(all(target_os = "macos", feature = "macos-live"))]
+use kage_core_cli::live::vad_report;
+
+#[cfg(not(all(target_os = "macos", feature = "macos-live")))]
+fn vad_report(_: &CoreConfig) -> (Vec<String>, serde_json::Value) {
+    (
+        vec!["Detector de fala: energia (este build não inclui o Silero)".to_string()],
+        serde_json::json!({ "engine": "energy", "onnxruntime": null }),
+    )
+}
+
 async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
     let store = SqliteSessionStore::open(paths.clone())?;
 
@@ -418,37 +481,14 @@ async fn run(cli: Cli, paths: WorkspacePaths) -> Result<(), Box<dyn Error>> {
         }
         Command::Doctor => {
             let report = store.recover_on_startup().await?;
+            let (vad_lines, vad) = vad_report(&config::load(&paths, &Overrides::default()));
             if cli.json {
-                return print_json(&report);
+                let mut json = serde_json::to_value(&report).map_err(StorageError::from)?;
+                json["vad"] = vad;
+                return print_json(&json);
             }
-            println!(
-                "Temporários órfãos removidos: {}",
-                report.temp_files_cleaned
-            );
-            println!(
-                "Áudios .part reparados:       {}",
-                report.audio_headers_repaired
-            );
-            println!(
-                "Sessões interrompidas fechadas: {}",
-                report.interrupted_sessions_recovered
-            );
-            println!(
-                "Sessões reindexadas do disco: {}",
-                report.orphaned_sessions_reindexed
-            );
-            for p in &report.skipped_active_parts {
-                println!("  ⏺ ignorado (gravação ativa): {}", p.display());
-            }
-            for p in &report.unrecoverable_parts {
-                println!("  ⚠ não recuperável (mantido intacto): {}", p.display());
-            }
-            for f in &report.failed_sessions {
-                println!(
-                    "  ✗ sessão não recuperada: {} ({})",
-                    f.session_dir.display(),
-                    f.error
-                );
+            for line in doctor_lines(&report).iter().chain(&vad_lines) {
+                println!("{line}");
             }
         }
         Command::Sessions { limit, offset } => {
@@ -806,6 +846,21 @@ mod tests {
             Command::Transcribe { args, .. } => args,
             _ => unreachable!("subcomando transcribe"),
         }
+    }
+
+    #[test]
+    fn the_doctor_shows_the_sessions_in_use() {
+        let report = RecoveryReport {
+            sessions_in_use: vec![PathBuf::from("/w/recordings/ao-vivo")],
+            ..RecoveryReport::default()
+        };
+        let shown = |report: &RecoveryReport| {
+            doctor_lines(report)
+                .iter()
+                .any(|l| l.contains("em uso") && l.ends_with("/w/recordings/ao-vivo"))
+        };
+        assert!(shown(&report));
+        assert!(!shown(&RecoveryReport::default()));
     }
 
     #[test]
