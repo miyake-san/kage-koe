@@ -3,7 +3,7 @@
 > **Para que serve:** dizer o que já existe, o que falta e em que ordem fazer para ter o `KageKoe.app` instalado e em uso no macOS. Escrito em 2026-12-24 a partir da leitura do código, não só das RFCs.
 >
 > - **Canônico:** [RFC 07 §5, Marco 1](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Este plano recorta e ordena; o que ele adia está dito abaixo.
-> - **Status:** lotes 10 e 11 integrados em 2026-12-29 e lote 12 em 2026-12-30 (fichas em [`tarefas.md`](tarefas.md)); o lote 13 aguarda o "pode seguir" do mantenedor.
+> - **Status:** lotes 10 e 11 integrados em 2026-12-29 e lote 12 em 2026-12-30 (fichas em [`tarefas.md`](tarefas.md)); o lote 13 (T51) começou em 2026-12-30.
 
 ## 1. O que é a primeira versão
 
@@ -145,7 +145,7 @@ O app compila e tem testes, mas **nunca foi aberto**. Checagens: `just lint-desk
 
 ## 6. Riscos conhecidos
 
-- **Assinatura local e a ONNX Runtime (a verificar no início da T51).** Com Hardened Runtime, o macOS só carrega bibliotecas da Apple ou do mesmo Team ID, e um certificado *self-signed* não tem Team ID. A `libonnxruntime.dylib` pode ser recusada, mesmo assinada por nós. A RFC 06 §4.6 omite `disable-library-validation` sem tratar desse caso. Saídas: esse entitlement, ou o Silero num processo separado.
+- **Assinatura local e a ONNX Runtime (confirmado em 2026-12-30 com assinatura ad hoc).** Com Hardened Runtime e sem Team ID, o macOS recusa a `libonnxruntime.dylib`; com `disable-library-validation`, carrega. A T51 usa esse entitlement no app e no `kage-core`, que, de dentro do bundle, só carregam a biblioteca do próprio bundle. A alternativa, o Silero num processo separado, dispensaria a exceção e fica para depois, se fizer falta.
 - **`sharingType = .none` não basta no macOS 15 ou mais novo** (RFC 01 §3.4.1): apps que usam `ScreenCaptureKit` ignoram a marca. A proteção real é manter as janelas escondidas. O aceite testa isso, não a marca.
 - **Detecção de compartilhamento de tela é heurística** (nomes e camadas de janelas). Pode falhar com um app novo; `Cmd+Shift+H` é a garantia.
 - **Headset como microfone põe o fone em modo de chamada** (som mono e qualidade menor). É consequência da decisão de 2026-12-24.

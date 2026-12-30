@@ -475,7 +475,41 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
 - **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
 
+### Lote 13 (aprovado pelo mantenedor em 2026-12-30): empacotar e validar
+
+**Ordem:** só a T51. Base: `miyake-san/onda2-lote13`, âncora `onda2-lote13-base`. O aceite em hardware é do mantenedor, num roteiro único.
+
+### T51: Bundle completo · Marco 1 (app)
+
+- **Status:** 🔨 em andamento · **Lote 13** · **Depende de:** T43 a T50 (integradas).
+- **Medido pelo orquestrador em 2026-12-30** (programa mínimo, assinatura ad hoc, Hardened Runtime, macOS deste Mac): sem `com.apple.security.cs.disable-library-validation`, o `dlopen` da `libonnxruntime.dylib` é **recusado** ("different Team IDs"); com o entitlement, carrega. Com o certificado local espera-se o mesmo, porque ele também não tem Team ID (a confirmar no aceite).
+- **Decidido:**
+  - Usar esse entitlement no app e no `kage-core`, os dois que carregam o Silero, e em mais nenhum binário. Em troca, **quando roda de dentro do bundle, o processo só carrega a ONNX Runtime do próprio bundle**: `ORT_DYLIB_PATH`, `config.toml` e `_system/` são ignorados para a biblioteca, com aviso. Sem isso, qualquer programa do usuário poderia plantar uma biblioteca e herdar a permissão do microfone. Fora do bundle, nada muda.
+  - Montar o `.app` com um script do repositório, sem a CLI do Tauri (seria dependência nova). **Nenhuma dependência nova**; ligar a feature `custom-protocol` do `tauri` no build de produção é permitido e necessário (sem ela, o Tauri se considera em desenvolvimento).
+  - Nome final do executável no bundle: `KageKoe`.
+- **Área:** `scripts/build-macos.sh` (novo), `scripts/lib/`, `scripts/tests/`, `scripts/install-macos.sh` e `scripts/fetch-vad-assets.sh` (só o necessário), `justfile`, `apps/desktop/src-tauri/` (`Cargo.toml` só para a feature, `tauri.conf.json`, plists, `icons/`, e `src/` se a localização dos recursos exigir), `apps/desktop/README.md`; em `crates/core/kage-core-cli/`, a localização do Silero e do worker, o `doctor` e o `build.rs`; `.github/workflows/ci.yml` só para os testes dos scripts.
+- **Exceções:** o `Cargo.lock` do app só muda se a feature exigir, sem crate nova.
+- **Ler:** `plano-app.md` (T51 em "O que o lote 10 deixou" e "O que o lote 11 deixou"; riscos); fichas T43, T47 e T49; todos os `scripts/`; `config.rs`, `live.rs`, `locate_worker` em `transcription.rs`; `kage-core-vad/src/silero.rs`; os `build.rs` do app, da CLI, do áudio e da fala; RFC 06 §4.6; o código do `tauri` 2.13.1 e do `tauri-build` 2.8.1 sobre `custom-protocol` e `Info.plist`.
+- **Critérios de aceite:**
+  1. **`just build-macos`** parte de um checkout limpo e gera `apps/desktop/src-tauri/target/release/bundle/macos/KageKoe.app`: interface, app em release com `custom-protocol`, `kage-core` (`macos-live`), `kage` e `kage-worker-stt` (`whisper-metal`). Idempotente, `set -euo pipefail`; monta numa pasta temporária e só troca o resultado no fim. Falta de ferramenta (`cmake`, Swift, Node) ou de arquivo dá erro com a instrução exata.
+  2. **Conteúdo:** `Contents/MacOS/{KageKoe,kage-core,kage}`, `Contents/Helpers/kage-worker-stt`, `Contents/Frameworks/libonnxruntime.dylib`, `Contents/Resources` com o modelo Silero e o ícone `.icns`, `Info.plist` completo (o nosso mais identificador, versão, executável, ícone e versão mínima do macOS). As licenças da ONNX Runtime e do Silero acompanham, se estiverem disponíveis sem download; senão, relatar.
+  3. **Biblioteca e modelo:** vêm de um workspace já baixado pelo `fetch-vad-assets.sh`, com caminho configurável, e são conferidos por SHA-256 **fixado no repositório** antes de entrar no bundle (calcular dos arquivos em `~/kage-teste/_system`, já usados pelo mantenedor, e dizer isso no comentário). O build nunca baixa nada. Nenhum dos dois é versionado.
+  4. **Autossuficiente:** nenhum Mach-O do bundle aponta para `target/`, Homebrew ou a pasta do usuário (`otool -L` e rpaths), e todos são arm64 com versão mínima compatível com o macOS 14.2. Um teste do script confere isso e falha se mudar.
+  5. **Silero no bundle:** o app e o `kage-core` do bundle o encontram sem variável nem configuração, e a regra de "só a do bundle" vale. Testes cobrem dentro e fora do bundle, link simbólico, e uma tentativa de trocar a biblioteca por variável, `config.toml` e `_system/`. Falha ao carregar cai no VAD de energia, com aviso, sem impedir a gravação.
+  6. **Worker:** o `kage-core` do bundle acha o `kage-worker-stt` em `Contents/Helpers`, inclusive chamado pelo link `/usr/local/bin/kage-core`.
+  7. **Diagnóstico:** o `kage-core doctor` diz se a ONNX Runtime carrega e de onde veio, sem pedir permissão. É o que prova o entitlement depois de instalar.
+  8. **Assinatura:** o `install-macos.sh` assina tudo com o perfil certo (o do `kage-core` e o do app com o entitlement novo; worker, dylib e `kage` sem ele). O entitlement de calendário sai do app, que não usa calendário. Nada mais é afrouxado. O `kage` passa a ter `Info.plist` embutido, se for simples; senão, relatar.
+  9. **Prova sem o Keychain:** numa cópia temporária do bundle, assinatura **ad hoc** (`--sign -`) com os mesmos perfis e `--options runtime`; `codesign --verify --deep --strict` passa, e o `kage-core doctor` dessa cópia, com `KAGE_KOE_DATA_DIR` temporário, mostra a ONNX Runtime do bundle carregada. O mesmo sem o entitlement mostra a recusa e o VAD de energia. O worker responde ao protocolo com o motor de mentira.
+  10. **Produção de verdade:** provar que o executável do app foi compilado em modo de produção e embute o `ui/dist`, sem abri-lo.
+  11. **Instalação:** conferir por leitura e pelos testes com stubs que o instalador aceita este bundle, inclusive o executável `KageKoe`, a parada segura durante uma gravação e os links das CLIs.
+  12. **Checagens:** a suíte completa do DoD, `just test-scripts`, `shellcheck`, `plutil -lint`, `just lint-desktop`, `just test-desktop`, `./scripts/verify-boundaries.sh`. Informar tempo de build e tamanho do bundle, por parte.
+- **⚠️ Proibido:** abrir o app; rodar `install-macos.sh` ou `setup-macos-codesign.sh` de verdade; `sudo`; `security`; `codesign` com qualquer identidade que não seja `-`; escrever em `/Applications`, `/usr/local` ou `~/Meetings`; rodar `record`, `transcribe` com Apple Speech ou qualquer probe que peça permissão.
+- **Fora do escopo:** notarização, DMG, atualização automática, instância única, Windows, Linux, abrir ao iniciar a sessão.
+- **Revisor independente:** sim (assinatura, carga de biblioteca e mudança no core).
+
 ### Lote 12 (aprovado pelo mantenedor em 2026-12-30, começando pela T50): a interface
+
+**Lote 12 integrado em 2026-12-30** (T50, T49) e enviado ao GitHub na branch `miyake-san/onda2-lote12`, sem PR.
 
 **Ordem:** T50 primeiro, depois a T49 (dependências aprovadas em 2026-12-30). Base: `miyake-san/onda2-lote12`, âncora `onda2-lote12-base`.
 

@@ -10,7 +10,7 @@
 
 ## Estado atual (2026-12-30)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47 a T50 ⏳ hardware no aceite da T51. **Lote 12 integrado em 2026-12-30:** T50 (legenda ao vivo) e T49 (janela principal em React). **Falta só o lote 13 (T51: bundle, instalação e aceite)**, com pedido explícito do mantenedor. HUD decidido: **nativo em Swift**.
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47 a T50 ⏳ hardware no aceite da T51. **Lote 12 integrado em 2026-12-30:** T50 (legenda ao vivo) e T49 (janela principal em React). **Lote 13 aberto em 2026-12-30, a pedido do mantenedor: T51 (bundle, instalação e aceite), a última do app.** HUD decidido: **nativo em Swift**.
 - **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
   - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
@@ -95,7 +95,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | O lote 13 (T51) espera o pedido do mantenedor. |
+| T51 (bundle) | subagente em worktree, base `miyake-san/onda2-lote13` | 2026-12-30 | Último lote do app. A ONNX Runtime precisa de `disable-library-validation` (medido); ver a ficha. |
 
 **Branches do lote 12 mantidas** (worktrees já removidos; âncora `onda2-lote12-base`): `worktree-agent-ab7711ac1ae0ca2f9` (T50 `7a1876f`, `e68ee93`), `worktree-agent-abf8ffd44240cc3b4` (T49 `7c43353`, `7563652`, `647d157`).
 
