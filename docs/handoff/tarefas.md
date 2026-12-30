@@ -481,7 +481,15 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T51: Bundle completo · Marco 1 (app)
 
-- **Status:** 🔨 em andamento · **Lote 13** · **Depende de:** T43 a T50 (integradas).
+- **Status:** ⏳ instalação e aceite do mantenedor ([`como-testar.md` §2x](como-testar.md)) · commits `f53dc5f`, `4f7774e`, `abed4b2`, `6d5f2d2`, `72ae2c9` · **Lote 13** · **Depende de:** T43 a T50 (integradas). Revisor independente em 1 rodada, sem nada que impeça instalar ou gravar; os 5 menores foram corrigidos em `72ae2c9`, lidos pelo orquestrador, sem nova rodada.
+- **Regra final da biblioteca:** no build de bundle, a ONNX Runtime só carrega se ela e cada pasta até o `.app` forem do root, sem escrita alheia, sem ACL, sem link e no volume de `/Applications` (`library_trust.rs`). Aberta pelo inode conferido. **Sem exceção para assinatura ad hoc**: o bundle recém-montado usa o VAD de energia até ser instalado.
+- **Limite aceito enquanto o mantenedor não decidir outra coisa:** o `setup-macos-codesign.sh` libera a chave ao `codesign`; um programa do usuário pode assinar algo com a mesma identidade e herdar a permissão do microfone. Alternativa: pedir a senha da chave a cada instalação.
+- **Pendências (nenhuma impede o uso):**
+  - Licenças da ONNX Runtime e do Silero fora do bundle: obrigatórias antes de distribuir o app.
+  - O worker do Whisper não passa pela regra do root; o app não o usa.
+  - `fetch-vad-assets.sh` baixa o Silero do `master`: um download futuro pode divergir do SHA-256 fixado (o build explica).
+  - Sem ícone de 1024 px. O Whisper é compilado para o chip deste Mac.
+  - **Teste intermitente em `kage-core-storage`:** `recovery_leaves_corrupted_bookmarks_and_in_flight_writes_alone` falhou 1 vez em 2026-12-30 (0 temporários limpos em vez de 1) e passou em 60 repetições sozinho e 25 da suíte. Suspeita, não confirmada: um processo filho de outro teste segura a trava recém-solta por um instante. No app, o efeito seria só deixar o temporário para a próxima limpeza.
 - **Medido pelo orquestrador em 2026-12-30** (programa mínimo, assinatura ad hoc, Hardened Runtime, macOS deste Mac): sem `com.apple.security.cs.disable-library-validation`, o `dlopen` da `libonnxruntime.dylib` é **recusado** ("different Team IDs"); com o entitlement, carrega. Com o certificado local espera-se o mesmo, porque ele também não tem Team ID (a confirmar no aceite).
 - **Decidido:**
   - Usar esse entitlement no app e no `kage-core`, os dois que carregam o Silero, e em mais nenhum binário. Em troca, **quando roda de dentro do bundle, o processo só carrega a ONNX Runtime do próprio bundle**: `ORT_DYLIB_PATH`, `config.toml` e `_system/` são ignorados para a biblioteca, com aviso. Sem isso, qualquer programa do usuário poderia plantar uma biblioteca e herdar a permissão do microfone. Fora do bundle, nada muda.

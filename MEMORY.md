@@ -10,7 +10,7 @@
 
 ## Estado atual (2026-12-30)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47 a T50 ⏳ hardware no aceite da T51. **Lote 12 integrado em 2026-12-30:** T50 (legenda ao vivo) e T49 (janela principal em React). **Lote 13 aberto em 2026-12-30, a pedido do mantenedor: T51 (bundle, instalação e aceite), a última do app.** HUD decidido: **nativo em Swift**.
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47 a T50 ⏳ hardware no aceite da T51. **Lote 12 integrado em 2026-12-30:** T50 (legenda ao vivo) e T49 (janela principal em React). **Lote 13 integrado em 2026-12-30: T51 (bundle), a última do app. Falta o mantenedor instalar e fazer o aceite** ([`como-testar.md` §2x](docs/handoff/como-testar.md)). HUD decidido: **nativo em Swift**.
 - **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
   - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
@@ -95,7 +95,9 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T51 (bundle) | subagente em worktree, base `miyake-san/onda2-lote13` | 2026-12-30 | Último lote do app. A ONNX Runtime precisa de `disable-library-validation` (medido); ver a ficha. |
+| Aceite do app (§2x) | mantenedor | 2026-12-30 | Instalar, conferir o `doctor` e seguir as etapas. |
+
+**Branches do lote 13 mantidas** (worktree já removido; âncora `onda2-lote13-base`): `worktree-agent-acccc74074fdf72ce` (T51 `b553bf0`, `de2e9ae`, `3da924b`, `f5e45e8`, `f4d42fe`).
 
 **Branches do lote 12 mantidas** (worktrees já removidos; âncora `onda2-lote12-base`): `worktree-agent-ab7711ac1ae0ca2f9` (T50 `7a1876f`, `e68ee93`), `worktree-agent-abf8ffd44240cc3b4` (T49 `7c43353`, `7563652`, `647d157`).
 
@@ -149,11 +151,12 @@
   - **lote 8:** T38 ⏳ hardware (§2u: falta o `record` de 90 s). O `build.rs` (rpath do Swift) cobre bins e examples; o binário de **teste** do `macos-live` continua sem rpath;
   - **depois:** `kage summarize`, consumidor das filas, motor de workflows (RFC 08). Feitos no lote 8: `actions/cache` com Node 24 (confirma no CI após o push), `stream_notice` no CI Linux.
 - **Push / PR para `main`:** só com aprovação explícita.
-- **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa, pelo §2w; necessário só na T51.
+- **Codesign persistente** (`scripts/setup-macos-codesign.sh`): o mantenedor executa, na etapa 1 do §2x.
 
 ## Armadilhas que já pegaram agentes
 
 - **App desktop:** fora do workspace; `cargo test --workspace` não o cobre. Use `just lint-desktop` e `just test-desktop`. Agentes nunca abrem o app (pede permissões e abre `~/Meetings`). Ele só compila com `apps/desktop/ui/dist` gerado: as duas receitas o geram; antes de um `cargo` direto, rode `just build-ui`.
+- **Bundle:** `just build-macos` monta e `just test-bundle` prova sem instalar. Antes de instalado, ele usa o VAD de energia **de propósito** (a ONNX Runtime precisa ser do root). O `CS_ADHOC` não aparece no `csops(CS_OPS_STATUS)` do macOS 26, e uma imagem de disco montada pelo usuário pode ter arquivos "do root". No macOS, `current_exe` devolve o caminho do link.
 - **Bash:** um comando por chamada, sem `&&` nem `;` (política da organização). Pipes são permitidos.
 - **Blocos para o mantenedor colar:** sem comentários `#` (o zsh dele rejeita). Explique fora do bloco e lembre que o `export` só vale no mesmo terminal.
 - **Apple Speech on-device:** só uma tarefa de reconhecimento por processo; uma segunda cancela a primeira (`erro 301`). Use `SequentialRecognizer`.
@@ -166,6 +169,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-30 | push da `miyake-san/onda2-lote12`; T51 `f53dc5f`,`4f7774e`,`abed4b2`,`6d5f2d2`,`72ae2c9` (lote 13 integrado) | **App instalável:** `just build-macos` monta o `KageKoe.app` completo. A assinatura local precisa de uma exceção para a ONNX Runtime, limitada à biblioteca que só o administrador pode ter posto. Roteiro único de aceite no §2x. | Claude (orquestrador) |
 | 2026-12-30 | T49 `c88f9e5`,`ac58307`,`755f448` (lote 12 integrado) | **Janela principal em React:** lista, busca, áudio com transcrição, notas com aviso de conflito e gravação. Ao sair, o app espera até 2 s pelas notas, sem atrasar a gravação. 2 rodadas de revisão. App nunca aberto. | Claude (orquestrador) |
 | 2026-12-30 | push da `miyake-san/onda2-lote11` (CI verde, com o app no macOS); T50 `384af2e`,`7f95f43` | **Lote 12 aberto.** Legenda ao vivo no HUD: só aparece pelo menu, passa pelo porteiro e apaga o texto ao esconder e no fim da sessão. | Claude (orquestrador) |
 | 2026-12-29 | T47 `823c65b`,`e7bd8b5`,`e260e46` (lote 11 integrado) | **Casca Tauri:** barra de menus, atalhos, janela com porteiro, saída segura (menu, `⌘Q`, `SIGTERM`), comandos e eventos para a interface. 2 rodadas de revisão. App nunca aberto. | Claude (orquestrador) |

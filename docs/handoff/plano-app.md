@@ -3,7 +3,7 @@
 > **Para que serve:** dizer o que já existe, o que falta e em que ordem fazer para ter o `KageKoe.app` instalado e em uso no macOS. Escrito em 2026-12-24 a partir da leitura do código, não só das RFCs.
 >
 > - **Canônico:** [RFC 07 §5, Marco 1](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Este plano recorta e ordena; o que ele adia está dito abaixo.
-> - **Status:** lotes 10 e 11 integrados em 2026-12-29 e lote 12 em 2026-12-30 (fichas em [`tarefas.md`](tarefas.md)); o lote 13 (T51) começou em 2026-12-30.
+> - **Status:** lotes 10 e 11 integrados em 2026-12-29 e lote 12 em 2026-12-30 (fichas em [`tarefas.md`](tarefas.md)); o lote 13 (T51) está integrado e espera a instalação e o aceite do mantenedor ([`como-testar.md` §2x](como-testar.md)).
 
 ## 1. O que é a primeira versão
 
