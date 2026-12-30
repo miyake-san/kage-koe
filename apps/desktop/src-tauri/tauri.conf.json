@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "dev.miyake.kagekoe",
   "build": {
-    "frontendDist": "../ui/static"
+    "frontendDist": "../ui/dist"
   },
   "app": {
     "macOSPrivateApi": false,
@@ -14,6 +14,10 @@
         "title": "KageKoe",
         "width": 1120,
         "height": 760,
+        "minWidth": 800,
+        "minHeight": 560,
+        "dragDropEnabled": true,
+        "onNewWindow": { "action": "deny" },
         "visible": false,
         "focus": false,
         "minimizable": false,

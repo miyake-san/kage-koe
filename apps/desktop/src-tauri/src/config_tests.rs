@@ -1,6 +1,8 @@
 //! A configuração que protege o app não pode afrouxar sem um teste reclamar.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -82,6 +84,53 @@ fn the_window_starts_hidden_and_protected() {
     assert_eq!(windows[0]["contentProtected"], true);
     // Minimizada, ela deixaria uma miniatura no Dock.
     assert_eq!(windows[0]["minimizable"], false);
+}
+
+#[test]
+fn the_window_cannot_leave_the_interface() {
+    assert!(MAIN.contains(".plugin(navigation::plugin())"));
+    let conf = conf();
+    let window = &conf["app"]["windows"][0];
+    assert_eq!(
+        window["onNewWindow"],
+        serde_json::json!({ "action": "deny" })
+    );
+    // Desligado, o WebKit abriria um arquivo solto na janela.
+    assert_eq!(window["dragDropEnabled"], true);
+    // Só o build da interface: nada de servidor de desenvolvimento.
+    assert_eq!(
+        conf["build"],
+        serde_json::json!({ "frontendDist": "../ui/dist" })
+    );
+}
+
+/// O build que está sendo embutido, e não o código-fonte dele.
+#[test]
+fn the_built_interface_fits_the_csp_and_has_no_fake_data() {
+    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/dist");
+    let html = fs::read_to_string(dist.join("index.html")).unwrap();
+    for tag in html.split('<').filter(|tag| tag.starts_with("script")) {
+        assert!(tag.contains(" src=\"/assets/"), "script embutido: <{tag}");
+    }
+    for forbidden in ["<style", " style=", " onload=", "http:", "https:", "data:"] {
+        assert!(!html.contains(forbidden), "{forbidden}: {html}");
+    }
+
+    let mut pages = Vec::new();
+    for entry in fs::read_dir(&dist).unwrap() {
+        pages.push(entry.unwrap().file_name().into_string().unwrap());
+    }
+    pages.sort();
+    assert_eq!(pages, ["assets", "index.html"]);
+    for entry in fs::read_dir(dist.join("assets")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.display();
+        assert!(!name.to_string().ends_with(".map"), "{name}");
+        let text = fs::read_to_string(&path).unwrap();
+        for forbidden in ["KAGE_DEV_FAKE", "localStorage", "@vite/client", "@import"] {
+            assert!(!text.contains(forbidden), "{forbidden}: {name}");
+        }
+    }
 }
 
 #[test]

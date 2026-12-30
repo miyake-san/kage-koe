@@ -184,6 +184,22 @@ jobs:
 
       # O app Tauri fica fora do workspace, com `Cargo.lock` e `target/` próprios. Os testes não abrem
       # janela, não pedem permissão e só gravam em pastas temporárias.
+      # A interface vem antes: o Tauri lê `apps/desktop/ui/dist` ao compilar o app. O Node é o que já
+      # vem no runner; as dependências são exatamente as do `package-lock.json`.
+      - name: Interface, dependências (npm ci)
+        run: |
+          node --version
+          npm ci --prefix apps/desktop/ui
+
+      - name: Interface, tipos (tsc)
+        run: npm run lint --prefix apps/desktop/ui
+
+      - name: Interface, testes (vitest)
+        run: npm test --prefix apps/desktop/ui
+
+      - name: Interface, build (vite)
+        run: npm run build --prefix apps/desktop/ui
+
       - name: App, formatação (cargo fmt)
         run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
 

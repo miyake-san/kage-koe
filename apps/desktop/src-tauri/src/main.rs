@@ -14,6 +14,7 @@ mod exit;
 mod input;
 mod ipc;
 mod menu;
+mod navigation;
 mod permissions;
 mod sessions;
 mod shortcuts;
@@ -55,6 +56,7 @@ fn main() {
 
     let mut app = tauri::Builder::default()
         .plugin(shortcuts)
+        .plugin(navigation::plugin())
         .manage(Desktop::new())
         .enable_macos_default_menu(false)
         .menu(tray::app_menu)
