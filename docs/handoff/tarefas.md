@@ -481,7 +481,21 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T50: Legenda ao vivo no HUD · Marco 1 (app)
 
-- **Status:** 🔵 em andamento · **Lote 12** · **Depende de:** T44, T47, T48 (integradas).
+- **Status:** ⏳ hardware, no aceite da T51 (nada visto numa tela real) · commits `384af2e`, `7f95f43` · **Lote 12** · **Depende de:** T44, T47, T48 (integradas). Revisor independente em 1 rodada: 1 importante (uma frase vencida podia ficar na tela), corrigido com um defeito vizinho achado pelo autor; as correções foram provadas por mutação e lidas pelo orquestrador, sem nova rodada do revisor.
+- **Escolhas que o mantenedor pode mudar:** frases prontas somem 8 s depois da última do canal; avisos, 12 s; painel fixo de 680×160 pt no centro da parte de baixo do monitor principal; frase nova abaixo da anterior; VoiceOver não lê a legenda (para não expô-la a outros apps); fechar a janela principal não a esconde.
+- **Limites:** com os dois lados falando juntos, o segundo aparece com atraso (um reconhecedor por processo). Se o `AudioAnalysisDisabled` se perder num `Lagged`, o painel segue dizendo "Ouvindo…". Avisos do Core trazem nomes internos ("transcrição (SystemAudio)"): cosmético, corrigir no Core.
+- **Ver sem abrir o app:** `KAGE_HUD_PNG_DIR=<pasta> swift test --package-path native/macos-bridge` grava as imagens.
+- **Roteiro para juntar ao aceite da T51:**
+  1. Iniciar uma gravação: a legenda não aparece sozinha. "Mostrar legenda": aparece embaixo, no centro.
+  2. Digitar num editor em tela cheia com ela visível: fica por cima, a digitação não para e os cliques passam.
+  3. Falar uma frase longa: cresce em itálico, rola para cima, fica reta ao terminar e some cerca de 8 s depois.
+  4. Tocar um vídeo com fala: aparece em "Reunião". Falar por cima e anotar o atraso do segundo canal.
+  5. Pausar o vídeo por mais de 10 s: anotar se surge "Nenhum som da reunião"; voltar a tocar: o aviso some.
+  6. `⌘⇧H` durante uma fala: some e não volta. Esperar 15 s e mostrar pelo menu: não pode piscar o texto antigo.
+  7. Parar a gravação com ela aberta: o texto some. Iniciar outra: nada da anterior aparece.
+  8. Compartilhar a tela no Zoom, no Meet e no Teams: some em até 2 s, "Mostrar legenda" é recusado com aviso e ela não volta sozinha.
+  9. Abrir a janela e a legenda, fechar só a janela e compartilhar a tela: a legenda ainda some.
+  10. Gravar sem permissão de fala: o painel diz que grava só o áudio.
 - **Área:** `native/macos-bridge/Sources/KageMacStealth/`, `native/macos-bridge/include/kage_mac_stealth.h`, `native/macos-bridge/Tests/KageMacStealth*/`, `apps/desktop/src-tauri/**` e `apps/desktop/README.md`.
 - **Exceções:** nenhuma. `crates/**`, `scripts/**`, entitlements, os `Cargo.lock` e o `Package.swift` não mudam; **sem dependência nova**. Se o Core não entregar algo necessário, parar e relatar.
 - **Ler:** `plano-app.md` ("O que o lote 11 deixou"); fichas T47 e T48; `kage_mac_stealth.h`, `HudPanel.swift`, `StealthWindow.swift`; no app, `desktop.rs`, `windows.rs`, `stealth.rs`, `menu.rs`, `events.rs`; no core, `CoreEvent` e o `Relay` de `session_actor.rs` (quando os parciais saem e quando são apagados).
@@ -505,7 +519,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 **Ordem:** T52 primeiro; depois T47 e T48 ([`plano-app.md`](plano-app.md)). As dependências do Tauri foram aprovadas em 2026-12-29. Base: `miyake-san/onda2-lote11`, âncora `onda2-lote11-base`.
 
-**Lote 11 integrado em 2026-12-29** (T52, T48, T47). Checagens na branch: fmt, testes do workspace (0 falhas), clippy, clippy `macos-live`, fronteira, `swift test` (27) e, no app, 70 testes, clippy e fmt. O CI novo ainda não rodou no GitHub.
+**Lote 11 integrado em 2026-12-29** (T52, T48, T47). Checagens na branch: fmt, testes do workspace (0 falhas), clippy, clippy `macos-live`, fronteira, `swift test` (27) e, no app, 70 testes, clippy e fmt. CI verde no GitHub em 2026-12-30, Linux e macOS (a 1ª tentativa no macOS caiu por falta de runner).
 
 ### T52: Recuperação com outro processo ativo · Marco 1 (app)
 

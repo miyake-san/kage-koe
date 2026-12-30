@@ -10,7 +10,7 @@
 
 ## Estado atual (2026-12-29)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47 e T48 ⏳ hardware no aceite da T51. Contrato para a interface em `plano-app.md`, "O que o lote 11 deixou". HUD decidido: **nativo em Swift**.
+- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47, T48 e T50 ⏳ hardware no aceite da T51. **Lote 12 aberto em 2026-12-30:** T50 (legenda ao vivo) integrada; falta a T49 (janela). Contrato para a interface em `plano-app.md`, "O que o lote 11 deixou". HUD decidido: **nativo em Swift**.
 - **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
   - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
@@ -95,7 +95,9 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| T50 | subagente em worktree, a partir de `miyake-san/onda2-lote12` | 2026-12-30 | Legenda ao vivo no HUD. A T49 espera a aprovação das dependências da interface. |
+| (nenhuma) | | | A T49 espera a aprovação das dependências da interface (React, Vite, TypeScript, Vitest, `@tauri-apps/api`; proposta sem Tiptap). |
+
+**Branches do lote 12 mantidas** (worktree já removido; âncora `onda2-lote12-base`): `worktree-agent-ab7711ac1ae0ca2f9` (T50 `7a1876f`, `e68ee93`).
 
 **Branches do lote 11 mantidas** (worktrees já removidos; âncora `onda2-lote11-base`): `worktree-agent-af0f7704cb4f7fa90` (T52 `e2c5038`, `e6b9995`), `worktree-agent-a0fd71153e7380548` (T48 `8d1c9c9`), `worktree-agent-a6eb50002de6503d3` (T47 `a16497a`, `04ddfe8`).
 
@@ -164,6 +166,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-30 | push da `miyake-san/onda2-lote11` (CI verde, com o app no macOS); T50 `384af2e`,`7f95f43` | **Lote 12 aberto.** Legenda ao vivo no HUD: só aparece pelo menu, passa pelo porteiro e apaga o texto ao esconder e no fim da sessão. | Claude (orquestrador) |
 | 2026-12-29 | T47 `823c65b`,`e7bd8b5`,`e260e46` (lote 11 integrado) | **Casca Tauri:** barra de menus, atalhos, janela com porteiro, saída segura (menu, `⌘Q`, `SIGTERM`), comandos e eventos para a interface. 2 rodadas de revisão. App nunca aberto. | Claude (orquestrador) |
 | 2026-12-29 | push da `miyake-san/onda2-lote10`; T52 `34e4f4a`,`4c172c0`; T48 `e582e0c` | **Lote 11 aberto.** T52 integrada depois de 2 rodadas de revisão: trava de sessão em uso, mantida até o fim da conversão mesmo se quem chamou cancelar. T48: esconder tudo, HUD nativo vazio e observador de compartilhamento (heurística, sem calibração real). | Claude (orquestrador) |
 | 2026-12-29 | T43 `805002e`,`5febf05`; T46 `b7ffc97`; T45 `e3ff19a`,`9ffdcde`,`bf3e426`,`afc506d`; T44 `7098781`,`c181900`,`7a5bbe3` (lote 10 integrado e consolidado) | **Lote 10 da onda 2: base do app.** Assinatura e instalação, configuração, detalhe e marcadores, ator de sessão. As revisões expuseram defeitos antigos, corrigidos: disco cheio sem aviso, transcrição travada prendendo o encerramento, índice desatualizado depois de uma falha. Tarefa nova T52. | Claude (orquestrador) |
