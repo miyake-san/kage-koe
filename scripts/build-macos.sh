@@ -81,7 +81,7 @@ build_workspace_bin() {
     --target-dir "${REPO_DIR}/target" "$@"
 }
 echo "[3/5] Compilando o kage-core, o kage e o worker do Whisper..."
-build_workspace_bin -p kage-core-cli --bin kage-core --features macos-live,bundle
+build_workspace_bin -p kage-core-cli --bin kage-core --features macos-live,bundle,model-download
 build_workspace_bin -p kage-cli --bin kage
 build_workspace_bin -p kage-worker-stt --bin kage-worker-stt --features whisper-metal
 

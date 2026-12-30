@@ -91,7 +91,9 @@ verify_app "${STAGE_APP}" || die "A cópia assinada não passou na verificação
 
 echo "[3/5] Copiando para /Applications (pede senha de administrador)..."
 kk_as_admin ditto "${STAGE_APP}" "${APP_NEW}"
+# O app só carrega a ONNX Runtime se ela e as pastas dela forem do root e de mais ninguém.
 kk_as_admin chown -R root:wheel "${APP_NEW}"
+kk_as_admin chmod -RN "${APP_NEW}"
 
 echo "[4/5] Encerrando o KageKoe em uso (até ${STOP_TIMEOUT_SECONDS} s, para uma gravação fechar)..."
 PROCESS_NAMES="$(printf '%s\n' KageKoe kage-core kage kage-worker-stt "${MAIN_EXECUTABLE}")"

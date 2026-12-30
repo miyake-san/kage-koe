@@ -143,7 +143,7 @@ fn the_bundle_is_a_production_build_locked_to_its_own_library() {
     assert!(manifest.lines().any(|line| line == feature));
     let script = include_str!("../../../../scripts/build-macos.sh");
     assert!(script.contains("--features bundle\n"));
-    assert!(script.contains("--features macos-live,bundle\n"));
+    assert!(script.contains("--features macos-live,bundle,model-download\n"));
 }
 
 #[test]

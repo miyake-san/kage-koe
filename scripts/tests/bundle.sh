@@ -1,9 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-# Prova o bundle montado sem o Keychain e sem abrir o app: assina cópias temporárias com a
-# identidade ad hoc (`-`), pela mesma função do instalador, e roda o kage-core e o worker delas.
+# Prova o bundle montado sem o Keychain e sem abrir o app: assina uma cópia temporária com a
+# identidade ad hoc (`-`), pela mesma função do instalador, e roda o kage-core e o worker dela.
 # Uso: just test-bundle (depois de just build-macos)
+# A cópia é do usuário, não do root: o kage-core tem de recusar a ONNX Runtime dela. Que o macOS a
+# aceita com o entitlement, e só com ele, é provado por um programa de teste. As duas coisas juntas,
+# com o Silero em uso, só no app instalado: kage-core doctor.
 # O kage-core roda só `doctor`, com HOME e workspace temporários: não pede permissão.
 
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,12 +42,6 @@ check() {
   fi
 }
 
-# Copia como o instalador e assina com os entitlements do kage-core em $2.
-signed_copy() {
-  ditto --norsrc --noextattr --noqtn --noacl "${APP}" "$1"
-  kk_sign_bundle "$1" "${TAURI_DIR}/entitlements.plist" "$2" --sign -
-}
-
 # Roda `doctor` com $1, num ambiente limpo mais as variáveis de $2 em diante.
 doctor() {
   local exe="$1"
@@ -58,9 +55,10 @@ mkdir "${WORK}/home" "${WORK}/dados"
 echo "== O bundle montado"
 check "conferência do bundle" ok "$(kk_check_bundle "${APP}" "${REPO_DIR}/apps/desktop/ui/dist" 2>&1 && echo ok)"
 
-echo "== Com o entitlement"
+echo "== Assinatura"
 GOOD="${WORK}/KageKoe.app"
-signed_copy "${GOOD}" "${TAURI_DIR}/entitlements-cli.plist"
+ditto --norsrc --noextattr --noqtn --noacl "${APP}" "${GOOD}"
+kk_sign_bundle "${GOOD}" "${TAURI_DIR}/entitlements.plist" "${TAURI_DIR}/entitlements-cli.plist" --sign -
 check "codesign --verify --deep --strict" ok "$(codesign --verify --deep --strict "${GOOD}" 2>&1 && echo ok)"
 while IFS= read -r item; do
   case "${item}" in
@@ -73,6 +71,7 @@ while IFS= read -r item; do
   check "${item}: Hardened Runtime" sim "${flags:+sim}"
 done <<<"${KK_BUNDLE_CODE}"
 
+echo "== A cópia do usuário não carrega a ONNX Runtime, nem a dela nem outra"
 DOCTOR_ARGS=()
 doctor "${GOOD}/Contents/MacOS/kage-core"
 OWN="${GOOD}/Contents/Frameworks/libonnxruntime.dylib"
@@ -85,9 +84,11 @@ cp "${OWN}" "${WORK}/dados/_system/runtimes/onnxruntime/libonnxruntime.dylib"
 printf '[vad]\nonnxruntime_dylib = "%s"\n' "${WORK}/plantada.dylib" >"${WORK}/dados/_system/config/config.toml"
 for exe in "${GOOD}/Contents/MacOS/kage-core" "${WORK}/kage-core"; do
   doctor "${exe}" ORT_DYLIB_PATH="${WORK}/plantada.dylib" >"${WORK}/doctor.json"
-  check "${exe#"${WORK}/"}: Silero em uso" silero "$(json_field "${WORK}/doctor.json" vad.engine)"
-  check "${exe#"${WORK}/"}: a ONNX Runtime é a do bundle" "true ${OWN}" \
+  check "${exe#"${WORK}/"}: VAD de energia" energy "$(json_field "${WORK}/doctor.json" vad.engine)"
+  check "${exe#"${WORK}/"}: só considera a do bundle" "false ${OWN}" \
     "$(json_field "${WORK}/doctor.json" vad.onnxruntime.loaded) $(json_field "${WORK}/doctor.json" vad.onnxruntime.path)"
+  check "${exe#"${WORK}/"}: diz que ela é do usuário" 1 \
+    "$(json_field "${WORK}/doctor.json" vad.onnxruntime.error | grep -c "pertence ao usuário $(id -u)" || true)"
   check "${exe#"${WORK}/"}: avisa o que ignorou" 1 "$(json_field "${WORK}/doctor.json" vad.config_warnings)"
 done
 
@@ -97,26 +98,19 @@ cp "${GOOD}/Contents/MacOS/kage-core" "${WORK}/solto/kage-core"
 doctor "${WORK}/solto/kage-core" ORT_DYLIB_PATH="${WORK}/plantada.dylib" >"${WORK}/doctor.json"
 check "VAD de energia" energy "$(json_field "${WORK}/doctor.json" vad.engine)"
 
-echo "== Sem o entitlement"
+echo "== O que o entitlement muda"
 sed "/${ENTITLEMENT}/,/<true\/>/d" "${TAURI_DIR}/entitlements-cli.plist" >"${WORK}/sem.plist"
 plutil -lint -s "${WORK}/sem.plist"
-BAD="${WORK}/sem/KageKoe.app"
-mkdir "${WORK}/sem"
-signed_copy "${BAD}" "${WORK}/sem.plist"
-check "codesign --verify --deep --strict" ok "$(codesign --verify --deep --strict "${BAD}" 2>&1 && echo ok)"
-mv "${WORK}/dados/_system/config/config.toml" "${WORK}/config.toml"
-mv "${WORK}/dados/_system/runtimes/onnxruntime/libonnxruntime.dylib" "${WORK}/outra.dylib"
-DOCTOR_ARGS=()
-doctor "${BAD}/Contents/MacOS/kage-core"
-DOCTOR_ARGS=(--json)
-doctor "${BAD}/Contents/MacOS/kage-core" >"${WORK}/doctor.json"
-check "VAD de energia" energy "$(json_field "${WORK}/doctor.json" vad.engine)"
-check "a ONNX Runtime não carregou" false "$(json_field "${WORK}/doctor.json" vad.onnxruntime.loaded)"
-check "o macOS recusou pela assinatura" 1 "$(json_field "${WORK}/doctor.json" vad.onnxruntime.error | grep -c 'different Team IDs' || true)"
+xcrun clang -Wall -Werror -o "${WORK}/com" "${SCRIPTS_DIR}/tests/dlopen.c"
+cp "${WORK}/com" "${WORK}/sem"
+codesign --force --options runtime --entitlements "${TAURI_DIR}/entitlements-cli.plist" --sign - "${WORK}/com"
+codesign --force --options runtime --entitlements "${WORK}/sem.plist" --sign - "${WORK}/sem"
+check "com ele, a ONNX Runtime do bundle abre" carregou "$("${WORK}/com" "${OWN}" || true)"
+check "sem ele, o macOS a recusa pela assinatura" 1 "$({ "${WORK}/sem" "${OWN}" || true; } | grep -c 'different Team IDs' || true)"
 
 echo "== Worker"
 # Quadros do protocolo: tamanho (u32 LE), tipo e payload. Init (1), Ping (7) e Shutdown (6).
-init="{\"model_path\":\"${WORK}/config.toml\",\"language\":null}"
+init="{\"model_path\":\"${WORK}/plantada.dylib\",\"language\":null}"
 {
   # shellcheck disable=SC2059 # o formato é o próprio byte do tamanho
   printf "\\x$(printf '%02x' "$((${#init} % 256))")\\x$(printf '%02x' "$((${#init} / 256))")\\x00\\x00\\x01"
