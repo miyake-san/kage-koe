@@ -95,7 +95,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | Próximo: lote 12 (T49 e T50), só com pedido do mantenedor e com as dependências da interface aprovadas. |
+| T50 | subagente em worktree, a partir de `miyake-san/onda2-lote12` | 2026-12-30 | Legenda ao vivo no HUD. A T49 espera a aprovação das dependências da interface. |
 
 **Branches do lote 11 mantidas** (worktrees já removidos; âncora `onda2-lote11-base`): `worktree-agent-af0f7704cb4f7fa90` (T52 `e2c5038`, `e6b9995`), `worktree-agent-a0fd71153e7380548` (T48 `8d1c9c9`), `worktree-agent-a6eb50002de6503d3` (T47 `a16497a`, `04ddfe8`).
 

@@ -475,6 +475,32 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 - **T34:** o comentário de `Command::needs_tcc` no `main.rs` ainda diz que o `speech` só consulta.
 - **Suíte do workspace** ficou mais lenta (o subagente da T31 mediu mais de 10 min com a máquina carregada).
 
+### Lote 12 (aprovado pelo mantenedor em 2026-12-30, começando pela T50): a interface
+
+**Ordem:** T50 primeiro; a T49 espera a aprovação das dependências da interface. Base: `miyake-san/onda2-lote12`, âncora `onda2-lote12-base`.
+
+### T50: Legenda ao vivo no HUD · Marco 1 (app)
+
+- **Status:** 🔵 em andamento · **Lote 12** · **Depende de:** T44, T47, T48 (integradas).
+- **Área:** `native/macos-bridge/Sources/KageMacStealth/`, `native/macos-bridge/include/kage_mac_stealth.h`, `native/macos-bridge/Tests/KageMacStealth*/`, `apps/desktop/src-tauri/**` e `apps/desktop/README.md`.
+- **Exceções:** nenhuma. `crates/**`, `scripts/**`, entitlements, os `Cargo.lock` e o `Package.swift` não mudam; **sem dependência nova**. Se o Core não entregar algo necessário, parar e relatar.
+- **Ler:** `plano-app.md` ("O que o lote 11 deixou"); fichas T47 e T48; `kage_mac_stealth.h`, `HudPanel.swift`, `StealthWindow.swift`; no app, `desktop.rs`, `windows.rs`, `stealth.rs`, `menu.rs`, `events.rs`; no core, `CoreEvent` e o `Relay` de `session_actor.rs` (quando os parciais saem e quando são apagados).
+- **Critérios de aceite:**
+  1. **Conteúdo:** uma faixa por canal ("Você" e "Reunião"), com o parcial mais novo; o final substitui o parcial do canal e fica visível por alguns segundos, para dar tempo de ler. `TranscriptPartial` vazio apaga só aquele canal. Parcial e final são distinguíveis sem depender só de cor. Só entra texto da sessão atual.
+  2. **Aviso:** `AudioSilenceWarning`, `SessionWarning`, `AudioAnalysisDisabled` e `SessionFailed` aparecem numa linha própria, curta, sem caminhos, e não apagam a legenda. O de silêncio some quando o canal volta a ter fala. Se a sessão grava só áudio, o HUD diz isso em vez de ficar vazio.
+  3. **Fim da sessão:** o texto é apagado do painel e da memória da legenda. Nada da conversa vai para log, erro, título de janela ou acessibilidade de outro app além do que o AppKit exige.
+  4. **Mostrar é sempre um ato do usuário:** item do menu "Mostrar legenda"/"Esconder legenda". O HUD não aparece sozinho ao iniciar uma gravação, nem volta sozinho depois de `⌘⇧H`, de um compartilhamento ou da sessão seguinte. Sem atalho novo.
+  5. **Porteiro:** o HUD passa pelas mesmas regras da janela principal (`WindowGuard`): observador ligado antes, `share_state` consultado, recusa com aviso no menu. O observador só desliga sem **nenhuma** das duas visíveis, e esconder uma não o desliga com a outra na tela. Falha ao esconder mantém a contagem e a vigilância.
+  6. **Texto nunca mostra o painel:** atualizar o conteúdo com o HUD escondido não o traz de volta, inclusive numa corrida com o "esconder tudo".
+  7. **Não atrapalha:** não rouba foco nem cliques, aparece sobre tela cheia, não pula de lugar nem muda de tamanho a cada palavra. Texto longo mostra o **fim** da frase, em no máximo 2 linhas por canal. Legível sobre fundo claro e escuro. Aceita acentos, emoji e escrita da direita para a esquerda; texto hostil (controle, enorme, sem espaços) não trava nem deforma.
+  8. **Custo:** atualizações agrupadas (no máximo cerca de 10 por segundo), sem fila crescente na thread principal; com o HUD escondido, nenhum trabalho de desenho. Uma legenda lenta nunca atrasa a gravação nem o repasse de eventos para a interface. Depois de `Lagged`, a legenda se corrige.
+  9. **C-ABI:** função nova documentada no header, com UTF-8 e tamanho explícitos; ponteiro nulo e UTF-8 inválido devolvem erro ou são tratados sem derrubar o app; o texto é copiado antes de retornar. Threads: o contrato atual do header.
+  10. **Testes:** a regra da legenda (eventos + tempo → o que mostrar) é uma função pura no Rust, com relógio injetado. No Swift, o layout é testado **sem pôr janela na tela**. Um teste ou ferramenta de teste desenha a vista fora da tela em PNG, num diretório dado por variável de ambiente: gerar imagens de parcial, final, texto longo, aviso e só áudio, sobre fundo claro e escuro, e informar os caminhos.
+  11. **Checagens:** `just lint-desktop`, `just test-desktop`, `swift build` sem avisos novos, `swift test` (também com a tela apagada), `./scripts/verify-boundaries.sh`, `cargo fmt --all --check`.
+- **⚠️ Proibido executar o app** ou pôr janelas na tela do mantenedor.
+- **Fora do escopo:** janela principal (T49), arrastar ou redimensionar o HUD, escolha de fonte ou monitor, tradução, histórico rolável, guardar a preferência entre aberturas.
+- **Revisor independente:** sim (privacidade: o que pode aparecer num compartilhamento).
+
 ### Lote 11 (aprovado pelo mantenedor em 2026-12-29, começando pela T52): a casca
 
 **Ordem:** T52 primeiro; depois T47 e T48 ([`plano-app.md`](plano-app.md)). As dependências do Tauri foram aprovadas em 2026-12-29. Base: `miyake-san/onda2-lote11`, âncora `onda2-lote11-base`.
