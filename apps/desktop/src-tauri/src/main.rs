@@ -6,6 +6,7 @@
 #[cfg(not(target_os = "macos"))]
 compile_error!("a casca do KageKoe só existe para macOS por enquanto");
 
+mod caption;
 mod desktop;
 mod error;
 mod events;
@@ -130,5 +131,6 @@ fn set_up(app: &AppHandle, paths: WorkspacePaths, log_warnings: &[String]) {
     if let Err(e) = tray::create(app, &app.state::<Desktop>().entries()) {
         tracing::error!(error = %e, "o ícone da barra não foi criado; os atalhos seguem valendo");
     }
+    desktop::start_caption(app);
     desktop::open_core(app, paths);
 }

@@ -11,6 +11,7 @@
 // ÍCONE DA BARRA DE MENUS: não é tratado aqui; é do Rust/Tauri.
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -19,7 +20,7 @@ extern "C" {
 
 typedef enum KageStealthStatus {
     KAGE_STEALTH_OK = 0,
-    /// Ponteiro obrigatório nulo.
+    /// Ponteiro obrigatório nulo, ou valor fora do permitido.
     KAGE_STEALTH_ERR_INVALID_ARG = -1,
     /// Ainda não existe `NSApplication`. A ponte não a cria, para não tomar o lugar da do Tauri.
     KAGE_STEALTH_ERR_NO_APP = -2,
@@ -52,10 +53,36 @@ int32_t kage_stealth_hide_all(void);
 int32_t kage_stealth_hud_create(void);
 
 /// Mostra o painel sem ativar o app nem tirar o foco de ninguém. Não consulta o observador: quem
-/// decide se é seguro mostrar é o Rust.
+/// decide se é seguro mostrar é o Rust. Preencha os textos antes: escondido, o painel os esquece.
 int32_t kage_stealth_hud_show(void);
 
+/// Esconde o painel e apaga os textos dele. `kage_stealth_hide_all` faz o mesmo com o HUD.
 int32_t kage_stealth_hud_hide(void);
+
+/// Os lugares do texto no painel. "Você" e "Reunião" têm duas linhas cada: se o texto não couber,
+/// aparece o fim dele.
+typedef enum KageStealthHudField {
+    /// Frases prontas do microfone, uma por linha (`\n`).
+    KAGE_STEALTH_HUD_YOU_FINAL = 0,
+    /// Frase em andamento no microfone, abaixo das prontas.
+    KAGE_STEALTH_HUD_YOU_PARTIAL = 1,
+    KAGE_STEALTH_HUD_MEETING_FINAL = 2,
+    KAGE_STEALTH_HUD_MEETING_PARTIAL = 3,
+    /// Uma linha no lugar das quatro acima, que não aparecem enquanto ela tiver texto.
+    KAGE_STEALTH_HUD_STATUS = 4,
+    /// Linha de aviso no rodapé.
+    KAGE_STEALTH_HUD_NOTICE = 5
+} KageStealthHudField;
+
+/// Maior texto aceito, em bytes.
+#define KAGE_STEALTH_HUD_MAX_BYTES 16384
+
+/// Troca o texto de um `KageStealthHudField`. NUNCA mostra o painel. `utf8` tem `len` bytes, sem
+/// precisar de NUL no fim, e é copiado antes do retorno; NULL só com `len` 0, que apaga o texto.
+/// Bytes que não são UTF-8 aparecem como U+FFFD. Lugar desconhecido, NULL com `len` > 0 ou texto
+/// grande demais: `KAGE_STEALTH_ERR_INVALID_ARG`, sem mudar nada. Várias chamadas seguidas na thread
+/// principal viram um só desenho.
+int32_t kage_stealth_hud_set_text(int32_t field, const uint8_t* utf8, size_t len);
 
 /// Esconde e libera o painel. Sem HUD, devolve OK.
 int32_t kage_stealth_hud_destroy(void);

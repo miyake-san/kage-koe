@@ -68,6 +68,19 @@ public func kageStealthHudHide() -> Int32 {
     onMain { (HudController.shared.hide() ? StealthStatus.ok : .noHud).rawValue }
 }
 
+/// Espelho de `KAGE_STEALTH_HUD_MAX_BYTES`.
+let hudMaxBytes = 16 * 1024
+
+@_cdecl("kage_stealth_hud_set_text")
+public func kageStealthHudSetText(_ field: Int32, _ utf8: UnsafePointer<UInt8>?, _ len: Int) -> Int32 {
+    guard let field = CaptionField(rawValue: field), (0...hudMaxBytes).contains(len),
+          utf8 != nil || len == 0
+    else { return StealthStatus.invalidArg.rawValue }
+    // Copiado aqui, na thread de quem chama. Bytes inválidos viram U+FFFD.
+    let text = String(decoding: UnsafeBufferPointer(start: utf8, count: len), as: UTF8.self)
+    return onMain { (HudController.shared.setText(field, text) ? StealthStatus.ok : .noHud).rawValue }
+}
+
 @_cdecl("kage_stealth_hud_destroy")
 public func kageStealthHudDestroy() -> Int32 {
     onMain {

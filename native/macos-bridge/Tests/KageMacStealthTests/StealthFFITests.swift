@@ -29,6 +29,10 @@ private func address(_ object: AnyObject) -> UnsafeMutableRawPointer {
     Unmanaged.passUnretained(object).toOpaque()
 }
 
+private func setText(_ field: CaptionField, _ text: String) -> Int32 {
+    kage_stealth_hud_set_text(field.rawValue, Array(text.utf8), text.utf8.count)
+}
+
 @MainActor
 final class StealthFFITests: XCTestCase {
     override func setUp() async throws {
@@ -133,6 +137,8 @@ final class StealthFFITests: XCTestCase {
         XCTAssertFalse(panel.canBecomeMain)
         XCTAssertFalse(panel.hidesOnDeactivate)
         XCTAssertEqual(panel.level, .floating)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        XCTAssertEqual(panel.title, "")
         XCTAssertEqual(panel.sharingType, .none)
         XCTAssertEqual(panel.collectionBehavior, StealthWindows.collectionBehavior)
     }
@@ -144,12 +150,60 @@ final class StealthFFITests: XCTestCase {
         XCTAssertEqual(kage_stealth_hud_show(), StealthStatus.ok.rawValue)
         XCTAssertEqual(kage_stealth_hide_all(), StealthStatus.ok.rawValue)
 
-        try XCTUnwrap(HudController.shared.contentView).addSubview(NSTextField(labelWithString: "legenda"))
+        for field in CaptionField.allCases {
+            XCTAssertEqual(setText(field, "legenda"), StealthStatus.ok.rawValue)
+            XCTAssertEqual(offMain { setText(field, "outra") }, StealthStatus.ok.rawValue)
+        }
         panel.contentView?.layoutSubtreeIfNeeded()
         XCTAssertEqual(kage_stealth_hud_create(), StealthStatus.ok.rawValue)
 
         XCTAssertTrue(HudController.shared.panel === panel)
         XCTAssertFalse(panel.isVisible)
+    }
+
+    func testHidingErasesTheText() throws {
+        for hide in [kage_stealth_hud_hide, kage_stealth_hide_all] {
+            XCTAssertEqual(kage_stealth_hud_create(), StealthStatus.ok.rawValue)
+            let caption = try XCTUnwrap(HudController.shared.panel).caption
+            for field in CaptionField.allCases {
+                XCTAssertEqual(setText(field, "segredo"), StealthStatus.ok.rawValue)
+            }
+            XCTAssertEqual(kage_stealth_hud_show(), StealthStatus.ok.rawValue)
+            XCTAssertEqual(caption.text(.youFinal), "segredo")
+            XCTAssertEqual(hide(), StealthStatus.ok.rawValue)
+            XCTAssertTrue(CaptionField.allCases.allSatisfy { caption.text($0).isEmpty })
+        }
+    }
+
+    func testSetTextValidatesAndCopies() throws {
+        XCTAssertEqual(CaptionField.allCases.map(\.rawValue), [
+            KAGE_STEALTH_HUD_YOU_FINAL, KAGE_STEALTH_HUD_YOU_PARTIAL,
+            KAGE_STEALTH_HUD_MEETING_FINAL, KAGE_STEALTH_HUD_MEETING_PARTIAL,
+            KAGE_STEALTH_HUD_STATUS, KAGE_STEALTH_HUD_NOTICE,
+        ].map { Int32($0.rawValue) })
+        XCTAssertEqual(hudMaxBytes, Int(KAGE_STEALTH_HUD_MAX_BYTES))
+        XCTAssertEqual(setText(.notice, "sem painel"), StealthStatus.noHud.rawValue)
+
+        XCTAssertEqual(kage_stealth_hud_create(), StealthStatus.ok.rawValue)
+        let caption = try XCTUnwrap(HudController.shared.panel).caption
+        var bytes = Array("ação 👩‍👩‍👧 שלום".utf8)
+        XCTAssertEqual(kage_stealth_hud_set_text(0, bytes, bytes.count), StealthStatus.ok.rawValue)
+        bytes = Array(repeating: 0x41, count: bytes.count)
+        XCTAssertEqual(caption.text(.youFinal), "ação 👩‍👩‍👧 שלום")
+
+        let invalid = StealthStatus.invalidArg.rawValue
+        XCTAssertEqual(kage_stealth_hud_set_text(0, nil, 3), invalid)
+        XCTAssertEqual(kage_stealth_hud_set_text(6, bytes, 1), invalid)
+        XCTAssertEqual(kage_stealth_hud_set_text(-1, bytes, 1), invalid)
+        XCTAssertEqual(kage_stealth_hud_set_text(0, bytes, -1), invalid)
+        let huge = [UInt8](repeating: 0x41, count: hudMaxBytes + 1)
+        XCTAssertEqual(kage_stealth_hud_set_text(0, huge, huge.count), invalid)
+        XCTAssertEqual(caption.text(.youFinal), "ação 👩‍👩‍👧 שלום", "um erro não muda nada")
+
+        XCTAssertEqual(kage_stealth_hud_set_text(0, [0x61, 0xFF, 0x62], 3), StealthStatus.ok.rawValue)
+        XCTAssertEqual(caption.text(.youFinal), "a\u{FFFD}b")
+        XCTAssertEqual(kage_stealth_hud_set_text(0, nil, 0), StealthStatus.ok.rawValue)
+        XCTAssertEqual(caption.text(.youFinal), "")
     }
 
     func testHudCanBeRecreated() {

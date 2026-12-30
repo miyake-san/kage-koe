@@ -12,14 +12,16 @@ use kage_core_cli::live_session::mac_session_planner;
 use kage_core_cli::session_actor::SessionState;
 use kage_core_storage::WorkspacePaths;
 use tauri::{async_runtime, AppHandle, Emitter, Manager};
+use tokio::sync::oneshot;
 
+use crate::caption::CaptionFeed;
 use crate::error::{hide_paths, CommandError, ErrorCode};
 use crate::events::{self, Relayed};
 use crate::exit::{close_in_background, ExitGate, ExitStep, SHUTDOWN_LIMIT};
 use crate::menu::{Action, CoreView, Entry, MenuView, Notice};
 use crate::permissions;
 use crate::sessions::{Core, Toggled};
-use crate::stealth::MacWindows;
+use crate::stealth::{self, MacWindows};
 use crate::tray;
 use crate::windows::{Refusal, WindowGuard};
 
@@ -47,6 +49,7 @@ pub struct Desktop {
     menu: Mutex<MenuState>,
     gate: Arc<ExitGate>,
     pub windows: WindowGuard,
+    pub caption: CaptionFeed,
 }
 
 impl Desktop {
@@ -60,6 +63,7 @@ impl Desktop {
             }),
             gate: Arc::new(ExitGate::new()),
             windows: WindowGuard::default(),
+            caption: CaptionFeed::new(),
         }
     }
 
@@ -224,9 +228,45 @@ async fn start_core(app: &AppHandle, paths: WorkspacePaths) -> Result<(), Comman
     Ok(())
 }
 
+/// Desenha a legenda enquanto o app viver.
+pub fn start_caption(app: &AppHandle) {
+    let app = app.clone();
+    async_runtime::spawn(async move {
+        let desktop = app.state::<Desktop>();
+        desktop
+            .caption
+            .keep_drawn(|| desktop.windows.hud_visible(), || draw_caption(&app))
+            .await;
+    });
+}
+
+/// Desenha na thread principal; termina quando ela terminar.
+async fn draw_caption(app: &AppHandle) {
+    let (done, drawn) = oneshot::channel::<()>();
+    let main = app.clone();
+    let queued = app.run_on_main_thread(move || {
+        let _done = done;
+        let desktop = main.state::<Desktop>();
+        // Esconder também roda aqui: entre o pedido e agora, o painel pode ter saído. O texto é o
+        // deste instante, para o de uma sessão que acabou não chegar ao painel.
+        if desktop.windows.hud_visible() {
+            if let Err(e) = stealth::set_caption(&desktop.caption.view()) {
+                tracing::error!(error = %e, "legenda");
+            }
+        }
+    });
+    match queued {
+        // Um erro é só o `_done` largado.
+        Ok(()) => drop(drawn.await),
+        Err(e) => tracing::error!(error = %e, "a legenda não foi atualizada"),
+    }
+}
+
 fn forward_event(app: &AppHandle, relayed: Relayed) {
+    let caption = &app.state::<Desktop>().caption;
     match relayed {
         Relayed::Event(event) => {
+            caption.on_event(&event);
             emit(app, events::CORE_EVENT, &event);
             update(app, |view| view.on_core_event(&event));
             if matches!(event, CoreEvent::SessionFailed { .. }) {
@@ -234,6 +274,7 @@ fn forward_event(app: &AppHandle, relayed: Relayed) {
             }
         }
         Relayed::Lost(lost) => {
+            caption.on_lost();
             emit(app, events::EVENTS_LOST, &lost);
             // Um `SessionFailed` pode estar entre os perdidos.
             request_recovery(app);
@@ -248,6 +289,7 @@ fn request_recovery(app: &AppHandle) {
 }
 
 fn forward_state(app: &AppHandle, state: SessionState) {
+    app.state::<Desktop>().caption.on_state(state.clone());
     emit(app, events::SESSION_STATE, &state);
     // A primeira gravação é que pede o microfone: a resposta muda o que o menu avisa.
     let current = permissions::query();
@@ -270,6 +312,7 @@ pub fn run(app: &AppHandle, action: Action) {
         Action::Toggle => toggle(app),
         Action::Bookmark => bookmark(app),
         Action::ShowWindow => show_window(app),
+        Action::ToggleCaption => toggle_caption(app),
         Action::RequestSpeech => request_speech(app),
         Action::Quit => app.exit(0),
     }
@@ -291,8 +334,10 @@ fn tell_hidden(app: &AppHandle, hidden: Result<(), String>) {
     if let Some(e) = &failure {
         tracing::error!(error = %e, "falha ao esconder");
     }
+    let caption_visible = app.state::<Desktop>().windows.hud_visible();
     update(app, |view| {
-        view.set_notice(Notice::Hide, failure.as_deref())
+        view.set_notice(Notice::Hide, failure.as_deref());
+        view.caption_visible = caption_visible;
     });
 }
 
@@ -371,6 +416,37 @@ fn show_window(app: &AppHandle) {
         ),
         Some(Refusal::Failed(reason)) => {
             view.notify(Notice::Window, &format!("A janela não abriu: {reason}"));
+        }
+    });
+}
+
+/// O único caminho que mostra a legenda: o item do menu.
+fn toggle_caption(app: &AppHandle) {
+    let desktop = app.state::<Desktop>();
+    if desktop.windows.hud_visible() {
+        let hidden = desktop.windows.hide_hud(&MacWindows(app));
+        return tell_hidden(app, hidden);
+    }
+    if desktop.gate.is_closing() {
+        return;
+    }
+    let refusal = desktop.windows.show_hud(&MacWindows(app)).err();
+    if let Some(refusal) = &refusal {
+        tracing::warn!(?refusal, "a legenda não foi mostrada");
+    }
+    // Arma o relógio das falas que somem sozinhas.
+    desktop.caption.wake();
+    update(app, |view| {
+        view.caption_visible = refusal.is_none();
+        match refusal {
+            None => view.clear(Notice::Hud),
+            Some(Refusal::Sharing) => view.notify(
+                Notice::Hud,
+                "A legenda não aparece enquanto a tela é compartilhada",
+            ),
+            Some(Refusal::Failed(reason)) => {
+                view.notify(Notice::Hud, &format!("A legenda não apareceu: {reason}"));
+            }
         }
     });
 }

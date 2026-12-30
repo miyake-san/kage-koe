@@ -20,16 +20,28 @@ O app está **fora do workspace** da raiz e tem o próprio `Cargo.lock`: assim o
 | `desktop.rs` | Estado do app, abertura do Core, ações do menu e dos atalhos, saída |
 | `sessions.rs` | O Core aberto: iniciar, parar, marcar, listar, buscar, salvar notas |
 | `exit.rs`, `signals.rs` | Quando o app pode sair, e o prazo para a gravação fechar |
-| `windows.rs`, `stealth.rs` | O porteiro da janela e a ponte Swift `KageMacStealth` |
+| `caption.rs` | A regra da legenda ao vivo: eventos e tempo viram o texto do painel |
+| `windows.rs`, `stealth.rs` | O porteiro da janela e da legenda, e a ponte Swift `KageMacStealth` |
 | `menu.rs`, `tray.rs` | O que o menu mostra, e o menu e o ícone de verdade |
 | `ipc.rs`, `input.rs`, `error.rs`, `events.rs` | Comandos, limites das entradas, erros e eventos da interface |
 | `permissions.rs`, `shortcuts.rs` | Permissões do macOS e atalhos globais |
+
+## Legenda ao vivo
+
+"Mostrar legenda", no menu, abre um painel pequeno na parte de baixo da tela, que não recebe foco nem cliques. É o único jeito de ele aparecer: não abre ao gravar nem volta sozinho depois de escondido.
+
+- Uma faixa para "Você" (microfone) e outra para "Reunião" (áudio do sistema), com duas linhas cada. A frase em andamento fica em itálico e termina em reticências; a pronta fica reta.
+- As frases prontas somem 8 segundos depois da última, se ninguém continuar falando naquele canal. Os avisos ficam 12 segundos na linha de baixo; o de "nenhum som", até o canal voltar a ter fala.
+- Só uma fala é reconhecida por vez. Com os dois lados falando juntos, um deles aparece com atraso, às vezes só com a frase pronta.
+- O texto some do painel e da memória da legenda no fim da sessão, e do painel ao escondê-lo. Ele é desenhado, sem ficar na árvore de acessibilidade: o VoiceOver não o lê.
+
+O texto e os tempos são decididos em `caption.rs`; `CaptionView.swift` só desenha. Para ver o desenho sem abrir o app, rode os testes da ponte com `KAGE_HUD_PNG_DIR` apontando para uma pasta: eles gravam imagens de exemplo nela.
 
 ## Discrição
 
 - `LSUIElement` e `ActivationPolicy::Accessory`: fora do Dock e do Cmd+Tab.
 - O ícone é igual gravando ou não. O estado só aparece dentro do menu, e o app não envia notificações.
-- A janela só aparece protegida contra captura, e não aparece se a tela parecer compartilhada. Se um compartilhamento começar, tudo é escondido e nada volta sozinho.
+- A janela e a legenda só aparecem protegidas contra captura, e não aparecem se a tela parecer compartilhada. Se um compartilhamento começar, tudo é escondido e nada volta sozinho.
 
 ## Saída
 

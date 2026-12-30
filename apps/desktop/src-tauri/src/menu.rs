@@ -16,16 +16,18 @@ pub enum Action {
     Toggle,
     Bookmark,
     ShowWindow,
+    ToggleCaption,
     HideAll,
     RequestSpeech,
     Quit,
 }
 
 impl Action {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Toggle,
         Self::Bookmark,
         Self::ShowWindow,
+        Self::ToggleCaption,
         Self::HideAll,
         Self::RequestSpeech,
         Self::Quit,
@@ -36,6 +38,7 @@ impl Action {
             Self::Toggle => "toggle",
             Self::Bookmark => "bookmark",
             Self::ShowWindow => "show-window",
+            Self::ToggleCaption => "toggle-caption",
             Self::HideAll => "hide-all",
             Self::RequestSpeech => "request-speech",
             Self::Quit => "quit",
@@ -92,6 +95,7 @@ pub fn changed_items(shown: &[Entry], wanted: &[Entry]) -> Option<Vec<usize>> {
 pub enum Notice {
     Log,
     Shortcuts,
+    /// A legenda não foi criada ou não pôde aparecer.
     Hud,
     /// As janelas não foram escondidas.
     Hide,
@@ -109,7 +113,17 @@ pub struct MenuView {
     /// O pedido de fala está aberto, esperando resposta.
     pub asking_speech: bool,
     pub closing: bool,
+    pub caption_visible: bool,
     notices: BTreeMap<Notice, String>,
+}
+
+/// O texto numa linha só, sem caminhos e com tamanho limitado.
+pub fn one_line(text: &str) -> String {
+    let text = hide_paths(text).replace(['\n', '\r'], " ");
+    match text.char_indices().nth(MAX_NOTICE_CHARS) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text,
+    }
 }
 
 impl MenuView {
@@ -119,17 +133,13 @@ impl MenuView {
             permissions: None,
             asking_speech: false,
             closing: false,
+            caption_visible: false,
             notices: BTreeMap::new(),
         }
     }
 
     pub fn notify(&mut self, kind: Notice, text: &str) {
-        let text = hide_paths(text).replace(['\n', '\r'], " ");
-        let short = match text.char_indices().nth(MAX_NOTICE_CHARS) {
-            Some((end, _)) => format!("{}…", text[..end].trim_end()),
-            None => text,
-        };
-        self.notices.insert(kind, short);
+        self.notices.insert(kind, one_line(text));
     }
 
     pub fn clear(&mut self, kind: Notice) {
@@ -218,6 +228,12 @@ impl MenuView {
         }
         entries.push(Entry::Separator);
         entries.push(item(Action::ShowWindow, "Abrir janela", open));
+        let caption = if self.caption_visible {
+            "Esconder legenda"
+        } else {
+            "Mostrar legenda"
+        };
+        entries.push(item(Action::ToggleCaption, caption, open));
         entries.push(item(Action::HideAll, "Esconder tudo  ⌘⇧H", true));
 
         let alerts = self.alerts();
@@ -382,6 +398,20 @@ mod tests {
             assert_eq!(enabled(&view, Action::HideAll), Some(true));
             assert_eq!(enabled(&view, Action::Quit), Some(true));
         }
+    }
+
+    #[test]
+    fn the_caption_item_says_what_it_will_do_and_changes_in_place() {
+        let mut view = view(recording(true));
+        let hidden = view.entries();
+        assert!(text(&view).contains("Mostrar legenda"));
+        assert_eq!(enabled(&view, Action::ToggleCaption), Some(true));
+        view.caption_visible = true;
+        assert!(text(&view).contains("Esconder legenda"));
+        let changed = changed_items(&hidden, &view.entries()).expect("trocaria o menu");
+        assert_eq!(changed.len(), 1);
+        view.closing = true;
+        assert_eq!(enabled(&view, Action::ToggleCaption), Some(false));
     }
 
     #[test]
