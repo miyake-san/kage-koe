@@ -481,7 +481,30 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### T49: Janela principal · Marco 1 (app)
 
-- **Status:** 🔨 em andamento · **Lote 12** · **Depende de:** T45, T47, T50 (integradas).
+- **Status:** ⏳ hardware, no aceite da T51 (vista só no Chrome headless, com dados inventados) · commits `c88f9e5`, `ac58307`, `755f448` · **Lote 12** · **Depende de:** T45, T47, T50 (integradas). Revisor independente em 2 rodadas: a 1ª achou 2 importantes (sessão sem título em branco; o último salvamento recusado ao sair), corrigidos e re-revisados.
+- **Área ampliada pelo orquestrador depois da revisão:** a saída do app (`src-tauri/src/last_notes.rs`, `exit.rs`, `desktop.rs`) e o comando `notes_settled`, para o app salvar as notas pendentes antes de sair.
+- **Escolhas que o mantenedor pode mudar:** esconder a janela pausa o áudio; gravar pela janela abre a sessão nova, pelo atalho só oferece "Ver a gravação"; notas sob a transcrição abaixo de 1000 px; botão "Esconder tudo"; menu de contexto só em campos e texto selecionado; sem escolha de modo nem texto para o marcador; `summary.md` não é mostrado.
+- **O que ainda se perde ao sair:** texto em conflito sem escolha ou recusado pelo disco (saída possível: rascunho na pasta da sessão, em `kage-core-storage`); o que não couber em 2 s com a WebView travada; no logout e no "quit" por Apple Event, só terminam os salvamentos já aceitos; encerramento forçado.
+- **Pendências (nenhuma impede o uso):**
+  - Nenhum teste liga o nome do evento `kage://closing` nos dois lados, nem os tipos em TypeScript ao `serde` do Rust: conferidos à mão.
+  - Os READMEs não citam o "quit" por Apple Event entre os limites da saída.
+  - Depois de um envio incerto, "As notas ainda não foram salvas" pode aparecer por cerca de 0,5 s sem falha real.
+  - O teste do `SIGTERM` usa uma interface de mentira: não prova o evento, a WebView nem o prazo de 2 s.
+- **Ver sem abrir o app:** `npm run dev --prefix apps/desktop/ui` e abrir `http://127.0.0.1:5173/dev/` (dados inventados).
+- **Roteiro para juntar ao aceite da T51:**
+  1. Abrir a janela pelo menu: a lista aparece, e a busca acha uma palavra dita.
+  2. Abrir uma sessão com áudio, tocar e avançar: a frase atual fica destacada. Rolar a transcrição: para de acompanhar; "Acompanhar" religa.
+  3. Clicar numa frase, num marcador e num resultado de busca: o áudio vai ao ponto certo.
+  4. Escrever uma nota e apertar `⌘⇧H` em seguida: o áudio para e a nota está em `notes.md`.
+  5. Mudar `notes.md` em outro editor e digitar na janela antes de ela reler: as duas versões aparecem. Testar as duas escolhas.
+  6. Gravar pela janela com fala nos dois lados, marcar e parar: nenhuma frase se repete.
+  7. Gravar por `⌘⇧R` com outra sessão aberta: a janela não troca sozinha, e a sessão nova aparece como "Sem título".
+  8. Digitar uma nota e sair em menos de meio segundo, por "Sair" e por `⌘Q`, com e sem gravação: ao reabrir, a nota e o áudio estão completos.
+  9. Mudar `notes.md` por fora, digitar e sair logo: o arquivo mantém a versão de fora.
+  10. Sair sem nada pendente: fecha sem demora perceptível.
+  11. Soltar um arquivo sobre a janela: nada abre.
+  12. Usar só o teclado e depois o VoiceOver na lista, no áudio e nas notas. Trocar entre claro e escuro e reduzir a janela até o mínimo.
+  13. Abrir a sessão mais longa e digitar nas notas: sem atraso.
 - **Dependências aprovadas pelo mantenedor (2026-12-30), versões exatas, sem `^` nem `~`:** `react` 19.3.1, `react-dom` 19.3.1, `@tauri-apps/api` 2.13.0; de desenvolvimento, `vite` 8.4.6, `@vitejs/plugin-react` 6.4.0, `typescript` 7.1.2, `vitest` 5.1.2, `@types/react` 19.3.4, `@types/react-dom` 19.3.0. Nada além disso como dependência direta (nem `jsdom`, Tiptap, biblioteca de estilo, de ícones ou de Markdown): se faltar algo, parar e perguntar. **Nenhuma crate nova.**
 - **npm:** usar `npm` com `package-lock.json` versionado. Não mexer em `.npmrc`, registro, idade mínima de publicação nem scripts de instalação, e não passar opções que afrouxem isso. Se a instalação for recusada, parar e relatar. Rodar só ferramentas já declaradas no `package.json`.
 - **Decidido:** notas num campo de texto simples, sem Tiptap, para o Markdown compartilhado com o Obsidian ser preservado como foi escrito.

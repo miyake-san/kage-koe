@@ -3,7 +3,7 @@
 > **Para que serve:** dizer o que já existe, o que falta e em que ordem fazer para ter o `KageKoe.app` instalado e em uso no macOS. Escrito em 2026-12-24 a partir da leitura do código, não só das RFCs.
 >
 > - **Canônico:** [RFC 07 §5, Marco 1](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Este plano recorta e ordena; o que ele adia está dito abaixo.
-> - **Status:** lotes 10 e 11 integrados em 2026-12-29 (fichas em [`tarefas.md`](tarefas.md)); os lotes 12 e 13 aguardam o "pode seguir" do mantenedor, um de cada vez.
+> - **Status:** lotes 10 e 11 integrados em 2026-12-29 e lote 12 em 2026-12-30 (fichas em [`tarefas.md`](tarefas.md)); o lote 13 aguarda o "pode seguir" do mantenedor.
 
 ## 1. O que é a primeira versão
 
@@ -33,7 +33,7 @@ O app está pronto para uso diário quando:
 | Configuração (`config.toml`) | ✅ T46 | `kage-core-cli/src/config.rs`; `kage-core status` mostra os valores |
 | Casca Tauri: barra de menus, atalhos, saída segura, comandos e eventos | ⏳ T47, lógica testada; nunca aberta | `apps/desktop/src-tauri` (fora do workspace) |
 | `KageMacStealth`: esconder tudo, legenda ao vivo no HUD, observador de compartilhamento | ⏳ T48 e T50, lógica testada; na tela, só com o app | `native/macos-bridge/Sources/KageMacStealth` |
-| Interface | ⬜ só um README | `apps/desktop/ui` |
+| Interface: lista, busca, áudio com transcrição, notas, gravação | ⏳ T49, lógica testada; vista só com dados inventados | `apps/desktop/ui` |
 | Scripts de assinatura e instalação | ⏳ T43 pronta; falta o mantenedor executar | `scripts/` |
 
 As quatro lacunas que este plano apontava (configuração nunca lida, Silero só por variável de ambiente, sem detalhe da sessão, marcadores sem gravação) fecharam no lote 10.
@@ -123,7 +123,9 @@ O app compila e tem testes, mas **nunca foi aberto**. Checagens: `just lint-desk
 
 **T50 (legenda):** ✅ integrada em 2026-12-30. A regra está em `caption.rs` (Rust, relógio injetado) e o desenho em `CaptionView.swift`; o `WindowGuard` conta a janela e o HUD.
 
-**T51 (bundle):** o binário se chama `kage-koe-desktop`; decidir se o nome final é `KageKoe` (o instalador lê o nome do bundle e procura os dois). Só há `icons/icon.png`, sem `.icns`. O roteiro de aceite junta os da T47, da T48 e da T50.
+**T49 (janela):** ✅ integrada em 2026-12-30. O app só compila com `apps/desktop/ui/dist` gerado: `just lint-desktop` e `just test-desktop` já o geram, e o bundle da T51 precisa rodar `just build-ui` antes. Ao sair, o app pede à interface que salve as notas (`kage://closing`), e ela responde com `notes_settled`, em até 2 s. Um comando que precise funcionar durante a saída usa `core_for_notes()`; os outros, `core()`.
+
+**T51 (bundle):** o binário se chama `kage-koe-desktop`; decidir se o nome final é `KageKoe` (o instalador lê o nome do bundle e procura os dois). Só há `icons/icon.png`, sem `.icns`. O roteiro de aceite junta os da T47, da T48, da T49 e da T50.
 
 ## 4. Decisões do mantenedor
 

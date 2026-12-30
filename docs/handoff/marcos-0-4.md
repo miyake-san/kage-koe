@@ -25,7 +25,7 @@
 
 **1º passo (o que falta):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status).
 1. **Troca de saída em hardware (§4.0):** ✅ validada em 2026-12-24 (sessão `5680cb95`). **O Marco 0 está fechado.**
-2. **Onda 2:** os lotes 4 a 8 estão na `main` (PR #3); os **lotes 9** (T40–T42, validado em hardware em 2026-12-28), **10** (T43–T46, base do app) e **11** (T47, T48 e T52, a casca do app) estão integrados na branch `miyake-san/onda2-lote11`; ver [`tarefas.md`](tarefas.md). Falta em hardware o bleed gate (T16, §2n).
+2. **Onda 2:** os lotes 4 a 8 estão na `main` (PR #3); os **lotes 9** (T40–T42, validado em hardware em 2026-12-28), **10** (T43–T46, base do app), **11** (T47, T48 e T52, a casca do app) e **12** (T49 e T50, a interface) estão integrados na branch `miyake-san/onda2-lote12`; ver [`tarefas.md`](tarefas.md). Falta em hardware o bleed gate (T16, §2n).
 3. **Próximo: finalizar o app.** O que existe, o que falta, a ordem dos lotes e as decisões necessárias estão em [`plano-app.md`](plano-app.md). `kage summarize`, o consumidor das filas e o motor de workflows (RFC 08) vêm depois.
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
@@ -110,6 +110,7 @@ Leitura mínima, nesta ordem:
 | **Lote 9 (onda 2)** | **T41** `2b7ad26` → `6e5b725` (VAD de energia não aprende fala contínua como ruído); **T42** `cb717e6` → `2e74039` (aviso de zeros no meio da sessão); **T40** `7be7b63`+`ee71489` → `a48a83b`,`93d1728` (mic segue a entrada padrão). Hardware ✅ 2026-12-28 (T41 só em áudio gravado) |
 | **Lote 10 (onda 2)** | **T43** `805002e`,`5febf05` (assinatura e instalação; ⏳ execução do mantenedor); **T46** `b7ffc97` (`config.toml`); **T45** `e3ff19a`,`9ffdcde` (detalhe da sessão e marcadores) e a correção da recuperação `bf3e426`,`afc506d`; **T44** `7098781`,`c181900`,`7a5bbe3` (ator de sessão; ⏳ hardware com o app) |
 | **Lote 11 (onda 2)** | **T52** `34e4f4a`,`4c172c0` (trava de sessão em uso); **T48** `e582e0c` (`KageMacStealth`); **T47** `823c65b`,`e7bd8b5`,`e260e46` (casca Tauri). T47 e T48 ⏳ hardware no aceite da T51 |
+| **Lote 12 (onda 2)** | **T50** `384af2e`,`7f95f43` (legenda ao vivo no HUD); **T49** `c88f9e5`,`ac58307`,`755f448` (janela principal). As duas ⏳ hardware no aceite da T51 |
 | `0684a8f` | RFCs 01–07, as 4 decisões aceitas, os desvios, ADRs 0004–0008 e a config de exemplo |
 | `232df7c` | Fatia 1: `kage-core-bus`, `kage-core-storage` e CLI `kage-core` (`status`/`doctor`/`sessions`/`search`), mais `verify-boundaries` |
 | `d178f57` | Fatia 2: SwiftPM dividido em 5 alvos, Process Tap em `KageMacAudio` e feature `macos-process-tap` |
