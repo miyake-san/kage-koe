@@ -1,4 +1,5 @@
 import { activeSession, type App, type AppState } from "../core/app";
+import { sessionTitle } from "../core/text";
 import type { Permissions } from "../ipc/types";
 
 type Props = Pick<
@@ -31,17 +32,20 @@ export function Banners(props: Props) {
           {recordingFailure.text}
         </p>
       )}
-      {stuck.map(([id]) => (
-        <div className="banner error" role="alert" key={id}>
-          <p>
-            Há notas por salvar em{" "}
-            <bdi>{list.items.find((s) => s.session_id === id)?.title ?? "outra sessão"}</bdi>.
-          </p>
-          <button type="button" onClick={() => app.select(id)}>
-            Abrir
-          </button>
-        </div>
-      ))}
+      {stuck.map(([id]) => {
+        const session = list.items.find((s) => s.session_id === id);
+        return (
+          <div className="banner error" role="alert" key={id}>
+            <p>
+              Há notas por salvar em{" "}
+              <bdi>{session ? sessionTitle(session.title) : "outra sessão"}</bdi>.
+            </p>
+            <button type="button" onClick={() => app.select(id)}>
+              Abrir
+            </button>
+          </div>
+        );
+      })}
       {recording !== null && notices.length > 0 && (
         <div className="banner warning" role="status">
           <ul>

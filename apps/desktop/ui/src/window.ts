@@ -1,7 +1,11 @@
 import type { App } from "./core/app";
 
 /** Liga os eventos da janela ao app. */
-export function watchWindow(app: Pick<App, "refresh" | "notes">): void {
+export function watchWindow(
+  app: { refresh(): void; notes: Pick<App["notes"], "flushAll"> },
+  window: Window = globalThis.window,
+  document: Document = window.document,
+): void {
   const save = () => app.notes.flushAll();
   window.addEventListener("focus", () => app.refresh());
   // Esconder a janela tira o foco dela: é a última chance de salvar antes de o app sair.

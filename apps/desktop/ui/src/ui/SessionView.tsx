@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Cue, DetailState } from "../core/app";
 import { mergeBookmarks, NOTHING_LIVE, type Live } from "../core/live";
 import type { Notes, NotesEvent } from "../core/notes";
-import { clock, duration, statusLabel, when } from "../core/text";
+import { clock, duration, sessionTitle, statusLabel, when } from "../core/text";
 import { activeSegment, latestEnds, mergeSegments, segmentNear } from "../core/transcript";
 import type { DetailWarning, SessionDetail } from "../ipc/types";
 import { NotesPanel } from "./NotesPanel";
@@ -107,7 +107,7 @@ function Opened({ value, live = NOTHING_LIVE, recording, cue, audioUrl, panel }:
   return (
     <>
       <div className="session-head">
-        <h1 dir="auto">{metadata.title}</h1>
+        <h1 dir="auto">{sessionTitle(metadata.title)}</h1>
         <p className="quiet">
           {[
             when(metadata.started_at, new Date()),

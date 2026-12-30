@@ -37,6 +37,11 @@ export function when(iso: string, now: Date): string {
   return `${day}, ${time}`;
 }
 
+/** Uma gravação feita pelo atalho ou pelo menu não tem título. */
+export function sessionTitle(title: string): string {
+  return title.trim() || "Sem título";
+}
+
 export function statusLabel(status: SessionStatus, live: boolean): string {
   if (live) return "Gravando";
   switch (status) {
@@ -64,13 +69,16 @@ export function speaker(
 
 /**
  * Troca cada caminho absoluto por "um arquivo": eles levam o nome do usuário e o título da sessão.
- * Na dúvida, corta de mais. O Rust já faz isso nos erros, mas não nos eventos.
+ * Na dúvida, corta de mais. Nos erros o Rust já os trocou por `<caminho>`, com esta mesma regra; nos
+ * eventos eles chegam crus. O mesmo aviso, pelos dois lados, precisa dar o mesmo texto.
  */
 export function hidePaths(text: string): string {
-  return text.replace(
-    /(^|[^\p{L}\p{N}/.~])\/[^\s/"'`;,:()<>][^\s"'`;,:()<>]*(?: [^\s"'`;,:()<>]*\/[^\s"'`;,:()<>]*)*/gu,
-    "$1um arquivo",
-  );
+  return text
+    .replace(
+      /(^|[^\p{L}\p{N}/.~>])\/[^\s/"'`;,:()<>][^\s"'`;,:()<>]*(?: [^\s"'`;,:()<>]*\/[^\s"'`;,:()<>]*)*/gu,
+      "$1um arquivo",
+    )
+    .replaceAll("<caminho>", "um arquivo");
 }
 
 /** Um aviso do Core, numa linha, sem caminhos nem nomes internos. */

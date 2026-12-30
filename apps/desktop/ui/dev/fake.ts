@@ -95,7 +95,8 @@ function sessions(scene: string): Stored[] {
     // Três horas de fala: a medida de desempenho.
     stored(4, "Oficina de três horas", 50, 2_000),
     stored(5, "<b>Título</b> com <script>alert(1)</script> \u202Ee texto invertido", 75, 12),
-    stored(6, "Entrevista", 120, 60, "failed"),
+    // Gravada pelo atalho: sem título.
+    stored(6, "", 120, 60, "failed"),
   ];
   for (let n = 7; n < 130; n += 1) all.push(stored(n, `Reunião semanal ${130 - n}`, n * 30, 40));
   const [first, second, , , , sixth] = all;
@@ -170,7 +171,7 @@ export class FakeRust implements Api {
   }
 
   async start(title: string | null) {
-    const session = stored(1000 + this.all.length, title ?? "Gravação sem título", 0, 0, "recording");
+    const session = stored(1000 + this.all.length, title ?? "", 0, 0, "recording");
     session.audio = false;
     const { session_id, started_at } = session.summary;
     this.setState({ phase: "starting", session_id });

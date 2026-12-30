@@ -59,7 +59,7 @@ export function addNotices(all: LiveById, id: SessionId, messages: string[]): Li
   return put(
     all,
     id,
-    messages.reduce((live, message) => notify(live, message, coreMessage(message)), before),
+    messages.reduce((live, message) => warn(live, message), before),
   );
 }
 
@@ -95,7 +95,7 @@ function apply(live: Live, event: KnownCoreEvent): Live {
       return { ...live, bookmarks: [...live.bookmarks, { timestamp_ms, label }] };
     }
     case "session_warning":
-      return notify(live, event.message, coreMessage(event.message));
+      return warn(live, event.message);
     case "audio_silence_warning":
       return notify(
         live,
@@ -126,6 +126,12 @@ const silence = (channel: Channel) => `silence:${channel}`;
 function heard(live: Live, channel: Channel): Live {
   const notices = live.notices.filter((notice) => notice.key !== silence(channel));
   return notices.length === live.notices.length ? live : { ...live, notices };
+}
+
+/** O mesmo aviso chega por evento e na resposta da parada: o texto já tratado é que os iguala. */
+function warn(live: Live, message: string): Live {
+  const text = coreMessage(message);
+  return notify(live, text, text);
 }
 
 function notify(live: Live, key: string, text: string): Live {

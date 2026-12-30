@@ -71,6 +71,8 @@ export interface AppState {
   /** O pedido que espera resposta. Parar durante o início cancela o início. */
   asking: "start" | "stop" | null;
   recordingFailure: Failure | null;
+  /** O título digitado para a próxima gravação. */
+  title: string;
   /** O último marcador gravado nesta sessão. */
   marked: { session: SessionId; ms: number } | null;
 }
@@ -95,6 +97,7 @@ const INITIAL: AppState = {
   cue: null,
   asking: null,
   recordingFailure: null,
+  title: "",
   marked: null,
 };
 
@@ -109,6 +112,7 @@ export class App {
 
   /** Cada leitura leva um número; só a resposta da mais nova vale. */
   private listRun = 0;
+  private rereading = false;
   private detailRun = 0;
   private searchRun = 0;
   private stateRun = 0;
@@ -226,12 +230,18 @@ export class App {
     }
   }
 
-  async startRecording(title: string): Promise<void> {
+  setTitle(title: string): void {
+    this.set({ title });
+  }
+
+  async startRecording(): Promise<void> {
     if (this.state.asking) return;
     const selected = this.state.selected;
     this.set({ asking: "start", recordingFailure: null });
     try {
-      const id = await this.api.start(title.trim() || null);
+      const id = await this.api.start(this.state.title.trim() || null);
+      // Só agora: se a gravação não começar, o título continua no campo.
+      this.set({ title: "" });
       // Mostra a gravação nova, a menos que o usuário já tenha ido para outra sessão.
       if (this.state.selected === selected) this.select(id);
     } catch (error) {
@@ -286,21 +296,28 @@ export class App {
   /** Relê o tanto que já está na tela. */
   async loadList(): Promise<void> {
     const run = ++this.listRun;
+    this.rereading = true;
     const wanted = Math.max(PAGE, this.state.list.items.length);
     try {
-      let items: SessionSummary[] = [];
-      let hasMore = true;
-      for (let offset = 0; hasMore && offset < wanted; ) {
-        const limit = Math.min(MAX_PAGE, wanted - offset);
-        const page = await this.api.list(limit, offset);
+      // Uma a mais que o pedido: só ela diz se a lista continua.
+      const rows: SessionSummary[] = [];
+      for (let ended = false; !ended && rows.length <= wanted; ) {
+        const limit = Math.min(MAX_PAGE, wanted + 1 - rows.length);
+        const page = await this.api.list(limit, rows.length);
         if (run !== this.listRun) return;
-        items = append(items, page);
-        offset += limit;
-        hasMore = page.length === limit;
+        rows.push(...page);
+        ended = page.length < limit;
       }
+      this.rereading = false;
+      const items = append([], rows.slice(0, wanted));
+      const hasMore = rows.length > wanted;
+      // A página seguinte, pedida antes ou durante a releitura, vem depois dela.
+      const more = this.state.list.loadingMore;
       this.set({ list: { items, hasMore, loading: false, loadingMore: false, failure: null } });
+      if (more) void this.loadMore();
     } catch (error) {
       if (run !== this.listRun) return;
+      this.rereading = false;
       const failure = toFailure(error);
       this.set({ list: { ...this.state.list, loading: false, loadingMore: false, failure } });
     }
@@ -309,13 +326,17 @@ export class App {
   async loadMore(): Promise<void> {
     const { list } = this.state;
     if (!list.hasMore || list.loadingMore || list.loading) return;
+    if (this.rereading) {
+      this.set({ list: { ...list, loadingMore: true } });
+      return;
+    }
     const run = ++this.listRun;
     this.set({ list: { ...list, loadingMore: true, failure: null } });
     try {
-      const page = await this.api.list(PAGE, list.items.length);
+      const page = await this.api.list(PAGE + 1, list.items.length);
       if (run !== this.listRun) return;
-      const items = append(list.items, page);
-      const hasMore = page.length === PAGE;
+      const items = append(list.items, page.slice(0, PAGE));
+      const hasMore = page.length > PAGE;
       this.set({ list: { ...this.state.list, items, hasMore, loadingMore: false } });
     } catch (error) {
       if (run !== this.listRun) return;
@@ -384,6 +405,5 @@ export class App {
 
 /** Uma sessão nova empurra as outras, e a página seguinte repete a última: fica uma só. */
 function append(items: SessionSummary[], page: SessionSummary[]): SessionSummary[] {
-  const known = new Set(items.map((item) => item.session_id));
-  return [...items, ...page.filter((item) => !known.has(item.session_id))];
+  return [...new Map([...items, ...page].map((item) => [item.session_id, item])).values()];
 }

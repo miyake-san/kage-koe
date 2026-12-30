@@ -78,25 +78,98 @@ describe("abertura", () => {
 
 describe("lista", () => {
   test("carrega em páginas, sem repetir uma sessão empurrada por outra nova", async () => {
-    await ready(page(0, PAGE));
+    await ready(page(0, PAGE + 1));
+    expect(ids()).toHaveLength(PAGE);
     void app.loadMore();
     void app.loadMore();
     expect(api.count("list")).toBe(1);
-    expect(api.args("list")).toEqual([PAGE, PAGE]);
+    // Uma a mais, só para saber se há outra página.
+    expect(api.args("list")).toEqual([PAGE + 1, PAGE]);
     await api.reply("list", page(PAGE - 1, 10));
     expect(ids()).toHaveLength(PAGE + 9);
     expect(app.get().list.hasMore).toBe(false);
   });
 
   test("a releitura traz tudo o que já estava na tela", async () => {
-    await ready(page(0, PAGE));
+    await ready(page(0, PAGE + 1));
     void app.loadMore();
-    await api.reply("list", page(PAGE, PAGE));
+    await api.reply("list", page(PAGE, PAGE + 1));
     app.refresh();
-    expect(api.args("list")).toEqual([2 * PAGE, 0]);
-    await api.reply("list", page(0, 2 * PAGE));
+    expect(api.args("list")).toEqual([2 * PAGE + 1, 0]);
+    await api.reply("list", page(0, 2 * PAGE + 1));
     expect(ids()).toHaveLength(2 * PAGE);
     expect(app.get().list.hasMore).toBe(true);
+  });
+
+  test("uma lista completa continua completa ao ser relida", async () => {
+    for (const total of [PAGE, PAGE + 9, 2 * PAGE]) {
+      api = new FakeApi();
+      app = new App(api, clock);
+      const all = page(0, total);
+      const answer = async () => {
+        const [limit, offset] = api.args("list") as [number, number];
+        await api.reply("list", all.slice(offset, offset + limit));
+      };
+      void app.start();
+      await clock.advance(0);
+      await api.reply("state", { phase: "idle" });
+      await answer();
+      if (total > PAGE) {
+        expect(app.get().list.hasMore).toBe(true);
+        void app.loadMore();
+        await answer();
+      }
+      expect(ids()).toHaveLength(total);
+      expect(app.get().list.hasMore).toBe(false);
+      app.refresh();
+      await answer();
+      expect(app.get().list.hasMore).toBe(false);
+      // Mas uma sessão nova aparece.
+      all.unshift(summary("nova"));
+      app.refresh();
+      await answer();
+      expect(ids()[0]).toBe("nova");
+      expect(app.get().list.hasMore).toBe(true);
+    }
+  });
+
+  test("mais de uma leva do Rust não corta nem repete", async () => {
+    const all = page(0, 260);
+    const answer = async () => {
+      const [limit, offset] = api.args("list") as [number, number];
+      expect(limit).toBeLessThanOrEqual(200);
+      await api.reply("list", all.slice(offset, offset + limit));
+    };
+    await ready(all.slice(0, PAGE + 1));
+    while (app.get().list.hasMore) {
+      void app.loadMore();
+      await answer();
+    }
+    app.refresh();
+    while (api.count("list")) await answer();
+    expect(new Set(ids()).size).toBe(260);
+    expect(app.get().list.hasMore).toBe(false);
+  });
+
+  test("carregar mais e reler ao mesmo tempo: valem os dois", async () => {
+    for (const moreFirst of [true, false]) {
+      api = new FakeApi();
+      app = new App(api, clock);
+      await ready(page(0, PAGE + 1));
+      if (moreFirst) void app.loadMore();
+      app.refresh();
+      if (!moreFirst) void app.loadMore();
+      expect(app.get().list.loadingMore).toBe(true);
+      // Uma sessão gravada nesse meio-tempo: só a releitura a traz.
+      const all = [summary("nova"), ...page(0, 70)];
+      while (api.count("list")) {
+        const [limit, offset] = api.args("list") as [number, number];
+        await api.reply("list", all.slice(offset, offset + limit));
+      }
+      expect(ids()[0]).toBe("nova");
+      expect(ids()).toHaveLength(71);
+      expect(app.get().list).toMatchObject({ loadingMore: false, hasMore: false });
+    }
   });
 
   test("um erro não apaga o que já estava na tela", async () => {
@@ -197,13 +270,14 @@ describe("busca", () => {
 describe("gravação", () => {
   test("iniciar mostra a sessão nova; só o Idle libera outra", async () => {
     await ready();
-    void app.startRecording("  Semanal ");
-    void app.startRecording("outra");
+    app.setTitle("  Semanal ");
+    void app.startRecording();
+    void app.startRecording();
     expect(api.count("start")).toBe(1);
     expect(api.args("start")).toEqual(["Semanal"]);
     say(recording("nova"));
     await api.reply("start", "nova");
-    expect(app.get()).toMatchObject({ selected: "nova", asking: null });
+    expect(app.get()).toMatchObject({ selected: "nova", asking: null, title: "" });
 
     void app.stopRecording();
     void app.stopRecording();
@@ -211,13 +285,19 @@ describe("gravação", () => {
     emit({ type: "session_completed", session_id: "nova" });
     expect(app.get().core).toEqual({ kind: "ready", state: recording("nova") });
     say({ phase: "idle" });
-    await api.reply("stop", { session_id: "nova", warnings: ["só um canal em /tmp/x.wav"] });
-    expect(app.get().live["nova"]?.notices[0]?.text).toBe("Só um canal em um arquivo");
+    // O evento traz o caminho cru; a resposta da parada, o que o Rust pôs no lugar dele.
+    const raw = "só um canal em /Users/ana/Meetings/a b/x.wav (LocalMic)";
+    emit({ type: "session_warning", session_id: "nova", message: raw });
+    const warnings = ["só um canal em <caminho> (LocalMic)"];
+    await api.reply("stop", { session_id: "nova", warnings });
+    expect(app.get().live["nova"]?.notices.map((n) => n.text)).toEqual([
+      "Só um canal em um arquivo (microfone)",
+    ]);
   });
 
   test("iniciar não tira o usuário da sessão para onde ele foi", async () => {
     await ready();
-    void app.startRecording("");
+    void app.startRecording();
     expect(api.args("start")).toEqual([null]);
     app.select("s2");
     await api.reply("start", "nova");
@@ -226,7 +306,7 @@ describe("gravação", () => {
 
   test("parar durante o início cancela, sem mostrar erro", async () => {
     await ready();
-    void app.startRecording("");
+    void app.startRecording();
     say({ phase: "starting", session_id: "nova" });
     void app.stopRecording();
     expect(api.args("stop")).toEqual(["nova"]);
@@ -236,14 +316,17 @@ describe("gravação", () => {
     expect(app.get()).toMatchObject({ asking: null, recordingFailure: null });
   });
 
-  test("um início que falha é explicado", async () => {
+  test("um início que falha é explicado e não apaga o título digitado", async () => {
     await ready();
-    void app.startRecording("");
+    app.setTitle("Semanal");
+    void app.startRecording();
+    expect(app.get().title).toBe("Semanal");
     const message = "a gravação não começou: microfone negado";
     await api.fail("start", { code: "start_failed", message });
     expect(app.get().recordingFailure?.text).toBe(
       "A gravação não começou. Motivo: microfone negado",
     );
+    expect(app.get().title).toBe("Semanal");
   });
 
   test("marca o instante, pela janela ou pelo atalho", async () => {

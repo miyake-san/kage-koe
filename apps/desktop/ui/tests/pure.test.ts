@@ -13,6 +13,7 @@ import {
   activeSegment,
   isUserScroll,
   latestEnds,
+  liveEnd,
   mergeSegments,
   reuseSegments,
   segmentNear,
@@ -163,6 +164,18 @@ describe("textos", () => {
     ] as const) {
       expect(hidePaths(text)).toBe(expected);
     }
+    // Os casos de `hiding_paths_keeps_the_rest_of_the_message`, em `error.rs`: cru e já trocado.
+    for (const [raw, hidden] of [
+      ["está em /a/b/c.part (depois de 30 s)", "está em <caminho> (depois de 30 s)"],
+      ["em /Users/ana/Application Support/x/c.toml: negado", "em <caminho>: negado"],
+      ["\"/tmp/a b.wav\"", "\"<caminho> b.wav\""],
+      ["/só/isto", "<caminho>"],
+    ] as const) {
+      expect(hidePaths(hidden)).not.toContain("<caminho>");
+      expect(hidePaths(raw)).toBe(hidePaths(hidden));
+    }
+    const failure = toFailure({ code: "start_failed", message: "sem acesso a <caminho>" });
+    expect(failure.text).toContain("sem acesso a um arquivo");
     expect(coreMessage("transcrição (SystemAudio): erro\nem /a/b")).toBe(
       "Transcrição (áudio da reunião): erro em um arquivo",
     );
@@ -208,6 +221,18 @@ describe("textos", () => {
     expect(speaker({ channel: "SystemAudio", speaker_id: "s2" }, names)).toBe("Reunião");
     expect(speaker({ channel: "LocalMic", speaker_id: null }, names)).toBe("Você");
   });
+});
+
+test("o fim da transcrição ao vivo cresce com cada palavra, não só com cada frase", () => {
+  const ends = [
+    liveEnd(1, {}),
+    liveEnd(1, { LocalMic: "bom" }),
+    liveEnd(1, { LocalMic: "bom dia" }),
+    liveEnd(1, { SystemAudio: "bom dia" }),
+    liveEnd(2, { SystemAudio: "bom dia" }),
+  ];
+  expect(new Set(ends).size).toBe(ends.length);
+  expect(liveEnd(1, { LocalMic: "bom" })).toBe(ends[1]);
 });
 
 test("a rolagem logo depois da nossa não é do usuário", () => {

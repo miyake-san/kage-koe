@@ -3,15 +3,14 @@ import { useEffect, useState } from "react";
 import { activeSession, type App, type AppState, type Core } from "../core/app";
 import { clock } from "../core/text";
 
-type Props = Pick<AppState, "core" | "asking" | "selected" | "marked"> & {
+type Props = Pick<AppState, "core" | "asking" | "selected" | "marked" | "title"> & {
   app: Pick<
     App,
-    "startRecording" | "stopRecording" | "bookmark" | "select" | "hideAll"
+    "setTitle" | "startRecording" | "stopRecording" | "bookmark" | "select" | "hideAll"
   >;
 };
 
-export function RecordingBar({ core, asking, selected, marked, app }: Props) {
-  const [title, setTitle] = useState("");
+export function RecordingBar({ core, asking, selected, marked, title, app }: Props) {
   const phase = core.kind === "ready" ? core.state.phase : null;
   const active = activeSession(core);
   // Parado e sem pedido em curso: só o estado `idle` diz que dá para gravar de novo.
@@ -24,9 +23,7 @@ export function RecordingBar({ core, asking, selected, marked, app }: Props) {
           className="bar-main"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!free) return;
-            void app.startRecording(title);
-            setTitle("");
+            if (free) void app.startRecording();
           }}
         >
           <button type="submit" className="primary" disabled={!free}>
@@ -39,7 +36,7 @@ export function RecordingBar({ core, asking, selected, marked, app }: Props) {
             placeholder="Título (opcional)"
             aria-label="Título da gravação, opcional"
             disabled={!free}
-            onChange={(event) => setTitle(event.target.value)}
+            onChange={(event) => app.setTitle(event.target.value)}
           />
           <span className="quiet" role="status">
             {idleText(core, asking)}

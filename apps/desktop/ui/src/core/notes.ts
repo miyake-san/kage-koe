@@ -18,6 +18,14 @@ export const SAVE_AFTER_MS = 500;
 /** Espera máxima enquanto se digita sem parar: é o que pode se perder se o app sair. */
 export const SAVE_AT_MOST_MS = 2_000;
 const RETRY_MS = [2_000, 5_000, 15_000, 30_000];
+/** Recusas dadas antes de tocar no arquivo. */
+const NOT_WRITTEN: ReadonlySet<Failure["code"]> = new Set<Failure["code"]>([
+  "invalid_input",
+  "not_found",
+  "not_ready",
+  "unavailable",
+  "closing",
+]);
 
 /** As notas como estão no disco. `sha256` vazio = não há arquivo. */
 export interface Disk {
@@ -87,9 +95,16 @@ export function openNotes(found: Found): Notes {
   };
 }
 
-/** Há texto que só existe aqui. */
+/**
+ * O texto pode não ser o do disco. Um envio que falhou conta: ele pode ter chegado lá, e então voltar
+ * ao texto de antes também é uma mudança a salvar.
+ */
 export function isUnsaved(notes: Notes): boolean {
-  return notes.phase !== "blocked" && notes.text !== normalizeEol(notes.base.markdown);
+  return notes.phase !== "blocked" && (notes.unsure !== null || isEdited(notes));
+}
+
+function isEdited(notes: Notes): boolean {
+  return notes.text !== normalizeEol(notes.base.markdown);
 }
 
 /** Nada pendente: dá para esquecer e reler do disco depois. */
@@ -145,7 +160,9 @@ export function step(notes: Notes, event: NotesEvent, now: number): Step {
       if (event.failure.code === "conflict") {
         return [{ ...notes, ...answered(notes), phase: "checking" }, { type: "read" }];
       }
-      return [failed({ ...notes, unsure: notes.sending }, event.failure, now), null];
+      const refused = NOT_WRITTEN.has(event.failure.code);
+      const unsure = refused ? notes.unsure : notes.sending;
+      return [failed({ ...notes, unsure }, event.failure, now), null];
     }
     case "checked":
       if (notes.phase !== "checking") return [notes, null];
@@ -167,6 +184,10 @@ export function step(notes: Notes, event: NotesEvent, now: number): Step {
 
 function save(notes: Notes): Step {
   if (notes.phase !== "idle" || !isUnsaved(notes)) return [notes, null];
+  if (!isEdited(notes)) {
+    // Falta saber se o envio que falhou chegou ao disco. Reenviar às cegas poderia criar um arquivo.
+    return [{ ...notes, phase: "checking", waitingSince: null, retryAt: null }, { type: "read" }];
+  }
   const markdown = restoreEol(notes.base.markdown, notes.text);
   return [
     {
@@ -184,13 +205,16 @@ function save(notes: Notes): Step {
 /** Junta o que está no disco com o que está no campo. */
 function reconcile(notes: Notes, found: Found, now: number): Step {
   const checking = notes.phase === "checking";
-  if (!isUnsaved(notes)) {
+  const changed = found?.sha256 !== notes.base.sha256;
+  // O salvamento que deu erro tinha chegado ao disco: não há mudança de ninguém ali.
+  const ours = found !== null && changed && found.markdown === notes.unsure;
+  if (!isEdited(notes) && !ours) {
     // Sem texto próprio: vale o disco. O mesmo conteúdo mantém o objeto, para a tela não piscar.
-    const same = found !== null && found.sha256 === notes.base.sha256 && notes.phase === "idle";
+    const same = !changed && notes.phase === "idle" && notes.unsure === null;
     return [same ? notes : { ...openNotes(found), epoch: notes.epoch }, null];
   }
   if (found === null) return [{ ...notes, phase: "conflict", theirs: null }, null];
-  if (found.sha256 === notes.base.sha256) {
+  if (!changed) {
     if (!checking) return [{ ...notes, phase: "idle", theirs: null }, null];
     // O salvamento foi recusado, mas nada mudou: insistir na hora poderia não ter fim.
     const failure: Failure = { code: "conflict", text: "As notas ainda não foram salvas." };
@@ -199,8 +223,7 @@ function reconcile(notes: Notes, found: Found, now: number): Step {
   if (normalizeEol(found.markdown) === notes.text) {
     return [{ ...calm(notes), base: found, waitingSince: null }, null];
   }
-  // O salvamento que deu erro tinha chegado ao disco: não há mudança de ninguém ali.
-  if (found.markdown === notes.unsure) return save({ ...calm(notes), base: found });
+  if (ours) return save({ ...calm(notes), base: found });
   return [{ ...notes, phase: "conflict", theirs: found }, null];
 }
 

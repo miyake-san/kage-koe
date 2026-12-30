@@ -1,7 +1,7 @@
 import { memo } from "react";
 
 import { activeSession, type App, type AppState } from "../core/app";
-import { clock, duration, highlight, statusLabel, when } from "../core/text";
+import { clock, duration, highlight, sessionTitle, statusLabel, when } from "../core/text";
 import { useRoving } from "./roving";
 
 type Props = Pick<AppState, "core" | "list" | "search" | "selected"> & {
@@ -85,7 +85,7 @@ function Sessions({ core, list, selected, app }: Omit<Props, "search">) {
                 onClick={() => app.select(item.session_id)}
               >
                 <span className="row-title" dir="auto">
-                  {item.title}
+                  {sessionTitle(item.title)}
                 </span>{" "}
                 <span className="row-meta">
                   <span>{when(item.started_at, now)}</span>{" "}
@@ -149,7 +149,7 @@ function Results({ search, selected, app }: Pick<Props, "search" | "selected" | 
               onClick={() => app.select(hit.session_id, hit.matched_start_ms)}
             >
               <span className="row-title" dir="auto">
-                {hit.title}
+                {sessionTitle(hit.title)}
               </span>{" "}
               <span className="snippet" dir="auto">
                 {highlight(hit.snippet, search.hitsFor).map((piece, p) =>

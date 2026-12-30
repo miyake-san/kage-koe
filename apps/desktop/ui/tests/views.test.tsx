@@ -59,6 +59,36 @@ describe("lista", () => {
   });
 });
 
+test("uma sessão sem título é nomeada na lista, na busca, no topo e nos avisos", async () => {
+  const items = [summary("a", { title: "" }), summary("b", { title: "  " })];
+  await ready({ phase: "idle" }, items);
+  const times = () => text().split("Sem título").length - 1;
+  expect(times()).toBe(2);
+  const value = detail("a");
+  value.metadata.title = "";
+  await open("a", value);
+  expect(html()).toContain('<h1 dir="auto">Sem título</h1>');
+  app.notes.send("a", { type: "edited", text: "x" });
+  app.notes.flushAll();
+  await api.fail("save", DISK_ERROR);
+  app.select("b");
+  expect(text()).toContain("Há notas por salvar em Sem título .");
+  app.search("ata");
+  await clock.advance(1_000);
+  await api.reply("search", [
+    { ...summary("a", { title: "" }), snippet: "", score: 1, matched_start_ms: null },
+  ]);
+  expect(html()).toContain('<span class="row-title" dir="auto">Sem título</span>');
+});
+
+test("o título digitado continua no campo se a gravação não começar", async () => {
+  await ready();
+  app.setTitle("Semanal");
+  void app.startRecording();
+  await api.fail("start", { code: "start_failed", message: "" });
+  expect(html()).toContain('value="Semanal"');
+});
+
 describe("texto hostil", () => {
   test("título, transcrição, notas, marcador, busca e aviso são só texto", async () => {
     await ready({ phase: "idle" }, [summary("a", { title: HOSTILE })]);

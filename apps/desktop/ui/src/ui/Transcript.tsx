@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { clock, speaker } from "../core/text";
-import { isUserScroll } from "../core/transcript";
+import { isUserScroll, liveEnd } from "../core/transcript";
 import type { Channel, Segment } from "../ipc/types";
 import { useRoving } from "./roving";
 
@@ -63,12 +63,13 @@ export const Transcript = memo(function Transcript(props: Props) {
   }, [following, recording, active, cue, scrollTo]);
 
   const talking = CHANNELS.filter((channel) => partials[channel]);
+  const end = liveEnd(segments.length, partials);
   useLayoutEffect(() => {
     if (!following || !recording) return;
     return scrollTo((el) => {
       el.scrollTop = el.scrollHeight;
     });
-  }, [following, recording, segments.length, talking.length, scrollTo]);
+  }, [following, recording, end, scrollTo]);
 
   return (
     <section className="transcript" aria-label="Transcrição">

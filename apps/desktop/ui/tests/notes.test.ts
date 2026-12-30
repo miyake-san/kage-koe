@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, test } from "vitest";
 
 import { App } from "../src/core/app";
 import { normalizeEol, restoreEol } from "../src/core/eol";
-import { SAVE_AFTER_MS, SAVE_AT_MOST_MS } from "../src/core/notes";
+import { isSettled, isUnsaved, SAVE_AFTER_MS, SAVE_AT_MOST_MS } from "../src/core/notes";
+import type { SessionDetail } from "../src/ipc/types";
 import { CONFLICT, detail, DISK_ERROR, FakeApi, FakeClock } from "./support";
 
 let api: FakeApi;
@@ -137,6 +138,42 @@ describe("erros", () => {
     await api.fail("save", CONFLICT);
     await api.reply("detail", detail("a", ["um", "sha1"]));
     expect(api.args("save")).toEqual(["a", "um dois", "sha1"]);
+  });
+
+  /** Gravou "abcX" no disco e falhou no índice; o usuário volta ao texto de antes. */
+  async function undoneAfterFailure() {
+    await open("a", ["abc", "sha0"]);
+    type("abcX");
+    app.notes.flushAll();
+    await api.fail("save", DISK_ERROR);
+    type("abc");
+  }
+
+  test("desfazer depois de um erro também desfaz o que chegou ao disco", async () => {
+    await undoneAfterFailure();
+    expect(isUnsaved(notes()!)).toBe(true);
+    await clock.advance(SAVE_AFTER_MS);
+    await api.reply("detail", detail("a", ["abcX", "sha1"]));
+    expect(api.args("save")).toEqual(["a", "abc", "sha1"]);
+    await api.reply("save", "sha2");
+    expect(isSettled(notes()!)).toBe(true);
+    expect(notes()?.text).toBe("abc");
+  });
+
+  test("desfazer depois de um erro que não gravou nada só confere o disco", async () => {
+    await undoneAfterFailure();
+    await clock.advance(SAVE_AFTER_MS);
+    await api.reply("detail", detail("a", ["abc", "sha0"]));
+    expect(isSettled(notes()!)).toBe(true);
+    await clock.advance(600_000);
+    expect(api.count("save")).toBe(0);
+  });
+
+  test("a releitura não traz de volta o que foi desfeito", async () => {
+    await undoneAfterFailure();
+    await reread(["abcX", "sha1"]);
+    expect(notes()?.text).toBe("abc");
+    expect(api.args("save")).toEqual(["a", "abc", "sha1"]);
   });
 
   test("uma recusa sem mudança no disco não entra em laço", async () => {
@@ -346,7 +383,12 @@ test("em qualquer ordem, nada de fora é sobrescrito às cegas e nada digitado s
     /** A versão de fora que está no disco, e se o usuário já a viu. */
     let outside: { text: string; seen: boolean } | null = null;
     let typed = "";
+    let before = "";
+    /** Tudo o que já esteve no disco, e o que nele veio de fora. */
     const written = new Set([""]);
+    const fromOutside = new Set<string>();
+    /** O que cada leitura pendente viu ao começar. */
+    const early: SessionDetail[] = [];
     const sha = () => (disk.version === 0 ? "" : `v${disk.version}`);
     const read = () => detail("a", disk.version ? [disk.markdown, sha()] : null);
 
@@ -354,7 +396,11 @@ test("em qualquer ordem, nada de fora é sobrescrito às cegas e nada digitado s
       const text = notes()?.text;
       if (outside && text === outside.text) outside.seen = true;
       // O campo só deixa o texto digitado depois de ele ter chegado ao disco.
-      if (text !== typed) expect(written).toContain(typed);
+      // E só para o que outro programa escreveu, nunca para um texto que o usuário já tinha trocado.
+      if (text !== typed) {
+        expect(written).toContain(typed);
+        expect(fromOutside).toContain(text);
+      }
       expect(api.count("save")).toBeLessThanOrEqual(1);
     };
     const answerSave = async () => {
@@ -368,31 +414,42 @@ test("em qualquer ordem, nada de fora é sobrescrito às cegas e nada digitado s
       return random(4) === 0 ? api.fail("save", DISK_ERROR) : api.reply("save", sha());
     };
 
+    const answerDetail = async (late: boolean) => {
+      const seen = early.shift();
+      // Lido no começo da pergunta ou no fim dela.
+      await api.reply("detail", late ? read() : seen);
+    };
+
     await open("a", null);
-    let early = read();
-    for (let i = 0; i < 30; i += 1) {
-      const action = random(7);
-      if (action <= 1) {
-        typed = `${notes()?.text ?? ""}${i};`;
+    const ask = api.detail;
+    api.detail = (id) => {
+      early.push(read());
+      return ask(id);
+    };
+    for (let i = 0; i < 40; i += 1) {
+      const action = random(9);
+      const text = notes()?.text ?? "";
+      if (action <= 1 || action >= 7) {
+        // Acrescenta, apaga ou desfaz.
+        typed = action <= 1 ? `${text}${i};` : action === 7 ? text.slice(0, -2) : before;
+        before = text;
         type(typed);
       } else if (action === 2) await clock.advance(random(3_000));
       else if (action === 3 && api.count("save")) await answerSave();
-      else if (action === 4 && api.count("detail")) {
-        // Lido no começo da pergunta ou no fim dela.
-        await api.reply("detail", random(2) === 0 ? early : read());
-      } else if (action === 5) {
-        early = read();
-        void app.loadDetail();
-      } else if (action === 6 && random(3) === 0) {
+      else if (action === 4 && api.count("detail")) await answerDetail(random(2) === 0);
+      else if (action === 5) void app.loadDetail();
+      else if (action === 6 && random(3) === 0) {
         disk = { markdown: `fora ${i}`, version: disk.version + 1 };
         outside = { text: disk.markdown, seen: false };
+        written.add(disk.markdown);
+        fromOutside.add(disk.markdown);
       }
       check();
     }
     // Tudo se acalma: o texto está no disco, ou há um conflito com as duas versões à mão.
     for (let i = 0; i < 5; i += 1) {
       while (api.count("save")) await answerSave();
-      while (api.count("detail")) await api.reply("detail", read());
+      while (api.count("detail")) await answerDetail(true);
       await clock.advance(30_000);
       void app.loadDetail();
       check();

@@ -1,4 +1,4 @@
-import type { Segment } from "../ipc/types";
+import type { Channel, Segment } from "../ipc/types";
 
 /** A mesma frase, vinda do evento ao vivo ou do detalhe. */
 function sameKey(segment: Segment): string {
@@ -57,6 +57,11 @@ export function segmentNear(segments: Segment[], ends: number[], ms: number): nu
   if (active >= 0) return active;
   const next = segments.findIndex((segment) => segment.start_ms >= ms);
   return next >= 0 ? next : segments.length - 1;
+}
+
+/** Muda quando o fim de uma transcrição ao vivo cresce: uma frase pronta ou mais palavras numa parcial. */
+export function liveEnd(count: number, partials: Partial<Record<Channel, string>>): string {
+  return JSON.stringify([count, partials.LocalMic, partials.SystemAudio, partials.Mixed]);
 }
 
 /** Quanto depois de uma rolagem nossa um `scroll` ainda é dela. */

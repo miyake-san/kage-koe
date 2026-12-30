@@ -104,7 +104,8 @@ fn the_window_cannot_leave_the_interface() {
     );
 }
 
-/// O build que está sendo embutido, e não o código-fonte dele.
+/// Lê o `ui/dist` do disco, de onde o Tauri tira o que embute ao compilar. Não abre o binário: um
+/// `dist` refeito depois da compilação seria conferido no lugar do embutido.
 #[test]
 fn the_built_interface_fits_the_csp_and_has_no_fake_data() {
     let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/dist");
