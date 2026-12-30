@@ -131,7 +131,7 @@ O app compila e tem testes, mas **nunca foi aberto**. Checagens: `just lint-desk
 |---|---|---|---|
 | 1 | **Janela da legenda (HUD):** `NSPanel` nativo em Swift ou `tauri-nspanel` | T48 e T50 | ✅ **Decidido em 2026-12-28: nativo em Swift.** A legenda é só texto; evita uma dependência nova e a troca de classe da janela do Tauri, que a RFC 01 §3.4.1 chama de insegura. Custo: essa janela é desenhada em Swift, não em React |
 | 2 | **Identidade das CLIs nas permissões:** identificadores separados ou tudo dentro do app | nada | **Separados, como hoje**, assinados com o mesmo certificado. No uso diário só o app pede permissão; a CLI pede a dela uma vez |
-| 3 | **Dependências novas:** Tauri 2 e o plugin de atalhos globais, um leitor de TOML, e no `ui` React, Vite, TypeScript, Tiptap e os pacotes do Tauri | T46, T47 e T49 | Aprovar a lista com versões exatas na abertura de cada lote |
+| 3 | **Dependências novas:** Tauri 2 e o plugin de atalhos globais, um leitor de TOML, e no `ui` React, Vite, TypeScript e os pacotes do Tauri | T46, T47 e T49 | ✅ **Aprovadas:** Tauri em 2026-12-29; interface em 2026-12-30, **sem Tiptap** (versões na ficha da T49) |
 | 4 | **Reconstruir o tap ocioso:** desligar por padrão | nada | Decidir depois de algumas semanas de uso |
 
 ## 5. O que só o mantenedor faz

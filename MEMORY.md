@@ -95,7 +95,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| (nenhuma) | | | A T49 espera a aprovação das dependências da interface (React, Vite, TypeScript, Vitest, `@tauri-apps/api`; proposta sem Tiptap). |
+| T49 (janela principal) | subagente em worktree, base `miyake-san/onda2-lote12` | 2026-12-30 | Nove pacotes npm aprovados pelo mantenedor em 2026-12-30, sem Tiptap (versões na ficha). |
 
 **Branches do lote 12 mantidas** (worktree já removido; âncora `onda2-lote12-base`): `worktree-agent-ab7711ac1ae0ca2f9` (T50 `7a1876f`, `e68ee93`).
 

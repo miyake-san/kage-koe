@@ -477,7 +477,35 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### Lote 12 (aprovado pelo mantenedor em 2026-12-30, começando pela T50): a interface
 
-**Ordem:** T50 primeiro; a T49 espera a aprovação das dependências da interface. Base: `miyake-san/onda2-lote12`, âncora `onda2-lote12-base`.
+**Ordem:** T50 primeiro, depois a T49 (dependências aprovadas em 2026-12-30). Base: `miyake-san/onda2-lote12`, âncora `onda2-lote12-base`.
+
+### T49: Janela principal · Marco 1 (app)
+
+- **Status:** 🔨 em andamento · **Lote 12** · **Depende de:** T45, T47, T50 (integradas).
+- **Dependências aprovadas pelo mantenedor (2026-12-30), versões exatas, sem `^` nem `~`:** `react` 19.3.1, `react-dom` 19.3.1, `@tauri-apps/api` 2.13.0; de desenvolvimento, `vite` 8.4.6, `@vitejs/plugin-react` 6.4.0, `typescript` 7.1.2, `vitest` 5.1.2, `@types/react` 19.3.4, `@types/react-dom` 19.3.0. Nada além disso como dependência direta (nem `jsdom`, Tiptap, biblioteca de estilo, de ícones ou de Markdown): se faltar algo, parar e perguntar. **Nenhuma crate nova.**
+- **npm:** usar `npm` com `package-lock.json` versionado. Não mexer em `.npmrc`, registro, idade mínima de publicação nem scripts de instalação, e não passar opções que afrouxem isso. Se a instalação for recusada, parar e relatar. Rodar só ferramentas já declaradas no `package.json`.
+- **Decidido:** notas num campo de texto simples, sem Tiptap, para o Markdown compartilhado com o Obsidian ser preservado como foi escrito.
+- **Área:** `apps/desktop/ui/**`; em `apps/desktop/src-tauri/`, `tauri.conf.json`, `capabilities/default.json` e, em `src/`, só o necessário para filtrar a navegação da WebView e ajustar os testes de configuração; `apps/desktop/README.md`; `justfile` (receitas da interface); o job macOS de `.github/workflows/ci.yml`; `.gitignore`.
+- **Exceções:** nenhuma. `crates/**`, `native/**`, `scripts/**` e entitlements não mudam. Se faltar algo no contrato dos comandos, parar e relatar em vez de criar um comando novo.
+- **Ler:** `plano-app.md` ("O que o lote 10 deixou" e "O que o lote 11 deixou", T49); em `src-tauri/src/`, `ipc.rs`, `error.rs`, `events.rs`, `sessions.rs`, `input.rs`, `windows.rs`, `config_tests.rs`; os tipos serializados do Core (`SessionState`, `SessionSummary`, `SessionDetail`, `SearchHit`, `Bookmark`, `CoreEvent`, `TranscriptSegment`): os tipos em TypeScript saem do `serde` real, não de suposição.
+- **Critérios de aceite:**
+  1. **Lista:** sessões da mais nova para a mais antiga, com título, data, duração e estado, carregadas em páginas. Estados vazio, carregando e erro têm texto próprio em pt-BR. Relê ao focar a janela, ao fim de uma gravação e em `kage://core-events-lost`, sem perder a seleção, a rolagem nem o que está sendo digitado.
+  2. **Busca:** com espera curta entre teclas; uma resposta atrasada nunca substitui a mais nova. O trecho encontrado aparece destacado, tratado como texto. Escolher um resultado abre a sessão e, se o contrato trouxer o tempo, vai até ele.
+  3. **Áudio e transcrição:** abre o áudio só por `audio_path`. O segmento tocando fica destacado; clicar num segmento ou marcador leva o áudio até ele. A rolagem automática para quando o usuário rola e pode ser religada. Sem áudio, ou com áudio que não abre, a transcrição continua legível. Uma transcrição de 3 h (milhares de segmentos) não trava: medir.
+  4. **Notas:** salvam sozinhas pouco depois de parar de digitar, ao trocar de sessão e ao perder o foco, sempre com o SHA lido (`""` quando não havia notas). Nunca há dois salvamentos simultâneos da mesma sessão, e o texto digitado durante um salvamento não se perde. A tela diz se está salvo, salvando ou com erro.
+  5. **Conflito:** se o arquivo mudou por fora, nada é sobrescrito, o salvamento automático para e o usuário escolhe entre ficar com a versão do disco ou com a sua; o texto dele fica acessível até a escolha. Um erro de rede interna ou de disco não descarta o texto. Com aviso de `notes.md`, a edição fica bloqueada e o motivo aparece.
+  6. **Trocar de sessão rápido** nunca mostra nem salva as notas de uma sessão em outra. Reler o detalhe não apaga texto ainda não salvo.
+  7. **Gravação:** botão de iniciar e parar conforme `SessionState`, com tempo decorrido e marcador. Ouve os eventos antes de chamar `get_session_state` e trata `not_ready`. "Livre" é `Idle`. Avisos da sessão aparecem; a sessão em curso mostra os finais ao vivo, sem duplicar os que já vieram no detalhe.
+  8. **Permissões:** o que falta aparece com a instrução de usar o menu da barra; a janela não pede permissão.
+  9. **Segurança:** a CSP não é afrouxada. Nada de `dangerouslySetInnerHTML`, `eval`, recurso remoto (fonte, imagem, CDN), telemetria, `localStorage` ou log com conteúdo da conversa. Título, transcrição e notas hostis aparecem como texto. A WebView só navega dentro da interface: qualquer outro endereço, janela nova ou arquivo arrastado é recusado, com teste da regra. Dados falsos e servidor de desenvolvimento não entram no build nem na configuração de produção.
+  10. **Uso:** tudo por teclado, com foco visível, nomes acessíveis, contraste AA, tema claro e escuro do sistema e movimento reduzido respeitado. Janela legível de 800 px de largura para cima. Sóbria e nativa, sem enfeite. Textos curtos, em pt-BR, sem nomes internos do código.
+  11. **Erros:** cada `code` do Rust tem texto próprio; um código desconhecido e um erro que chega como string têm texto genérico. Nenhum caminho absoluto na tela.
+  12. **Testes** (`vitest`, ambiente Node): a lógica fica em módulos puros, com IPC e relógio injetados: ordem das respostas da busca, máquina de salvamento das notas (inclusive conflito e troca de sessão), segmento ativo, junção dos finais ao vivo, estado da gravação, textos de erro. Os componentes principais são renderizados com `react-dom/server`.
+  13. **Imagens:** com dados falsos, só em desenvolvimento, capturar as telas principais (lista e detalhe, busca, conflito, vazio, gravando; claro e escuro; 800 e 1120 px) com um navegador já instalado em modo *headless* e perfil temporário. Olhar as imagens, corrigir o que estiver ruim e informar os caminhos. Sem navegador disponível, dizer isso no relatório; não instalar nada.
+  14. **Checagens:** receitas `lint-ui` (tipos), `test-ui` e `build-ui` no `justfile`. O `frontendDist` passa a ser o build (`../ui/dist`), e as receitas do app e o CI geram esse build antes de compilar o Rust, com `npm ci`. Verdes: essas três, `just lint-desktop`, `just test-desktop`, `./scripts/verify-boundaries.sh`, `cargo fmt --all --check`. Informar o tamanho do build.
+- **⚠️ Proibido executar o app** ou abrir janelas na tela do mantenedor.
+- **Fora do escopo:** resumo por LLM, calendário, exportação, editar transcrição ou título, apagar sessão, preferências, bundle (T51).
+- **Revisor independente:** sim (perda de notas e segurança da WebView).
 
 ### T50: Legenda ao vivo no HUD · Marco 1 (app)
 
