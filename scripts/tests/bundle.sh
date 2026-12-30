@@ -13,6 +13,8 @@ SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(dirname "${SCRIPTS_DIR}")"
 # shellcheck source=scripts/lib/macos-codesign.sh
 source "${SCRIPTS_DIR}/lib/macos-codesign.sh"
+# shellcheck source=scripts/lib/macos-install.sh
+source "${SCRIPTS_DIR}/lib/macos-install.sh"
 # shellcheck source=scripts/lib/macos-bundle.sh
 source "${SCRIPTS_DIR}/lib/macos-bundle.sh"
 
@@ -71,6 +73,15 @@ while IFS= read -r item; do
   check "${item}: Hardened Runtime" sim "${flags:+sim}"
 done <<<"${KK_BUNDLE_CODE}"
 
+echo "== A cópia do instalador"
+# Sem root: o chown fica de fora.
+kk_as_admin() { [[ "$1" == chown ]] || "$@"; }
+INSTALLED="${WORK}/instalado.app"
+check "copia" ok "$(kk_install_copy "${GOOD}" "${INSTALLED}" 2>&1 && echo ok)"
+check "a assinatura continua válida" ok "$(codesign --verify --deep --strict "${INSTALLED}" 2>&1 && echo ok)"
+check "mesmo conteúdo" ok "$(diff -r "${GOOD}" "${INSTALLED}" && echo ok)"
+check "os executáveis continuam executáveis" "" "$(find "${INSTALLED}/Contents/MacOS" "${INSTALLED}/Contents/Helpers" -type f ! -perm -111)"
+
 echo "== A cópia do usuário não carrega a ONNX Runtime, nem a dela nem outra"
 DOCTOR_ARGS=()
 doctor "${GOOD}/Contents/MacOS/kage-core"
@@ -95,7 +106,11 @@ done
 echo "== Fora do bundle, o mesmo executável não aceita outra biblioteca"
 mkdir "${WORK}/solto"
 cp "${GOOD}/Contents/MacOS/kage-core" "${WORK}/solto/kage-core"
-doctor "${WORK}/solto/kage-core" ORT_DYLIB_PATH="${WORK}/plantada.dylib" >"${WORK}/doctor.json"
+# Com o modelo, só falta a biblioteca: um kage-core sem a trava usaria o Silero aqui.
+doctor "${WORK}/solto/kage-core" ORT_DYLIB_PATH="${WORK}/plantada.dylib" \
+  KAGE_SILERO_MODEL="${GOOD}/Contents/Resources/silero_vad.onnx" >"${WORK}/doctor.json"
+check "o modelo está à mão" "${GOOD}/Contents/Resources/silero_vad.onnx" "$(json_field "${WORK}/doctor.json" vad.silero_model.value)"
+check "nenhuma ONNX Runtime" null "$(plutil -extract vad.onnxruntime json -o - "${WORK}/doctor.json" 2>/dev/null || grep -o '"onnxruntime": *null' "${WORK}/doctor.json" | grep -o null)"
 check "VAD de energia" energy "$(json_field "${WORK}/doctor.json" vad.engine)"
 
 echo "== O que o entitlement muda"

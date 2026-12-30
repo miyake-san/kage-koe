@@ -251,6 +251,29 @@ make_app() {
   echo "$2" >"$1/versao"
 }
 
+test_install_copy() {
+  local d="${WORK}/copia"
+  local calls="${d}/chamadas"
+  # Sem root, o chown não roda: só fica registrado.
+  kk_as_admin() {
+    echo "$1" >>"${calls}"
+    [[ "$1" == chown ]] || "$@"
+  }
+  make_app "${d}/origem/Contents/MacOS" 1
+  echo x >"${d}/origem/Contents/MacOS/exe"
+  chmod 775 "${d}/origem/Contents/MacOS/exe"
+  ln -s MacOS/exe "${d}/origem/Contents/link"
+  assert_ok "copia" kk_install_copy "${d}/origem" "${d}/destino"
+  assert_eq "ordem" "cp chown chmod chmod" "$(paste -sd' ' "${calls}")"
+  assert_ok "mesmo conteúdo" diff -r "${d}/origem" "${d}/destino"
+  assert_ok "continua executável" test -x "${d}/destino/Contents/MacOS/exe"
+  assert_ok "o link continua link" test -L "${d}/destino/Contents/link"
+  assert_eq "ninguém mais escreve" "" "$(find "${d}/destino" ! -type l \( -perm -020 -o -perm -002 \))"
+  assert_fails "não copia por cima" kk_install_copy "${d}/origem" "${d}/destino"
+  kk_as_admin() { [[ "$1" != chown ]]; }
+  assert_fails "sem o chown, falha" kk_install_copy "${d}/origem" "${d}/outro"
+}
+
 test_swap_and_rollback() {
   local d
   kk_as_admin() { "$@"; }
@@ -695,6 +718,7 @@ test_entitlements
 test_requirement
 test_removable_path
 test_remove_guard
+test_install_copy
 test_swap_and_rollback
 test_leftovers
 test_closed_pipe

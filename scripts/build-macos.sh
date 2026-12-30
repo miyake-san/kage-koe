@@ -61,7 +61,7 @@ for tool in otool lipo plutil sips iconutil; do
 done
 ORT_DYLIB="$(kk_asset_path "${WORKSPACE}" ort)"
 SILERO_MODEL="$(kk_asset_path "${WORKSPACE}" silero)"
-FETCH_HINT="Baixe com: ./scripts/fetch-vad-assets.sh '${WORKSPACE}' (ou passe outra pasta para este script). Se o arquivo existe e é outro, apague-o antes; se o recém-baixado também não servir, a versão publicada mudou, e o SHA-256 em scripts/lib/macos-bundle.sh precisa ser revisto."
+FETCH_HINT="Baixe com: ./scripts/fetch-vad-assets.sh '${WORKSPACE}' (ou passe outra pasta para este script). Se o arquivo existe e é outro, apague antes ele e o <arquivo>.sha256 ao lado; se o recém-baixado também não servir, a versão publicada mudou, e o SHA-256 em scripts/lib/macos-bundle.sh precisa ser revisto."
 kk_check_asset "${ORT_DYLIB}" ort || die "${FETCH_HINT}"
 kk_check_asset "${SILERO_MODEL}" silero || die "${FETCH_HINT}"
 

@@ -186,6 +186,13 @@ jobs:
       - name: Lint com macos-live (cargo clippy)
         run: cargo clippy -p kage-core-cli --features macos-live --all-targets --locked -- -D warnings
 
+      # Os testes só do macOS, como a trava da ONNX Runtime do bundle. Nenhum pede permissão. O rpath é
+      # o das bibliotecas Swift do sistema, que o binário de teste não encontra sozinho.
+      - name: Testes com macos-live e bundle (cargo test)
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-rpath,/usr/lib/swift"
+        run: cargo test -p kage-core-cli --lib --features macos-live,bundle --locked
+
       # O app Tauri fica fora do workspace, com `Cargo.lock` e `target/` próprios. Os testes não abrem
       # janela, não pedem permissão e só gravam em pastas temporárias.
       # A interface vem antes: o Tauri lê `apps/desktop/ui/dist` ao compilar o app. O Node é o que já

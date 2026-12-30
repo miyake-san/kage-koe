@@ -184,8 +184,8 @@ pub struct TranscribeArgs {
     /// download <ID>`. Só com `--engine whisper`. Padrão: whisper-large-v3-turbo-q5_0.
     #[arg(long, value_name = "ID")]
     pub model: Option<String>,
-    /// Binário `kage-worker-stt`. Só com `--engine whisper`. Padrão: `KAGE_WORKER_STT`, senão o
-    /// `kage-worker-stt` do KageKoe.app ou ao lado do `kage-core`.
+    /// Binário `kage-worker-stt`. Só com `--engine whisper`. Padrão: `KAGE_WORKER_STT`, senão o que
+    /// está ao lado do `kage-core`. Não vale no KageKoe.app, que só usa o worker dele.
     #[arg(long, value_name = "CAMINHO")]
     pub worker: Option<PathBuf>,
     /// Título da sessão (nome da pasta e busca). Só para arquivo.

@@ -15,7 +15,11 @@
 //! pode trocar de nome a qualquer momento. A biblioteca é aberta pelo inode conferido
 //! (`/.vol/<volume>/<inode>`), não pelo nome: se outra tomar o lugar dela, abre-se a conferida.
 //!
-//! **O que isto não impede:** quem já é root, ou quem altera o bundle antes ou durante a instalação.
+//! **O que isto não impede:**
+//! - quem já é root, ou quem altera o bundle antes ou durante a instalação;
+//! - um programa do usuário que use a chave `KageKoe Local Dev`: o `setup-macos-codesign.sh` a libera
+//!   ao `codesign`, que qualquer programa pode chamar. Um executável próprio, assinado com ela e com
+//!   o identificador do app, tem a mesma identidade para o macOS, sem passar por esta regra.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;

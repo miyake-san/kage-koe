@@ -59,6 +59,11 @@ impl Location {
         self.own_file(SILERO_MODEL)
     }
 
+    /// O executável auxiliar `name` do bundle, se estiver lá.
+    pub fn helper(&self, name: &str) -> Option<PathBuf> {
+        self.own_file(&format!("{HELPERS}/{name}"))
+    }
+
     /// Este processo pode carregar `dylib`?
     pub fn may_load(&self, dylib: &Path) -> bool {
         *self == Self::Outside || self.onnxruntime().is_some_and(|own| own == dylib)
@@ -80,16 +85,6 @@ fn contents_dir(exe: &Path) -> Option<PathBuf> {
     let name = contents.file_name()?;
     name.eq_ignore_ascii_case(CONTENTS)
         .then(|| contents.to_path_buf())
-}
-
-/// Onde procurar o executável auxiliar `name`: em `Contents/Helpers`, para um `exe` num bundle;
-/// senão, ao lado dele. Segue links: as CLIs são chamadas por `/usr/local/bin`.
-pub fn helper_path(exe: &Path, name: &str) -> PathBuf {
-    let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
-    match contents_dir(&exe) {
-        Some(contents) => contents.join(HELPERS).join(name),
-        None => exe.with_file_name(name),
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -210,10 +205,8 @@ pub(crate) mod tests {
         symlink(contents.join("MacOS/kage-core"), &link).unwrap();
         let location = Location::of(Some(&link), false);
         assert_eq!(location, Location::Inside(Some(contents.clone())));
-        assert_eq!(
-            helper_path(&link, "kage-worker-stt"),
-            contents.join("Helpers/kage-worker-stt")
-        );
+        let worker = contents.join("Helpers/kage-worker-stt");
+        assert_eq!(location.helper("kage-worker-stt"), Some(worker.clone()));
 
         // A biblioteca, ou a pasta dela, trocada por um link.
         let planted = touch(&root.path().join("fora/libonnxruntime.dylib"));
@@ -226,17 +219,11 @@ pub(crate) mod tests {
         symlink(root.path().join("fora"), contents.join("Frameworks")).unwrap();
         assert_eq!(location.onnxruntime(), None);
         assert!(!location.may_load(&own) && !location.may_load(&planted));
-    }
 
-    #[test]
-    fn helpers_are_next_to_a_loose_executable() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().canonicalize().unwrap();
-        let exe = touch(&dir.join("target/release/kage-core"));
-        assert_eq!(
-            helper_path(&exe, "kage-worker-stt"),
-            dir.join("target/release/kage-worker-stt")
-        );
+        // O worker trocado por um link.
+        std::fs::remove_file(&worker).unwrap();
+        symlink(&planted, &worker).unwrap();
+        assert_eq!(location.helper("kage-worker-stt"), None);
     }
 
     #[test]

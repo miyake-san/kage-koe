@@ -90,10 +90,9 @@ kk_sign_bundle "${STAGE_APP}" "${ENTITLEMENTS_APP}" "${ENTITLEMENTS_CLI}" \
 verify_app "${STAGE_APP}" || die "A cópia assinada não passou na verificação. Nada mudou em /Applications."
 
 echo "[3/5] Copiando para /Applications (pede senha de administrador)..."
-kk_as_admin ditto "${STAGE_APP}" "${APP_NEW}"
-# O app só carrega a ONNX Runtime se ela e as pastas dela forem do root e de mais ninguém.
-kk_as_admin chown -R root:wheel "${APP_NEW}"
-kk_as_admin chmod -RN "${APP_NEW}"
+kk_install_copy "${STAGE_APP}" "${APP_NEW}" || die "Falha ao copiar. O app instalado não mudou."
+# De novo, agora no que ficou no destino: a pasta temporária é do usuário e pode ter mudado.
+verify_app "${APP_NEW}" || die "A cópia em /Applications não passou na verificação. O app instalado não mudou."
 
 echo "[4/5] Encerrando o KageKoe em uso (até ${STOP_TIMEOUT_SECONDS} s, para uma gravação fechar)..."
 PROCESS_NAMES="$(printf '%s\n' KageKoe kage-core kage kage-worker-stt "${MAIN_EXECUTABLE}")"
