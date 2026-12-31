@@ -11,7 +11,7 @@
 
 - **Captura Zero-Bot & Stealth Máximo:** áudio dual-track (microfone + sistema via Core Audio Process Tap / WASAPI Loopback / PipeWire), invisível no Dock (`LSUIElement`), `set_content_protected(true)` e modo headless com atalhos globais + auto-hide.
 - **Transcrição Híbrida + Model Router com Failover:** Apple Speech (`SpeechAnalyzer` / `SFSpeechRecognizer`), modelos locais (`whisper.cpp`, NVIDIA Parakeet) e APIs BYOK (Deepgram, Soniox, Groq, OpenAI, Gemini) protegidos por *Circuit Breaker* e fila anti-perda.
-- **Armazenamento Transparente:** pastas locais legíveis (`audio.opus`, `transcript.txt`, `transcript.json`, `notes.md`, `summary.md`) indexadas por SQLite FTS5.
+- **Armazenamento Transparente:** pastas locais legíveis (`audio.flac` lossless padrão com gravação anti-crash `.wav.part`, `transcript.txt`, `transcript.json`, `notes.md`, `summary.md`, `bookmarks.json`) indexadas por SQLite FTS5.
 - **Templates + Conversor Universal Embutido:** `minijinja` para resumos (fusão notas manuais + transcrição) + conversão em Rust puro de **Markdown → PDF (Typst), DOCX (`docx-rs`), HTML, SRT/VTT e TXT** sem Pandoc/LaTeX/LibreOffice.
 - **Exportação Agendada:** cron interno com *catch-up* pós-hibernação + `LaunchAgent`/Task Scheduler/`systemd --user` para exportar áudio, `.txt` e resumos.
 - **Integração de Calendários:** macOS EventKit, Google Calendar (OAuth PKCE), Outlook/Microsoft Graph, iCloud CalDAV e iCal (`.ics` / `webcal://`).
@@ -32,22 +32,27 @@ kage-koe/
 │   │   ├── kage-core-router/         # Router resiliente + Circuit Breaker + Failover
 │   │   ├── kage-core-stt/            # Apple Speech, Whisper, Parakeet e APIs STT
 │   │   ├── kage-core-diarization/    # Separação por canal + Voiceprints locais
-│   │   ├── kage-core-storage/        # Layout Filesystem-First + SQLite FTS5 + modo portátil
+│   │   ├── kage-core-storage/        # Layout Filesystem-First + SQLite FTS5 + trava cross-process + modo portátil
+│   │   ├── kage-worker-protocol/     # Protocolo IPC binário do worker de STT (folha sem deps kage-*)
+│   │   ├── kage-worker-stt/          # Worker encerrável de STT local (Whisper via IPC stdin/stdout)
 │   │   └── kage-core-cli/            # CLI headless (`kage-core`)
 │   └── modules/                      # ANEL EXTERNO — Módulos Consumidores Desacoplados
+│       ├── kage-mod-llm/             # Clientes LLM BYOK (Anthropic, OpenAI, Gemini, Ollama) sobre o Router
 │       ├── kage-mod-summarizer/      # Fusão notas manuais + transcrição + templates MiniJinja
-│       ├── kage-mod-converter/       # Markdown AST -> Typst PDF / docx-rs / HTML / SRT / TXT
+│       ├── kage-mod-converter/       # Markdown AST -> Typst PDF (worker isolado) / docx-rs / HTML / SRT / TXT
 │       ├── kage-mod-scheduler/       # Agendamento cron + catch-up + exportação incremental
 │       ├── kage-mod-calendar/        # EventKit, Google, Outlook, iCloud CalDAV e .ics
 │       ├── kage-mod-voice-studio/    # TTS ONNX leve + Sidecar Voicebox + Timeline Histórias
 │       ├── kage-mod-dictation/       # Ditado global reutilizando core-audio + core-stt
 │       └── kage-mod-mcp/             # Servidor MCP embutido + API OpenAI-compatível
-├── native/macos-bridge/              # Swift Package (ProcessTap, SpeechAnalyzer, EventKit, Stealth)
-├── apps/desktop/                     # Shell Tauri v2 fino (Stealth HUD, Menu Bar, Editor, Timeline)
+├── native/macos-bridge/              # Swift Package (KageMacFFI, Audio, Speech, EventKit, Stealth/HUD)
+├── apps/
+│   ├── cli/                          # CLI composta do Anel Externo (`kage`)
+│   └── desktop/                      # Shell Tauri v2 + UI React/Vite/TS + HUD nativo Swift
 ├── templates/                        # Templates de resumo (.md) e PDF (.typ)
 ├── config/                           # Exemplo de configuração (`kage-koe.example.toml`)
-├── scripts/                          # Setup local macOS (certificado self-signed TCC + install)
-├── docs/                             # Relatório Mestre, ADRs e Prompts de RFCs (01–07)
+├── scripts/                          # Setup local macOS (certificado self-signed TCC + build/install)
+├── docs/                             # Relatório Mestre, ADRs (0001–0009), RFCs (01–08) e handoff
 └── .agents/                          # Agentes, skills e regras selecionados de sogo-agent-platform
 ```
 
@@ -69,11 +74,18 @@ brew install just
 ## Comandos Rápidos
 
 ```bash
-# Verificar apenas o Core isoladamente (garante baixo acoplamento)
-cargo test -p 'kage-core-*'
+# Verificar apenas o Core isoladamente e as fronteiras hexagonais
+just test-core
+./scripts/verify-boundaries.sh
 
-# Verificar todo o workspace Rust
+# Verificar todo o workspace Rust e o app desktop (fora do workspace)
 cargo check --workspace
+just lint-desktop
+just test-desktop
+
+# Montar e instalar o bundle completo KageKoe.app (macOS)
+just build-macos
+just install-macos
 
 # Rodar a CLI headless do Core
 cargo run -p kage-core-cli -- --help
@@ -81,7 +93,9 @@ cargo run -p kage-core-cli -- --help
 
 ## Documentação e Próximos Passos
 
+- **Estado Vivo do Repositório:** [MEMORY.md](MEMORY.md)
 - **Relatório Mestre Completo:** [docs/architecture/00-master-architecture-report.md](docs/architecture/00-master-architecture-report.md)
-- **ADRs Iniciais:** [docs/adrs/](docs/adrs/)
-- **Prompts Modulares para Deep-Dive (RFCs 01–06 + Consolidador 07):** [docs/rfcs/README.md](docs/rfcs/README.md)
+- **ADRs (`ADR-0001`–`ADR-0009`):** [docs/adrs/](docs/adrs/) (inclui benchmark comparativo e cobertura em [ADR-0009](docs/adrs/0009-competitive-benchmark-and-feature-coverage.md))
+- **RFCs (`01`–`08`):** [docs/rfcs/README.md](docs/rfcs/README.md)
+- **Guia de Testes e Aceite em Hardware:** [docs/handoff/como-testar.md](docs/handoff/como-testar.md)
 - **Agentes & Skills Configurados:** [.agents/README.md](.agents/README.md)

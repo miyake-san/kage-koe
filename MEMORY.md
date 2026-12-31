@@ -10,7 +10,7 @@
 
 ## Estado atual (2026-12-30)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47 a T50 ⏳ hardware no aceite da T51. **Lote 12 integrado em 2026-12-30:** T50 (legenda ao vivo) e T49 (janela principal em React). **Lote 13 integrado em 2026-12-30: T51 (bundle), a última do app. Falta o mantenedor instalar e fazer o aceite** ([`como-testar.md` §2x](docs/handoff/como-testar.md)). HUD decidido: **nativo em Swift**.
+- **Marco 0 fechado. Marco 1 (app macOS) na `main` em aceite final:** todos os lotes 1 a 13 (T01–T52) já estão na `main` (PRs #1 `6f5082a`, #3 `36a0ba0`, #4 `8d66582`, #5 `4c770c2` e **#6 `b038219`**). O app foi instalado em 2026-12-30 e passou nas etapas 1 a 3 do aceite ([`como-testar.md` §2x](docs/handoff/como-testar.md), `1dd886f`): instalado com certificado local, `doctor` com Silero v5 e ONNX Runtime do bundle, uso essencial aprovado. Faltam as etapas 4 (compartilhamento de tela) e 5 (casos raros). HUD decidido: **nativo em Swift**. A [`ADR-0009`](docs/adrs/0009-competitive-benchmark-and-feature-coverage.md) (benchmark de TypeWhisper, VoiceInk, Voicebox, Humla e Anarlog) foi **aceita em 2026-12-30**: blocos B1–B4 e gatilho do shell (Tauri v2 vs GPUI) aprovados; C adiado pós-Marco 4; D confirmado como rejeitado.
 - **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
   - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
@@ -64,7 +64,7 @@
   - **T13** — emissor Typst + DOCX com texto sempre escapado (revisor: sem fuga; 4 ajustes) e o binário **`kage convert`** (`apps/cli`). Benchmark do PDF: mediana 20,6 ms.
   - **T20 ⏳** — CI (`.github/workflows/ci.yml`, jobs linux e macOS) e 3 diagramas Mermaid; o CI só roda depois do push.
 
-- **Branch:** `miyake-san/onda2-lote11` (local, criada em 2026-12-29 sobre a `miyake-san/onda2-lote10`). As branches dos lotes 9 e 10 estão no `origin`, sem PR. A `main` tem os lotes 6 a 8 pelo merge do PR #3 (`36a0ba0`); a branch `miyake-san/chore-rust-workspace-setup` foi apagada no `origin`. O passo 0 dos subagentes usa `miyake-san/onda2-lote11`. Push só com nova aprovação explícita.
+- **Branch:** `main` (`b038219`, merge do PR #6) contém todos os lotes **1 a 13** (PRs #1 `6f5082a`, #3 `36a0ba0`, #4 `8d66582`, #5 `4c770c2` e #6 `b038219`). A `ADR-0009` aceita e este sync de docs estão na branch local `miyake-san/docs-sync-post-main` (aguardando push/PR). Push só com aprovação explícita.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
   - **T04 motor PDF Typst** — `kage-mod-converter/src/pdf/`: `KageTypstWorld` com FS virtual em memória (sem disco real, sem rede), fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1) embutidas, `render_pdf` determinístico, `typst =0.15.1`. Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms. Sandbox auditada por revisor: 37 documentos hostis, nenhum escapa. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de 65.535 `FileId`, cache do `comemo`): rodar em worker com timeout (T21).
   - **T08 scheduler** — `kage-mod-scheduler`: cron (croner + chrono-tz, DST testado), catch-up coalescido, lock `fs2`, plano incremental por SHA-256 (`ArtifactHashStore` em memória), destino `LocalFolder` atômico com nomes sanitizados. Sem loop nem SQLite.
@@ -95,31 +95,11 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| Aceite do app (§2x) | mantenedor | 2026-12-30 | Etapas 1 a 3 ✅ em 2026-12-30 (instalado, `doctor` com Silero v5, uso essencial aprovado). Faltam a 4 (compartilhamento de tela) e a 5 (casos raros). Lotes 9 e 10 já na `main` (PRs #4 e #5); 11 a 13 fora, PR único depois do aceite. |
+| Aceite do app (§2x) | mantenedor | 2026-12-30 | Etapas 1 a 3 ✅ em 2026-12-30 (instalado, `doctor` com Silero v5, uso essencial aprovado). Faltam a 4 (compartilhamento de tela) e a 5 (casos raros). Todos os lotes 1 a 13 já estão na `main` (PRs #1, #3, #4, #5 e #6 `b038219`); a `ADR-0009` aceita e o sync de docs estão em `miyake-san/docs-sync-post-main`. |
 
-**Branches do lote 13 mantidas** (worktree já removido; âncora `onda2-lote13-base`): `worktree-agent-acccc74074fdf72ce` (T51 `b553bf0`, `de2e9ae`, `3da924b`, `f5e45e8`, `f4d42fe`).
+**Higiene Git (2026-12-30):** removidas 67 branches locais já integradas, 13 tags locais de âncora (`onda*-lote*-base`) e 4 branches remotas antigas (`onda2-lote9..12`); PR #2 do Dependabot (`zip 9.0.5`) fechado e sua branch removida conforme rota D.
 
-**Branches do lote 12 mantidas** (worktrees já removidos; âncora `onda2-lote12-base`): `worktree-agent-ab7711ac1ae0ca2f9` (T50 `7a1876f`, `e68ee93`), `worktree-agent-abf8ffd44240cc3b4` (T49 `7c43353`, `7563652`, `647d157`).
-
-**Branches do lote 11 mantidas** (worktrees já removidos; âncora `onda2-lote11-base`): `worktree-agent-af0f7704cb4f7fa90` (T52 `e2c5038`, `e6b9995`), `worktree-agent-a0fd71153e7380548` (T48 `8d1c9c9`), `worktree-agent-a6eb50002de6503d3` (T47 `a16497a`, `04ddfe8`).
-
-**Branches do lote 10 mantidas** (worktrees já removidos; âncora `onda2-lote10-base`): `worktree-agent-ab34d8a1a78aed4d2` (T43 `d46907f`, `efec507`), `worktree-agent-a15200b934f0ba4e2` (T46 `e6dd370`), `worktree-agent-adba64726a56d6d87` (T45 `7ee0c01`, `9e1f71a`), `worktree-agent-ab903a46b02359855` (recuperação `0c4a174`, `be1b2e1`), `worktree-agent-a7ac44efad72935a5` (T44 `e7b0406`, `47cad78`, `7463988`). Podem ser apagadas depois do push.
-
-**Branches do lote 9 mantidas** (worktrees já removidos): `worktree-agent-aba9a2627a294e72a` (T41 `2b7ad26`), `worktree-agent-ae2bf78e8534d6c3a` (T42 `cb717e6`), `worktree-agent-a5538e0d4f53f9d4c` (T40 `7be7b63`, `ee71489`). Podem ser apagadas depois do push.
-
-**Branches do lote 8 mantidas** (worktrees já removidos): `worktree-agent-abb7db90e25439113` (T38 `daab45f`, `682af73`), `worktree-agent-a4302eda6c473e2b0` (T37 `ae3a5d4`), `worktree-agent-a2466260073ed1bac` (T39 `7346cf9`), `worktree-agent-a0e2a811a278ed237` (T35 `eb402d4`). Podem ser apagadas depois do push.
-
-**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado no GitHub como `not_used` (rota D: só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saíram do lock na T35, e os alertas fecharam com o merge do PR #3. O `build.rs` (rpath Swift em bins e examples) foi commitado em `e8e8cb3`.
-
-**Branches do lote 7 mantidas** (worktrees já removidos): `worktree-agent-a8b9b3c9d8a1e5b46` (T31 `e86a280`, `b7e32d0`), `worktree-agent-ad421f4c791590c7f` (T32 `9f93d4d`), `worktree-agent-a268dc92499e83de1` (T33 `8a61052`), `worktree-agent-a1baa94fca0e7bcff` (T34 `85d64d0`). Podem ser apagadas depois do push.
-
-**Branches do lote 6 mantidas** (worktrees já removidos): `worktree-agent-a83baa3d323cb930d` (T29 `156ca0a`, `6be4fd7`), `worktree-agent-a069827be50ca3d27` (T30 `d4e877b`), `worktree-agent-a8d70c1851c5f816c` (T27 `c37e2fc`), `worktree-agent-a066d5dcf6afaf359` (T19 `37e2f85`, `59733bb`), `worktree-agent-a06b44c6ff6730b69` (T26 `9eaff67`), `worktree-agent-a5f0fd72c06f40b14` (T22 `9e26c2f`), `worktree-agent-a52d09de8cf2019d9` (T18 `e3caf64`), `worktree-agent-a6e24fcbfdd1dcf50` (T28 `08ac3d2`), `worktree-agent-aaf82abdecadd10fd` (T23 `1413ec1`). Podem ser apagadas depois do push.
-
-**Branches do lote 5 mantidas** (worktrees já removidos): `worktree-agent-a19d29ec6fa86e588` (T24 `860d124`, `6b7bebc`), `worktree-agent-aa9d3dff9892a1712` (T25 `895718c`, `9719b5a`), `worktree-agent-a7e4081b83dd17126` (T21 `6baea7e`, `446c5bb`), `worktree-agent-a214378ee642d1a6d` (T16 `f82888e`), `worktree-agent-a0ab35a37ebe77081` (T15 `7dc3931`, `d832799`). Podem ser apagadas depois do push.
-
-**Branches do lote 4 mantidas** (worktrees já removidos): `worktree-agent-a8b0beda57cb8fd8a` (T13 `fbe6e49`), `worktree-agent-a9c07146034cc2e5b` (T14 `02171ad`, `2141556`), `worktree-agent-ac3e08c5591dd8f2c` (T17 `19fffbd`, `b8a6a2d`), `worktree-agent-a8b65fd5bd32d3d20` (T20 `d971857`). Âncora: tag `onda2-lote4-base`. Podem ser apagadas depois do push.
-
-**Branches de subagentes mantidas** (commits originais, worktrees já removidos): `worktree-agent-a163a15d22bad486c` (T04 `ede15fa`), `worktree-agent-a0eb46fb153b92ad1` (T08 `ebae29c`), `worktree-agent-a75a234272e616b06` (T09 `0393d28`), `worktree-agent-a7e2193df94ee7779` (T10 `b87b6a8`), `worktree-agent-ad126690e6a1b9133` (tentativa abandonada da T04, sem commits). Âncora do lote 3: tag `onda1-lote3-base` = `dfbe24e`. Podem ser apagadas depois do push.
+**Dependabot (decisão 2026-12-21):** `zip` (#3–#12) dispensado no GitHub como `not_used` (rota D: só leitura/extração; `docx-rs` 0.4.22 exige `zip ^8.6.0`; PR #2 fechado em 2026-12-30; reavaliar quando houver `docx-rs` novo); `serde_yml`/`libyml` (#1, #2) saíram do lock na T35, e os alertas fecharam com o merge do PR #3. O `build.rs` (rpath Swift em bins e examples) foi commitado em `e8e8cb3`.
 
 ## Pendências registradas nos lotes 2 e 3
 - **T02 (catálogo):** `silero-vad-v5` entra com SHA por trust-on-first-use (igual ao `scripts/fetch-vad-assets.sh`); **Whisper ficou fora até a T17**, que o incluiu em 2026-12-15 com SHA-256 oficial (pendência resolvida).
@@ -169,6 +149,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-30 | merge `b038219` (PR #6); `1dd886f`; `ADR-0009` (`ba9043e`) | **Lotes 11 a 13 na `main`** (PR #6) e aceite essencial do app (§2x etapas 1–3). **`ADR-0009` aceita** (benchmark de TypeWhisper, VoiceInk, Voicebox, Humla e Anarlog: B1–B4 e gatilho Tauri v2 vs GPUI aprovados; C adiado pós-Marco 4; D rejeitado). Sync de docs pós-merge em `miyake-san/docs-sync-post-main`. | mantenedor + Antigravity |
 | 2026-12-30 | push da `miyake-san/onda2-lote12`; T51 `f53dc5f`,`4f7774e`,`abed4b2`,`6d5f2d2`,`72ae2c9` (lote 13 integrado) | **App instalável:** `just build-macos` monta o `KageKoe.app` completo. A assinatura local precisa de uma exceção para a ONNX Runtime, limitada à biblioteca que só o administrador pode ter posto. Roteiro único de aceite no §2x. | Claude (orquestrador) |
 | 2026-12-30 | T49 `c88f9e5`,`ac58307`,`755f448` (lote 12 integrado) | **Janela principal em React:** lista, busca, áudio com transcrição, notas com aviso de conflito e gravação. Ao sair, o app espera até 2 s pelas notas, sem atrasar a gravação. 2 rodadas de revisão. App nunca aberto. | Claude (orquestrador) |
 | 2026-12-30 | push da `miyake-san/onda2-lote11` (CI verde, com o app no macOS); T50 `384af2e`,`7f95f43` | **Lote 12 aberto.** Legenda ao vivo no HUD: só aparece pelo menu, passa pelo porteiro e apaga o texto ao esconder e no fim da sessão. | Claude (orquestrador) |

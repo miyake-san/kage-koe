@@ -477,7 +477,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### Lote 13 (aprovado pelo mantenedor em 2026-12-30): empacotar e validar
 
-**Ordem:** só a T51. Base: `miyake-san/onda2-lote13`, âncora `onda2-lote13-base`. O aceite em hardware é do mantenedor, num roteiro único.
+**Lotes 11, 12 e 13 mergeados na `main` em 2026-12-30** pelo **PR #6 (`b038219`)**. **Ordem:** só a T51. Base: `miyake-san/onda2-lote13`, âncora `onda2-lote13-base`. O aceite em hardware é do mantenedor, num roteiro único.
 
 ### T51: Bundle completo · Marco 1 (app)
 
@@ -518,7 +518,7 @@ As fichas do 6b e do 6c são escritas ao abrir cada sublote. Ordem de integraç�
 
 ### Lote 12 (aprovado pelo mantenedor em 2026-12-30, começando pela T50): a interface
 
-**Lote 12 integrado em 2026-12-30** (T50, T49) e enviado ao GitHub na branch `miyake-san/onda2-lote12`, sem PR.
+**Lote 12 integrado em 2026-12-30** (T50, T49) e mergeado na `main` pelo **PR #6 (`b038219`)**.
 
 **Ordem:** T50 primeiro, depois a T49 (dependências aprovadas em 2026-12-30). Base: `miyake-san/onda2-lote12`, âncora `onda2-lote12-base`.
 
