@@ -10,7 +10,7 @@
 
 ## Estado atual (2026-12-30)
 
-- **Marco 0 fechado. Próximo: finalizar o app (Marco 1)**, pelo [`plano-app.md`](docs/handoff/plano-app.md). O **lote 10 está integrado**; o **lote 11 também** (T52, T48 e T47, 2026-12-29), mas o app **nunca foi aberto**: T47 a T50 ⏳ hardware no aceite da T51. **Lote 12 integrado em 2026-12-30:** T50 (legenda ao vivo) e T49 (janela principal em React). **Lote 13 integrado em 2026-12-30: T51 (bundle), a última do app. Falta o mantenedor instalar e fazer o aceite** ([`como-testar.md` §2x](docs/handoff/como-testar.md)). HUD decidido: **nativo em Swift**.
+- **Marco 0 fechado. Marco 1 (app macOS) na `main` em aceite final:** todos os lotes 1 a 13 (T01–T52) já estão na `main` (PRs #1 `6f5082a`, #3 `36a0ba0`, #4 `8d66582`, #5 `4c770c2` e **#6 `b038219`**). O app foi instalado em 2026-12-30 e passou nas etapas 1 a 3 do aceite ([`como-testar.md` §2x](docs/handoff/como-testar.md), `1dd886f`): instalado com certificado local, `doctor` com Silero v5 e ONNX Runtime do bundle, uso essencial aprovado. Faltam as etapas 4 (compartilhamento de tela) e 5 (casos raros). HUD decidido: **nativo em Swift**. A [`ADR-0009`](docs/adrs/0009-competitive-benchmark-and-feature-coverage.md) (benchmark de TypeWhisper, VoiceInk, Voicebox, Humla e Anarlog) foi **aceita em 2026-12-30**: blocos B1–B4 e gatilho do shell (Tauri v2 vs GPUI) aprovados; C adiado pós-Marco 4; D confirmado como rejeitado.
 - **Lote 10 (base do app)**, checagens verdes; pendências na seção "Lote 10" de [`tarefas.md`](docs/handoff/tarefas.md):
   - **T43 ⏳ mantenedor:** assinatura e instalação; os scripts reais nunca foram executados ([`como-testar.md` §2w](docs/handoff/como-testar.md)).
   - **T44 ⏳ hardware com o app:** `session_actor`, provado com áudio simulado.
@@ -64,7 +64,7 @@
   - **T13** — emissor Typst + DOCX com texto sempre escapado (revisor: sem fuga; 4 ajustes) e o binário **`kage convert`** (`apps/cli`). Benchmark do PDF: mediana 20,6 ms.
   - **T20 ⏳** — CI (`.github/workflows/ci.yml`, jobs linux e macOS) e 3 diagramas Mermaid; o CI só roda depois do push.
 
-- **Branch:** `miyake-san/onda2-lote11` (local, criada em 2026-12-29 sobre a `miyake-san/onda2-lote10`). As branches dos lotes 9 e 10 estão no `origin`, sem PR. A `main` tem os lotes 6 a 8 pelo merge do PR #3 (`36a0ba0`); a branch `miyake-san/chore-rust-workspace-setup` foi apagada no `origin`. O passo 0 dos subagentes usa `miyake-san/onda2-lote11`. Push só com nova aprovação explícita.
+- **Branch:** `main` (`b038219`, merge do PR #6) contém todos os lotes **1 a 13** (PRs #1 `6f5082a`, #3 `36a0ba0`, #4 `8d66582`, #5 `4c770c2` e #6 `b038219`). A `ADR-0009` aceita e este sync de docs estão na branch local `miyake-san/docs-sync-post-main` (aguardando push/PR). Push só com aprovação explícita.
 - **Onda 1 concluída: as 12 tarefas (T01–T12) estão integradas, checagens verdes** (fmt, test, clippy `-D warnings`, `verify-boundaries`; mais `swift build` e clippy `macos-live` na T10). Resta uma validação em hardware: a T10. O que o **lote 3** trouxe:
   - **T04 motor PDF Typst** — `kage-mod-converter/src/pdf/`: `KageTypstWorld` com FS virtual em memória (sem disco real, sem rede), fontes Inter 4.1 e JetBrains Mono 2.304 (OFL 1.1) embutidas, `render_pdf` determinístico, `typst =0.15.1`. Benchmark em `--release`: 1ª chamada 19 ms, mediana 1,2 ms. Sandbox auditada por revisor: 37 documentos hostis, nenhum escapa. **Limites conhecidos** (sem timeout/memória, WASM via `plugin`, teto de 65.535 `FileId`, cache do `comemo`): rodar em worker com timeout (T21).
   - **T08 scheduler** — `kage-mod-scheduler`: cron (croner + chrono-tz, DST testado), catch-up coalescido, lock `fs2`, plano incremental por SHA-256 (`ArtifactHashStore` em memória), destino `LocalFolder` atômico com nomes sanitizados. Sem loop nem SQLite.
@@ -95,7 +95,7 @@
 
 | Tarefa | Agente / branch | Desde | Observação |
 |---|---|---|---|
-| Aceite do app (§2x) | mantenedor | 2026-12-30 | Etapas 1 a 3 ✅ em 2026-12-30 (instalado, `doctor` com Silero v5, uso essencial aprovado). Faltam a 4 (compartilhamento de tela) e a 5 (casos raros). Lotes 9 e 10 já na `main` (PRs #4 e #5); 11 a 13 fora, PR único depois do aceite. |
+| Aceite do app (§2x) | mantenedor | 2026-12-30 | Etapas 1 a 3 ✅ em 2026-12-30 (instalado, `doctor` com Silero v5, uso essencial aprovado). Faltam a 4 (compartilhamento de tela) e a 5 (casos raros). Todos os lotes 1 a 13 já estão na `main` (PRs #1, #3, #4, #5 e #6 `b038219`); a `ADR-0009` aceita e o sync de docs estão em `miyake-san/docs-sync-post-main`. |
 
 **Branches do lote 13 mantidas** (worktree já removido; âncora `onda2-lote13-base`): `worktree-agent-acccc74074fdf72ce` (T51 `b553bf0`, `de2e9ae`, `3da924b`, `f5e45e8`, `f4d42fe`).
 
@@ -169,6 +169,7 @@
 
 | Data | Commit(s) | O que mudou | Quem |
 |---|---|---|---|
+| 2026-12-30 | merge `b038219` (PR #6); `1dd886f`; `ADR-0009` (`ba9043e`) | **Lotes 11 a 13 na `main`** (PR #6) e aceite essencial do app (§2x etapas 1–3). **`ADR-0009` aceita** (benchmark de TypeWhisper, VoiceInk, Voicebox, Humla e Anarlog: B1–B4 e gatilho Tauri v2 vs GPUI aprovados; C adiado pós-Marco 4; D rejeitado). Sync de docs pós-merge em `miyake-san/docs-sync-post-main`. | mantenedor + Antigravity |
 | 2026-12-30 | push da `miyake-san/onda2-lote12`; T51 `f53dc5f`,`4f7774e`,`abed4b2`,`6d5f2d2`,`72ae2c9` (lote 13 integrado) | **App instalável:** `just build-macos` monta o `KageKoe.app` completo. A assinatura local precisa de uma exceção para a ONNX Runtime, limitada à biblioteca que só o administrador pode ter posto. Roteiro único de aceite no §2x. | Claude (orquestrador) |
 | 2026-12-30 | T49 `c88f9e5`,`ac58307`,`755f448` (lote 12 integrado) | **Janela principal em React:** lista, busca, áudio com transcrição, notas com aviso de conflito e gravação. Ao sair, o app espera até 2 s pelas notas, sem atrasar a gravação. 2 rodadas de revisão. App nunca aberto. | Claude (orquestrador) |
 | 2026-12-30 | push da `miyake-san/onda2-lote11` (CI verde, com o app no macOS); T50 `384af2e`,`7f95f43` | **Lote 12 aberto.** Legenda ao vivo no HUD: só aparece pelo menu, passa pelo porteiro e apaga o texto ao esconder e no fim da sessão. | Claude (orquestrador) |

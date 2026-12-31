@@ -3,7 +3,7 @@
 - **Status:** Draft *(decisões da §6.1 e §6.1.2 aceitas; ADRs 0004–0008 registrados; Marco 0 fatias 1–2 concluídas; errata de consistência e referências web aplicadas em 2026-12-06; pendente: diagramas em `docs/architecture/diagrams/`)*
 - **Data:** 2026-12-04 *(atualizada em 2026-12-06)*
 - **Crates / Componentes:** Workspace Completo (`crates/core/*`, `crates/modules/*`, `apps/desktop`, `native/macos-bridge`)
-- **ADRs Relacionados:** [ADR-0001](../adrs/0001-rust-tauri-hexagonal-core.md), [ADR-0002](../adrs/0002-macos-core-audio-tap-and-stealth.md), [ADR-0003](../adrs/0003-self-signed-local-codesign-tcc.md), [ADR-0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md), [ADR-0005](../adrs/0005-unified-sqlite-single-writer-opt-in-encryption.md), [ADR-0006](../adrs/0006-unified-model-router-and-worker-isolation.md), [ADR-0007](../adrs/0007-pure-rust-document-pipeline-and-hybrid-scheduler.md), [ADR-0008](../adrs/0008-hybrid-calendar-integration.md)
+- **ADRs Relacionados:** [ADR-0001](../adrs/0001-rust-tauri-hexagonal-core.md), [ADR-0002](../adrs/0002-macos-core-audio-tap-and-stealth.md), [ADR-0003](../adrs/0003-self-signed-local-codesign-tcc.md), [ADR-0004](../adrs/0004-cli-split-and-swiftpm-partitioning.md), [ADR-0005](../adrs/0005-unified-sqlite-single-writer-opt-in-encryption.md), [ADR-0006](../adrs/0006-unified-model-router-and-worker-isolation.md), [ADR-0007](../adrs/0007-pure-rust-document-pipeline-and-hybrid-scheduler.md), [ADR-0008](../adrs/0008-hybrid-calendar-integration.md), [ADR-0009](../adrs/0009-competitive-benchmark-and-feature-coverage.md)
 - **Documento Mestre:** [00-master-architecture-report.md](../architecture/00-master-architecture-report.md)
 - **Especificações Consolidadas:** [RFC 01](01-audio-stealth.md), [RFC 02](02-stt-diarization-router.md), [RFC 03](03-voice-studio-voicebox.md), [RFC 04](04-storage-templates-converter-scheduler.md), [RFC 05](05-calendar-integrations.md), [RFC 06](06-build-packaging-security.md), [Prompt 07](07-master-consolidator.prompt.md)
 
@@ -115,6 +115,7 @@ As decisões consolidadas desta RFC estão formalizadas nos ADRs `0004`–`0008`
 | **[`ADR-0006`](../adrs/0006-unified-model-router-and-worker-isolation.md)** | Model Router Unificado (`DurableJobQueue`) e Isolamento de Memória via Workers/Sidecar `uv` | Uso de `ResilientRouter` compartilhado por STT/LLM/TTS, `kage-worker-stt` via IPC binário e runtime Python `uv` sob demanda em `AppRuntimeDirs.runtimes_dir`. |
 | **[`ADR-0007`](../adrs/0007-pure-rust-document-pipeline-and-hybrid-scheduler.md)** | Pipeline Conversor AST Pure-Rust (`comrak` + `typst` + `docx-rs`) e Agendador Híbrido | Eliminação de Pandoc/LaTeX/Chromium com `KageTypstWorld` offline/sandboxed + `croner` com catch-up e OS timers user-space. |
 | **[`ADR-0008`](../adrs/0008-hybrid-calendar-integration.md)** | Integração Híbrida de Calendários (EventKit + OAuth PKCE BYO/CalDAV/ICS) | Deduplicação em 3 chaves, cache `calendar_events_cache` descartável, BYO Client ID, `language_hint` por calendário e automação via `CoreCommand`. |
+| **[`ADR-0009`](../adrs/0009-competitive-benchmark-and-feature-coverage.md)** | Benchmark Comparativo (TypeWhisper, VoiceInk, Voicebox, Humla, Anarlog) e Cobertura | Blocos **B1–B4** aprovados (clean-room) e manutenção de Tauri v2 + HUD Swift até gatilho na T51; C adiado pós-Marco 4; D rejeitado. *(Aceito em 2026-12-30.)* |
 
 ---
 

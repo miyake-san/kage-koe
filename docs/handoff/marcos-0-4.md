@@ -3,7 +3,7 @@
 > **Para quem retoma o trabalho (humano ou agente):** este documento é o ponto de partida para continuar a implementação do `kage-koe`. Ele resume o estado atual, as regras que não podem ser quebradas, as armadilhas já descobertas e, para cada marco, o que fazer, onde mexer, qual RFC ler e como provar que terminou.
 >
 > - **Fonte canônica:** [RFC 07 §5 (Roadmap)](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Em caso de conflito, a RFC vence; atualize este doc.
-> - **Atualizado em:** 2026-12-24 · **Branch:** `miyake-san/onda2-lote9`, criada da `main` (`36a0ba0`, merge do PR #3, com os lotes 6 a 8)
+> - **Atualizado em:** 2026-12-30 · **Branch:** `main` (`b038219`, merge do PR #6 com todos os lotes 1 a 13)
 > - **Estado vivo e por onde começar:** [`MEMORY.md`](../../MEMORY.md). **Quando está pronto / quando parar:** [`definition-of-done.md`](definition-of-done.md). **Tarefas com critérios de aceite:** [`tarefas.md`](tarefas.md). **Vários agentes em paralelo:** [`prompt-paralelo.md`](prompt-paralelo.md).
 
 ---
@@ -25,7 +25,7 @@
 
 **1º passo (o que falta):** ver o status do DoD em [`definition-of-done.md` §5](definition-of-done.md#5-dod-do-marco-0-status).
 1. **Troca de saída em hardware (§4.0):** ✅ validada em 2026-12-24 (sessão `5680cb95`). **O Marco 0 está fechado.**
-2. **Onda 2:** os lotes 4 a 10 estão na `main` (PRs #3, #4 e #5); os lotes **11** (T47, T48 e T52, a casca do app), **12** (T49 e T50, a interface) e **13** (T51, o app instalável) estão integrados na branch `miyake-san/onda2-lote13`; ver [`tarefas.md`](tarefas.md). Falta em hardware o bleed gate (T16, §2n).
+2. **Onda 2:** todos os lotes 4 a 13 já estão na `main` (PRs #3 `36a0ba0`, #4 `8d66582`, #5 `4c770c2` e **#6 `b038219`**); ver [`tarefas.md`](tarefas.md). O app foi instalado e validado nas etapas 1–3 do [`como-testar.md` §2x](como-testar.md) em 2026-12-30; faltam as etapas 4–5 (e o bleed gate T16, §2n).
 3. **Próximo: finalizar o app.** O que existe, o que falta, a ordem dos lotes e as decisões necessárias estão em [`plano-app.md`](plano-app.md). `kage summarize`, o consumidor das filas e o motor de workflows (RFC 08) vêm depois.
 
 > **Blocos para colar no terminal: sem comentários `#`.** O zsh interativo do mantenedor não aceita comentários (`interactivecomments` desligado): `# c) …` deu `parse error near ')'` e a colagem inteira falhou (2026-12-10). Explique fora do bloco.
@@ -59,13 +59,15 @@
 
 Automáticos, sem prompt de permissão. Todos devem ficar verdes; o `verify-boundaries` termina em `verify-boundaries: OK`, e o teste de áudio lista os microfones:
 ```bash
-git switch miyake-san/onda2-lote10
+git switch main
 cargo test --workspace
 ./scripts/verify-boundaries.sh
 swift build --package-path native/macos-bridge
 cargo test -p kage-core-audio --features macos-process-tap
 cargo test -p kage-core-stt --features macos-apple-speech
 cargo run -p kage-core-cli --example tcc_check
+just lint-desktop
+just test-desktop
 ```
 
 Manuais em hardware (disparam TCC; rodam no terminal do mantenedor, não em agente). Argumentos opcionais: microfone `auto|default|<UID>` e idioma `pt-BR`:
@@ -79,7 +81,7 @@ cargo run -p kage-core-cli --features macos-live --bin kage-core -- record --tit
 Leitura mínima, nesta ordem:
 1. [AGENTS.md](../../AGENTS.md): o contrato de engenharia (fronteira do Core, stealth, anti-perda).
 2. [RFC 07](../rfcs/07-master-blueprint.md) §1.2 (decisões canônicas), §3 (schema SQL), §5 (roadmap) e §6.1/§6.1.1 (decisões aceitas e desvios).
-3. Os ADRs [0001](../adrs/0001-rust-tauri-hexagonal-core.md)–[0008](../adrs/0008-hybrid-calendar-integration.md).
+3. Os ADRs [0001](../adrs/0001-rust-tauri-hexagonal-core.md)–[0009](../adrs/0009-competitive-benchmark-and-feature-coverage.md).
 4. A RFC específica do marco que você vai atacar (indicada em cada seção abaixo).
 5. [`docs/rfcs/validation-and-improvements.md`](../rfcs/validation-and-improvements.md) (auditoria das RFCs 01–07 de 2026-12-06): bugs P0 nas RFCs e drift entre elas e o código. A **§6** é um checklist vivo do que já foi resolvido. Antes da fatia 4, leia em especial a RFC 02: contrato `AppleSpeechEngine` (`.notDetermined` tratado como negado), `SttRequest.base_offset_ms` e `supports_language(None)`. As RFCs 01–06 têm um banner de precedência: em caso de conflito, valem a RFC 07 e os ADRs 0004–0008.
 
@@ -90,10 +92,10 @@ Leitura mínima, nesta ordem:
 | Marco | Status | Observação |
 |---|---|---|
 | **0** — Core headless | ✅ **fechado em 2026-12-24** | Último item: troca de saída durante a captura (§4.0), alto-falante ↔ fone, sessão `5680cb95` |
-| **1** — App stealth macOS | 🟡 **planejado** | A fatia 3 (Speech e worker do Whisper) já existe pela CLI, e o lote 10 trouxe a base (assinatura, ator, detalhe, configuração); faltam casca, interface e bundle. Plano: [`plano-app.md`](plano-app.md) |
-| **2** — Router + Summarizer + Conversor + Scheduler + `kage` | 🟡 **blocos de base prontos** | Onda 1 integrou: router resiliente (T05), storage v2 + filas (T06), cofre (T11), summarizer (T07), conversor HTML/TXT/SRT/VTT/PDF (T03/T04), scheduler (T08). Onda 2 (lotes 4 e 5) ligou: emissor IR → Typst, DOCX, `kage convert` com PDF isolado, filas em SQLite com fencing, clientes LLM BYOK e resumo persistido. Faltam o consumidor das filas, `kage summarize` e o motor de workflows |
-| **3** — Calendários + Windows/Linux + Diarização | 🟡 **fatia 1 parcial** | T09 trouxe RRULE/fusos/links/dedup/`.ics` local; faltam OAuth, CalDAV, EventKit, cache SQLite e `MeetingAutomationEngine` |
-| **4** — Voice Studio + Ditado + MCP + Criptografia | ⚪ Não iniciado | Depende dos Marcos 2–3 |
+| **1** — App stealth macOS | 🟡 **em aceite final (etapas 1–3 ✅)** | Lotes 10–13 na `main` (PR #6 `b038219`). App instalado com Silero v5 e uso essencial aprovado em 2026-12-30; faltam as etapas 4 (compartilhamento de tela) e 5 (casos raros) em [`como-testar.md` §2x](como-testar.md). Plano: [`plano-app.md`](plano-app.md) |
+| **2** — Router + Summarizer + Conversor + Scheduler + `kage` | 🟡 **blocos de base prontos** | Onda 1 integrou: router resiliente (T05), storage v2 + filas (T06), cofre (T11), summarizer (T07), conversor HTML/TXT/SRT/VTT/PDF (T03/T04), scheduler (T08). Onda 2 (lotes 4 e 5) ligou: emissor IR → Typst, DOCX, `kage convert` com PDF isolado, filas em SQLite com fencing, clientes LLM BYOK e resumo persistido. Faltam o consumidor das filas, `kage summarize`, o motor de workflows e os blocos **B1/B2** aprovados na [`ADR-0009`](../adrs/0009-competitive-benchmark-and-feature-coverage.md) |
+| **3** — Calendários + Windows/Linux + Diarização | 🟡 **fatia 1 parcial** | T09 trouxe RRULE/fusos/links/dedup/`.ics` local; faltam OAuth, CalDAV, EventKit, cache SQLite, `MeetingAutomationEngine` e o bloco **B3** da [`ADR-0009`](../adrs/0009-competitive-benchmark-and-feature-coverage.md) (`Ask History`, *Speaker Workspace*, `Pending Proposals`, importador) |
+| **4** — Voice Studio + Ditado + MCP + Criptografia | ⚪ Não iniciado | Depende dos Marcos 2–3; escopo expandido pelo bloco **B4** da [`ADR-0009`](../adrs/0009-competitive-benchmark-and-feature-coverage.md) |
 
 ### Commits já feitos
 

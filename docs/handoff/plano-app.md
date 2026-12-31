@@ -3,7 +3,7 @@
 > **Para que serve:** dizer o que já existe, o que falta e em que ordem fazer para ter o `KageKoe.app` instalado e em uso no macOS. Escrito em 2026-12-24 a partir da leitura do código, não só das RFCs.
 >
 > - **Canônico:** [RFC 07 §5, Marco 1](../rfcs/07-master-blueprint.md#5-roadmap-de-implementação-incremental-marcos-0-a-4). Este plano recorta e ordena; o que ele adia está dito abaixo.
-> - **Status:** lotes 10 e 11 integrados em 2026-12-29 e lote 12 em 2026-12-30 (fichas em [`tarefas.md`](tarefas.md)); o lote 13 (T51) está integrado e espera a instalação e o aceite do mantenedor ([`como-testar.md` §2x](como-testar.md)).
+> - **Status:** todos os lotes **10 a 13** (T43–T52) já estão integrados na **`main`** (PRs #5 `4c770c2` e **#6 `b038219`**, 2026-12-30; fichas em [`tarefas.md`](tarefas.md)). O app foi instalado e passou nas etapas 1–3 do [`como-testar.md` §2x](como-testar.md); faltam as etapas 4 (compartilhamento de tela) e 5 (casos raros).
 
 ## 1. O que é a primeira versão
 
@@ -28,13 +28,14 @@ O app está pronto para uso diário quando:
 | Worker do Whisper com encerramento por ociosidade | ✅ pela CLI (`transcribe --engine whisper`) | `kage-worker-stt` |
 | Download e verificação de modelos | ✅ | `kage-core-stt` (`model-download`) |
 | Listar, buscar, salvar notas com conflito por SHA | ✅ | `SessionStore` |
-| Ator de sessão: iniciar, parar, marcar, encerrar ao sair | ⏳ T44, testado com áudio simulado; hardware só com o app | `kage-core-cli/src/session_actor.rs` e `live_session.rs` |
+| Ator de sessão: iniciar, parar, marcar, encerrar ao sair | ✅ T44 na `main` (uso essencial §2x etapa 3 ✅; faltam etapas 4–5) | `kage-core-cli/src/session_actor.rs` e `live_session.rs` |
 | Detalhe da sessão e marcadores | ✅ T45 | `SessionStore::get_session_detail`, `add_bookmark` |
 | Configuração (`config.toml`) | ✅ T46 | `kage-core-cli/src/config.rs`; `kage-core status` mostra os valores |
-| Casca Tauri: barra de menus, atalhos, saída segura, comandos e eventos | ⏳ T47, lógica testada; nunca aberta | `apps/desktop/src-tauri` (fora do workspace) |
-| `KageMacStealth`: esconder tudo, legenda ao vivo no HUD, observador de compartilhamento | ⏳ T48 e T50, lógica testada; na tela, só com o app | `native/macos-bridge/Sources/KageMacStealth` |
-| Interface: lista, busca, áudio com transcrição, notas, gravação | ⏳ T49, lógica testada; vista só com dados inventados | `apps/desktop/ui` |
-| Scripts de assinatura e instalação | ⏳ T43 pronta; falta o mantenedor executar | `scripts/` |
+| Casca Tauri: barra de menus, atalhos, saída segura, comandos e eventos | 🟡 T47 na `main` (§2x etapas 1–3 ✅; faltam 4–5) | `apps/desktop/src-tauri` (fora do workspace) |
+| `KageMacStealth`: esconder tudo, legenda ao vivo no HUD, observador de compartilhamento | 🟡 T48 e T50 na `main` (§2x etapas 1–3 ✅; faltam 4–5) | `native/macos-bridge/Sources/KageMacStealth` |
+| Interface: lista, busca, áudio com transcrição, notas, gravação | 🟡 T49 na `main` (§2x etapas 1–3 ✅; faltam 4–5) | `apps/desktop/ui` |
+| Bundle completo `KageKoe.app` + Silero v5 | 🟡 T51 na `main` (instalado com certificado local; `doctor` ok; faltam §2x etapas 4–5) | `scripts/build-macos.sh`, `apps/desktop/src-tauri` |
+| Scripts de assinatura e instalação | ✅ T43 executado em 2026-12-30 (certificado local + instalação ok) | `scripts/` |
 
 As quatro lacunas que este plano apontava (configuração nunca lida, Silero só por variável de ambiente, sem detalhe da sessão, marcadores sem gravação) fecharam no lote 10.
 
